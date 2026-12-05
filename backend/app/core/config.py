@@ -35,8 +35,13 @@ class AseViewerConfig(BaseModel):
     json_round_digits: int = Field(default=6, ge=0, le=8)
     max_atoms: int = 200_000
     max_frames: int = 2_000
+    max_indexed_frames: int = Field(default=10_000_000, ge=1)
+    flashtraj_cache_chunks: int = Field(default=4, ge=0, le=64)
+    flashtraj_cache_max_mb: int = Field(default=32, ge=0, le=512)
+    flashtraj_num_threads: int = Field(default=2, ge=0, le=16)
     max_points_json: int = 200_000
     binary_chunk_frames: int = Field(default=32, ge=1, le=512)
+    stream_chunk_frames: int = Field(default=256, ge=1, le=512)
     max_chunk_size_mb: int = Field(default=8, ge=1, le=64)
     cache_ttl_minutes: int = 30
 

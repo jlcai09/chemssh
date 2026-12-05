@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.db import connect
+from ase.io import write
 from pydantic import ValidationError
 
 from backend.app.core.config import AseViewerConfig, Settings, ViewerConfig, WorkspaceConfig
@@ -66,6 +68,54 @@ def test_chunk_budget_config_default_and_bounds() -> None:
             AseViewerConfig(max_chunk_size_mb=value)
 
 
+@pytest.mark.parametrize("field, default, minimum, maximum", [
+    ("stream_chunk_frames", 256, 1, 512),
+    ("max_indexed_frames", 10_000_000, 1, None),
+    ("flashtraj_cache_chunks", 4, 0, 64),
+    ("flashtraj_cache_max_mb", 32, 0, 512),
+    ("flashtraj_num_threads", 2, 0, 16),
+])
+def test_indexed_reader_config_bounds(field, default, minimum, maximum) -> None:
+    assert getattr(AseViewerConfig(), field) == default
+    assert getattr(AseViewerConfig(**{field: minimum}), field) == minimum
+    with pytest.raises(ValidationError):
+        AseViewerConfig(**{field: minimum - 1})
+    if maximum is not None:
+        assert getattr(AseViewerConfig(**{field: maximum}), field) == maximum
+        with pytest.raises(ValidationError):
+            AseViewerConfig(**{field: maximum + 1})
+
+
+@pytest.mark.parametrize("fmt", ["traj", "db"])
+def test_indexed_readers_use_separate_frame_limit_and_no_file_size_limit(tmp_path, fmt) -> None:
+    path = tmp_path / f"indexed.{fmt}"
+    frames = [Atoms("H", positions=[[i, 0, 0]]) for i in range(3)]
+    if fmt == "db":
+        with connect(path) as database:
+            for atoms in frames:
+                database.write(atoms)
+    else:
+        write(path, frames)
+
+    service = _service(tmp_path, max_frames=1, max_indexed_frames=3)
+    service.settings.viewer.max_file_size_mb = 0
+    assert service.preview(str(path)).n_frames == 3
+    assert service.read_frame(str(path), 2).positions == [[2, 0, 0]]
+    service.settings.viewer.ase.max_indexed_frames = 2
+    with pytest.raises(AppError) as error:
+        service.preview(str(path))
+    assert error.value.code == "STRUCTURE_TOO_MANY_FRAMES"
+
+
+def test_scanned_xyz_retains_lower_frame_limit(tmp_path: Path) -> None:
+    path = tmp_path / "scanned.xyz"
+    _write_xyz(path, [1, 1])
+    service = _service(tmp_path, max_frames=1, max_indexed_frames=3)
+    with pytest.raises(AppError) as error:
+        service.preview(str(path), force=True)
+    assert error.value.code == "STRUCTURE_TOO_MANY_FRAMES"
+
+
 @pytest.mark.parametrize("json_transport, expected", [(False, 32), (True, 4)])
 def test_fixed_chunk_count_uses_atom_estimate(tmp_path: Path, json_transport: bool, expected: int) -> None:
     service = _service(tmp_path, max_chunk_size_mb=1, binary_chunk_frames=64)
@@ -94,6 +144,19 @@ def test_budget_upper_limit_and_default_large_frame(tmp_path: Path) -> None:
     service.settings.viewer.ase.max_chunk_size_mb = 64
     assert service.frame_chunk_count(summary, 32) == 10
     assert service.frame_chunk_count(_summary(1), 512) == 32
+
+
+def test_stream_binary_chunk_count_uses_stream_budget(tmp_path: Path) -> None:
+    service = _service(tmp_path, max_chunk_size_mb=8, stream_chunk_frames=256)
+    assert service.stream_binary_chunk_count(_summary(1_000), 256) == 256
+    assert service.stream_binary_chunk_count(_summary(1_000), 512) == 256
+    assert service.stream_binary_chunk_count(_summary(1_000), 64) == 64
+    service.settings.viewer.ase.max_chunk_size_mb = 1
+    # 1 MiB / (1000 * 18 + 256) = 57
+    assert service.stream_binary_chunk_count(_summary(1_000), 256) == 57
+    # Variable topology falls back to conservative frame_chunk_count
+    service.settings.viewer.ase.max_atoms = 10_000
+    assert service.stream_binary_chunk_count(_summary(1, topology_stable=False), 256) == 3
 
 
 @pytest.mark.parametrize("json_transport", [False, True])

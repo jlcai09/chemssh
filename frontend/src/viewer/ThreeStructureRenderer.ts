@@ -207,6 +207,7 @@ export class ThreeStructureRenderer {
     const previous = this.style
     this.style = { ...this.style, ...style }
     this.renderer.setClearColor(this.style.backgroundColor, 1)
+    if (!this.frame) return
     if (previous.mode !== this.style.mode || previous.atomScale !== this.style.atomScale) {
       this.updateAtoms()
       this.updateSelection()
@@ -218,6 +219,19 @@ export class ThreeStructureRenderer {
     ) {
       this.updateBonds()
       this.updateCell()
+    }
+  }
+
+  resetStructureState() {
+    this.frame = null
+    this.bonds = []
+    if (this.atomModes !== null) {
+      this.atomModes = null
+      this.atomLayoutDirty = true
+    }
+    if (this.selectedAtoms.length > 0) {
+      this.selectedAtoms = []
+      this.updateSelection()
     }
   }
 

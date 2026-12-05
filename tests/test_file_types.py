@@ -32,6 +32,18 @@ def test_detect_forced_vasp_structure_names() -> None:
     assert detect_preview(Path("my_outcar_notes.md")) == ("structure", None)
 
 
+def test_detect_flashtraj_directory(tmp_path: Path) -> None:
+    path = tmp_path / "movie.FTRAJ"
+    path.mkdir()
+    header = path / "header.bin"
+    header.write_bytes(b"FTRAJ001more")
+    assert detect_preview(path, is_dir=True) == ("directory", None)
+    (path / "chunks.idx").touch()
+    assert detect_preview(path, is_dir=True) == ("structure", "flashtraj")
+    header.write_bytes(b"wrong-magic")
+    assert detect_preview(path, is_dir=True) == ("directory", None)
+
+
 def test_detect_text_types() -> None:
     assert detect_preview(Path("job.out")) == ("text", None)
     assert detect_preview(Path("INCAR")) == ("text", None)

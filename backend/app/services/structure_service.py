@@ -9,10 +9,11 @@ import struct
 import threading
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from io import StringIO
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Iterator
 import xml.etree.ElementTree as ET
 
 logger = logging.getLogger(__name__)
@@ -38,8 +39,10 @@ from backend.app.models.structure import (
     AseFragmentResponse,
     AseFrame,
     AseFrameChunkResponse,
+    AseMetricsResponse,
     AsePreviewResponse,
 )
+from backend.app.services.file_types import detect_preview, is_flashtraj_dir
 from backend.app.services.structure_fragments import (
     compute_whole_molecule_wrapped_positions,
     evaluate_dynamic_display_rules,
@@ -49,10 +52,16 @@ from backend.app.services.structure_fragments import (
     select_within_radius,
 )
 from backend.app.services.structure_types import (
+    QDELTA16_SCALE,
     STRUCTURE_BINARY_MAGIC,
     STRUCTURE_BINARY_MEDIA_TYPE,
     StructureCancellationToken,
+    StructureStreamCodec,
 )
+
+
+if TYPE_CHECKING:
+    from backend.app.services.structure_readers import FlashtrajHandle
 
 
 def _tail_read_from_end(path: Path, max_bytes: int = 1_048_576) -> tuple[bytes, int, int]:
@@ -108,6 +117,7 @@ class StructureSummary:
     last_frame_data: "FrameData | None" = None
     fast_xyz_index: "FastXyzIndex | None" = None
     fast_native_index: "FastNativeIndex | None" = None
+    fast_flashtraj_index: "FastFlashtrajIndex | None" = None
     fast_xdatcar_index: "FastXdatcarIndex | None" = None
     fast_xdatcar_variable_index: "FastXdatcarVariableIndex | None" = None
     fast_arc_index: "FastArcIndex | None" = None
@@ -136,8 +146,8 @@ class StructureChunkArrays:
     count: int
     positions: np.ndarray
     cells: np.ndarray
-    tags: np.ndarray
-    fixed_mask: np.ndarray
+    tags: np.ndarray | None
+    fixed_mask: np.ndarray | None
     energy: np.ndarray
     fmax: np.ndarray
     symbols: tuple[str, ...]
@@ -160,6 +170,11 @@ class FastXyzIndex:
 class FastNativeIndex:
     n_frames: int
     detected_format: str
+
+
+@dataclass(frozen=True)
+class FastFlashtrajIndex:
+    chunk_frames: int
 
 
 @dataclass(frozen=True)
@@ -283,14 +298,20 @@ class StructureService:
         force: bool = False,
         cancellation: StructureCancellationToken | None = None,
     ) -> AsePreviewResponse:
-        path = self._resolve_structure_file(raw_path, force=force)
+        path = self._resolve_structure_file(raw_path, fmt, force=force)
         cancellation = cancellation or StructureCancellationToken()
         cancellation.check()
         summary = self._get_structure_summary(path, fmt, cancellation)
         cancellation.check()
         frame_index = summary.n_frames - 1
         frame = self._response_frame_from_summary(summary, frame_index)
-        points = summary.n_atoms * summary.n_frames
+        preferred_chunk_frames = None
+        if summary.fast_flashtraj_index is not None:
+            chunk_frames = summary.fast_flashtraj_index.chunk_frames
+            upper = max(1, min(chunk_frames, self.settings.viewer.ase.binary_chunk_frames))
+            min_divisor = min(8, upper)
+            divisor = next((size for size in range(upper, min_divisor - 1, -1) if chunk_frames % size == 0), None)
+            preferred_chunk_frames = divisor if divisor is not None else upper
         use_binary = (
             self.settings.viewer.ase.prefer_binary
             and summary.n_frames > 1
@@ -311,12 +332,92 @@ class StructureService:
             file_incomplete=summary.file_incomplete,
             scan_completed=summary.scan_completed,
             warnings=list(summary.warnings),
+            has_global_metrics=summary.n_frames > 1 and (
+                summary.detected_format in {"flashtraj", "db"}
+                or summary.fast_outcar_index is not None
+                or bool(summary.loaded_frames)
+            ),
+            preferred_chunk_frames=preferred_chunk_frames,
+        )
+
+    def read_metrics(
+        self,
+        raw_path: str,
+        fmt: str | None = None,
+        *,
+        force: bool = False,
+        points: int = 512,
+        cancellation: StructureCancellationToken | None = None,
+    ) -> AseMetricsResponse:
+        from backend.app.services.structure_readers import READER_POOL, downsample_metric_series
+
+        path = self._resolve_structure_file(raw_path, fmt, force=force)
+        cancellation = cancellation or StructureCancellationToken()
+        cancellation.check()
+        if _is_flashtraj_format(path, fmt):
+            with self._acquire_flashtraj(path) as handle:
+                self._validate_indexed_frame_count(path, handle.n_frames)
+                result = handle.read_metrics(points)
+            cancellation.check()
+            return result
+        if _is_native_indexed_format(path, fmt):
+            detected_format = _detected_native_indexed_format(path, fmt)
+            if detected_format == "db":
+                try:
+                    with READER_POOL.acquire_db(path) as handle:
+                        if handle is not None:
+                            self._validate_indexed_frame_count(path, handle.n_frames)
+                            result = handle.read_metrics(points)
+                            cancellation.check()
+                            return result
+                except AppError:
+                    raise
+                except Exception as exc:
+                    raise AppError("STRUCTURE_PARSE_FAILED", f"ASE could not read metrics for {path.name}: {exc}", 400) from exc
+            with self._acquire_native_reader(path, detected_format) as (n_frames, _, _):
+                self._validate_indexed_frame_count(path, n_frames)
+            return AseMetricsResponse(path=str(path), format=detected_format, n_frames=n_frames, available=False)
+
+        summary = self._get_cached_structure_summary(path, fmt)
+        if summary is None and _is_vasp_outcar_format(path, fmt):
+            # Do not fall back to ASE's full structure scan here.
+            key = self._cache_key(path, fmt)
+            try:
+                summary = self._scan_outcar(path, cancellation)
+            except FastParserUnsupported:
+                pass
+            else:
+                _set_cached_summary(key, summary)
+
+        if summary is not None:
+            self._validate_frame_limit(summary.n_frames, indexed=False)
+        if summary is not None and summary.fast_outcar_index is not None:
+            energies = summary.fast_outcar_index.energies
+            fmaxes = summary.fast_outcar_index.fmaxes
+        elif summary is not None and summary.loaded_frames:
+            energies, fmaxes = zip(*(_extract_energy_fmax(atoms) for atoms in summary.loaded_frames))
+        else:
+            # Unsupported formats reuse a preview's frame count when available.
+            # A cold metrics request must not start a potentially slow scan.
+            return AseMetricsResponse(
+                path=str(path),
+                format=summary.detected_format if summary else _normalized_format(fmt) or detect_preview(path)[1],
+                n_frames=summary.n_frames if summary else 0,
+                available=False,
+            )
+
+        energy, energy_sampled = downsample_metric_series(energies, points)
+        fmax, fmax_sampled = downsample_metric_series(fmaxes, points)
+        cancellation.check()
+        return AseMetricsResponse(
+            path=str(path), format=summary.detected_format, n_frames=summary.n_frames,
+            energy=energy, fmax=fmax, sampled=energy_sampled or fmax_sampled,
         )
 
     def read_frame(self, raw_path: str, index: int, fmt: str | None = None, *, force: bool = False) -> AseFrame:
         if index < 0:
             raise AppError("INVALID_FRAME_INDEX", "Frame index must be greater than or equal to 0", 400)
-        path = self._resolve_structure_file(raw_path, force=force)
+        path = self._resolve_structure_file(raw_path, fmt, force=force)
         summary = self._get_reusable_summary_if_supported(path, fmt, allow_incomplete=False)
         frame = self._read_frame(path, index, fmt, summary=summary)
         return self._frame_response(frame, index)
@@ -332,7 +433,7 @@ class StructureService:
         if req.mode == "within_radius" and (req.radius is None or req.radius <= 0):
             raise AppError("INVALID_FRAGMENT_RADIUS", "Radius must be greater than 0 for within_radius mode", 400)
 
-        path = self._resolve_structure_file(req.path, force=req.force)
+        path = self._resolve_structure_file(req.path, req.format, force=req.force)
         if cancellation:
             cancellation.check()
         summary = self._get_reusable_summary_if_supported(path, req.format, allow_incomplete=False)
@@ -340,11 +441,8 @@ class StructureService:
         if cancellation:
             cancellation.check()
 
-        stat = path.stat()
         cache_key = (
-            str(path),
-            stat.st_mtime_ns,
-            stat.st_size,
+            self._cache_key(path, req.format),
             req.frame_index,
             int(round(req.bond_scale * 1000)),
             bool(req.use_pbc),
@@ -425,7 +523,7 @@ class StructureService:
         if req.frame_index < 0:
             raise AppError("INVALID_FRAME_INDEX", "Frame index must be greater than or equal to 0", 400)
 
-        path = self._resolve_structure_file(req.path, force=req.force)
+        path = self._resolve_structure_file(req.path, req.format, force=req.force)
         if cancellation:
             cancellation.check()
         summary = self._get_reusable_summary_if_supported(path, req.format, allow_incomplete=False)
@@ -433,11 +531,8 @@ class StructureService:
         if cancellation:
             cancellation.check()
 
-        stat = path.stat()
         cache_key = (
-            str(path),
-            stat.st_mtime_ns,
-            stat.st_size,
+            self._cache_key(path, req.format),
             req.frame_index,
             int(round(req.bond_scale * 1000)),
             bool(req.use_pbc),
@@ -498,6 +593,29 @@ class StructureService:
         budget_bytes = config.max_chunk_size_mb * 1024 * 1024
         return max(1, min(count, config.binary_chunk_frames, budget_bytes // bytes_per_frame))
 
+    def stream_binary_chunk_count(
+        self,
+        summary: StructureSummary | None,
+        count: int,
+    ) -> int:
+        if summary is None or not summary.topology_stable:
+            return self.frame_chunk_count(summary, count)
+        config = self.settings.viewer.ase
+        n_atoms = summary.n_atoms
+        if n_atoms > config.max_atoms:
+            raise AppError(
+                "STRUCTURE_TOO_MANY_ATOMS",
+                f"Structure has {n_atoms} atoms; limit is {config.max_atoms}",
+                413,
+            )
+        if n_atoms <= 0:
+            raise AppError("STRUCTURE_PARSE_FAILED", "Structure summary has an empty frame", 400)
+        # Fixed-topology streams omit all-zero tags/fixed_mask, so 18 B/atom covers
+        # positions (12 B) plus worst-case tags/fixed_mask overhead safely inside max_chunk_size_mb.
+        bytes_per_frame = max(1, n_atoms) * 18 + 256
+        budget_bytes = config.max_chunk_size_mb * 1024 * 1024
+        return max(1, min(count, config.stream_chunk_frames, budget_bytes // bytes_per_frame))
+
     def read_frame_chunk_json(
         self,
         raw_path: str,
@@ -512,7 +630,7 @@ class StructureService:
         if count <= 0:
             raise AppError("INVALID_FRAME_RANGE", "Chunk count must be greater than 0", 400)
 
-        path = self._resolve_structure_file(raw_path, force=force)
+        path = self._resolve_structure_file(raw_path, fmt, force=force)
         summary = self._get_reusable_summary_if_supported(path, fmt, allow_incomplete=False)
         safe_count = self.frame_chunk_count(summary, count, json_transport=True)
         frame_data = self._read_frame_range(path, start, safe_count, fmt, summary=summary)
@@ -531,7 +649,7 @@ class StructureService:
         if count <= 0:
             raise AppError("INVALID_FRAME_RANGE", "Chunk count must be greater than 0", 400)
 
-        path = self._resolve_structure_file(raw_path, force=force)
+        path = self._resolve_structure_file(raw_path, fmt, force=force)
         summary = self._get_structure_summary(path, fmt, allow_incomplete=False)
         if start >= summary.n_frames:
             raise AppError("FRAME_INDEX_OUT_OF_RANGE", f"Frame start is outside range: {start}", 404)
@@ -567,12 +685,15 @@ class StructureService:
         fmt: str | None,
         summary: "StructureSummary",
         profile: dict[str, Any] | None = None,
+        *,
+        use_stream_budget: bool = False,
+        codec: StructureStreamCodec = "raw",
     ) -> bytes:
         """Read a binary chunk using an already-resolved path and cached summary.
 
         This avoids the redundant path-resolution and summary lookup that
         ``read_frame_chunk_binary`` performs on every call, which matters for
-        SSE streaming where hundreds of chunks are read in rapid succession.
+        streaming where many chunks are read in rapid succession.
         """
         if start < 0:
             raise AppError("INVALID_FRAME_RANGE", "Chunk start must be greater than or equal to 0", 400)
@@ -581,7 +702,12 @@ class StructureService:
         if start >= summary.n_frames:
             raise AppError("FRAME_INDEX_OUT_OF_RANGE", f"Frame start is outside range: {start}", 404)
 
-        safe_count = min(self.frame_chunk_count(summary, count), summary.n_frames - start)
+        chunk_cap = (
+            self.stream_binary_chunk_count(summary, count)
+            if use_stream_budget
+            else self.frame_chunk_count(summary, count)
+        )
+        safe_count = min(chunk_cap, summary.n_frames - start)
         _profile_set(profile, "safe_count", safe_count)
         direct_payload = self._try_build_direct_fixed_binary_payload(
             path=resolved_path,
@@ -590,6 +716,7 @@ class StructureService:
             count=safe_count,
             n_frames_total=summary.n_frames,
             profile=profile,
+            codec=codec,
         )
         if direct_payload is not None:
             return direct_payload
@@ -607,9 +734,47 @@ class StructureService:
             n_frames_total=summary.n_frames,
             detected_format=summary.detected_format,
             profile=profile,
+            codec=codec,
         )
         _profile_add_ms(profile, "build_payload_total_ms", t_build_0)
         return payload
+
+    def stream_selected_frames_binary(
+        self,
+        path: Path,
+        indices: list[int],
+        fmt: str | None,
+        summary: StructureSummary,
+        *,
+        codec: StructureStreamCodec,
+    ) -> bytes:
+        """Pack only the requested frame indices, using native batch reads when possible."""
+        if summary.fast_flashtraj_index is not None:
+            with self._acquire_flashtraj(path) as handle:
+                self._validate_indexed_frame_count(path, handle.n_frames)
+                self._validate_indexed_atom_count(path, handle.n_atoms)
+                if handle.n_atoms != summary.n_atoms or indices[-1] >= handle.n_frames:
+                    raise AppError("INVALID_FRAME_RANGE", "Trajectory changed while streaming", 409)
+                arrays = handle.read_selected_chunk_arrays(indices)
+            return self._build_fixed_binary_payload_from_arrays(
+                path=path, arrays=arrays, start=indices[0], n_frames_total=summary.n_frames,
+                detected_format=summary.detected_format, codec=codec, frame_indices=indices,
+            )
+
+        if summary.fast_native_index is not None:
+            with self._acquire_native_reader(path, summary.fast_native_index.detected_format) as (_, read_frame, _):
+                frames = []
+                for index in indices:
+                    frame = read_frame(index)
+                    self._validate_frame_data(frame, path)
+                    frames.append(frame)
+        else:
+            frames = [self._read_frame(path, index, fmt, summary=summary) for index in indices]
+
+        return self._build_binary_payload_from_frames(
+            path=path, frames=frames, start=indices[0], n_frames_total=summary.n_frames,
+            detected_format=summary.detected_format, codec=codec, frame_indices=indices,
+        )
 
     def quick_outcar_stats(self, raw_path: str) -> tuple[int, float | None]:
         """队列 VASP 模式：返回离子步数与最后一帧 fmax（排除固定原子）。"""
@@ -649,15 +814,26 @@ class StructureService:
             raise AppError("NOT_A_FILE", f"Path is not a file: {path}", 400)
         return path
 
-    def _resolve_structure_file(self, raw_path: str, *, force: bool = False) -> Path:
+    def _resolve_structure_file(self, raw_path: str, fmt: str | None = None, *, force: bool = False) -> Path:
         if not self.settings.viewer.ase.enabled:
             raise AppError("ASE_VIEWER_DISABLED", "ASE structure preview is disabled", 400)
 
         path = self.security.resolve_path(raw_path)
         if not path.exists():
             raise AppError("FILE_NOT_FOUND", f"File not found: {path}", 404)
+        if path.is_dir() and _is_flashtraj_format(path, fmt):
+            # A directory format also opens its component paths.
+            for name in (
+                "header.bin", "chunks.idx", "pos.bin", "forces.bin", "energy.f64",
+                "cell.f32", "step.i64", "stress.f32", "fmax.f32",
+            ):
+                self.security.resolve_path(path / name)
+            if is_flashtraj_dir(path):
+                return path
         if not path.is_file():
             raise AppError("NOT_A_FILE", f"Path is not a file: {path}", 400)
+        if _is_native_indexed_format(path, fmt):
+            return path
 
         max_bytes = self.settings.viewer.max_file_size_mb * 1024 * 1024
         size = path.stat().st_size
@@ -680,6 +856,9 @@ class StructureService:
         key = self._cache_key(path, fmt)
         cached = None if force_full_scan else _get_cached_summary(key)
         if cached is not None and (allow_incomplete or cached.scan_completed):
+            self._validate_frame_limit(
+                cached.n_frames, indexed=cached.fast_native_index is not None or cached.fast_flashtraj_index is not None,
+            )
             return cached
 
         summary = self._scan_structure(
@@ -687,6 +866,9 @@ class StructureService:
             fmt,
             cancellation,
             force_full_scan=force_full_scan or not allow_incomplete,
+        )
+        self._validate_frame_limit(
+            summary.n_frames, indexed=summary.fast_native_index is not None or summary.fast_flashtraj_index is not None,
         )
         _set_cached_summary(key, summary)
         return summary
@@ -701,6 +883,7 @@ class StructureService:
         if (
             _is_xyz_like_format(path, fmt)
             or _is_native_indexed_format(path, fmt)
+            or _is_flashtraj_format(path, fmt)
             or _is_vasp_xdatcar_format(path, fmt)
             or _is_vasp_poscar_format(path, fmt)
             or _is_xsd_format(path, fmt)
@@ -723,11 +906,21 @@ class StructureService:
         key = self._cache_key(path, fmt)
         return _get_cached_summary(key)
 
-    def _cache_key(self, path: Path, fmt: str | None) -> tuple[str, str | None, int, int]:
+    def _cache_key(self, path: Path, fmt: str | None) -> tuple:
+        if _is_flashtraj_format(path, fmt):
+            try:
+                header_stat = (path / "header.bin").stat()
+                idx_stat = (path / "chunks.idx").stat()
+            except OSError:
+                pass
+            else:
+                return (str(path), "flashtraj", header_stat.st_mtime_ns, idx_stat.st_size, idx_stat.st_mtime_ns)
         stat = path.stat()
         return (str(path), _normalized_format(fmt), stat.st_size, stat.st_mtime_ns)
 
     def _scan_structure(self, path: Path, fmt: str | None, cancellation: StructureCancellationToken | None = None, force_full_scan: bool = False) -> StructureSummary:
+        if _is_flashtraj_format(path, fmt):
+            return self._scan_flashtraj(path, cancellation)
         if _is_xyz_like_format(path, fmt):
             return self._scan_xyz_like(path, fmt, cancellation, force_full_scan=force_full_scan)
         if _is_native_indexed_format(path, fmt):
@@ -759,6 +952,96 @@ class StructureService:
                 return self._scan_structure_with_ase(path, fmt, cancellation)
         return self._scan_structure_with_ase(path, fmt, cancellation)
 
+    @contextmanager
+    def _acquire_flashtraj(self, path: Path) -> Iterator[FlashtrajHandle]:
+        from backend.app.services.structure_readers import READER_POOL
+
+        config = self.settings.viewer.ase
+        try:
+            with READER_POOL.acquire_flashtraj(
+                path,
+                num_threads=config.flashtraj_num_threads,
+                cache_chunks=config.flashtraj_cache_chunks,
+                cache_max_bytes=config.flashtraj_cache_max_mb * 1024 * 1024,
+            ) as handle:
+                yield handle
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError("STRUCTURE_PARSE_FAILED", f"FlashTraj could not parse {path.name}: {exc}", 400) from exc
+
+    def _validate_indexed_frame_count(self, path: Path, n_frames: int) -> None:
+        if n_frames <= 0:
+            raise AppError("STRUCTURE_PARSE_FAILED", f"ASE did not find any frames in {path.name}", 400)
+        self._validate_frame_limit(n_frames, indexed=True)
+
+    def _validate_frame_limit(self, n_frames: int, *, indexed: bool) -> None:
+        config = self.settings.viewer.ase
+        limit = config.max_indexed_frames if indexed else config.max_frames
+        if n_frames > limit:
+            raise AppError("STRUCTURE_TOO_MANY_FRAMES", f"Structure has more than {limit} frames", 413)
+
+    def _scan_flashtraj(
+        self, path: Path, cancellation: StructureCancellationToken | None = None,
+    ) -> StructureSummary:
+        with self._acquire_flashtraj(path) as handle:
+            if cancellation:
+                cancellation.check()
+            n_frames = handle.n_frames
+            self._validate_indexed_frame_count(path, n_frames)
+            self._validate_indexed_atom_count(path, handle.n_atoms)
+            last_frame = handle.read_frame_data(n_frames - 1)
+            self._validate_frame_data(last_frame, path)
+            return StructureSummary(
+                n_frames=n_frames,
+                n_atoms=handle.n_atoms,
+                last_atoms=None,
+                topology_stable=True,
+                detected_format="flashtraj",
+                last_frame_data=last_frame,
+                fast_flashtraj_index=FastFlashtrajIndex(chunk_frames=handle.chunk_frames),
+                file_incomplete=handle.had_truncated_tail,
+            )
+
+    @contextmanager
+    def _acquire_native_reader(self, path: Path, detected_format: str):
+        from backend.app.services.structure_readers import READER_POOL
+
+        try:
+            if detected_format == "traj":
+                with READER_POOL.acquire_traj(path) as handle:
+                    yield handle.n_frames, handle.read_frame_data, handle.read_frame_range
+                return
+            if detected_format == "db":
+                with READER_POOL.acquire_db(path) as handle:
+                    if handle is not None:
+                        yield handle.n_frames, handle.read_frame_data, handle.read_frame_range
+                        return
+                # ASE infers SQLite from a .db suffix, even if a JSON ASE
+                # database was written there explicitly.
+                with path.open("rb") as source:
+                    is_json = source.read(4096).lstrip().startswith(b"{")
+                if not is_json:
+                    # ASE's SQLite fallback initializes missing systems tables in
+                    # place. Preview must never create or modify a database.
+                    raise ValueError("Not a supported ASE SQLite or JSON database")
+                with connect(path, type="json", serial=True, use_lock_file=False) as database:
+                    n_frames = database.count()
+
+                    def read_range(start: int, end: int) -> list[FrameData]:
+                        return [
+                            _frame_data_from_db_row(row)
+                            for row in database.select(sort="id", offset=start, limit=end - start)
+                        ] if end > start else []
+
+                    yield n_frames, lambda index: read_range(index, index + 1)[0], read_range
+                return
+            raise ValueError(f"Unsupported native indexed format: {detected_format}")
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError("STRUCTURE_PARSE_FAILED", f"ASE could not parse {path.name}: {exc}", 400) from exc
+
     def _scan_native_indexed(
         self,
         path: Path,
@@ -767,68 +1050,46 @@ class StructureService:
     ) -> StructureSummary:
         cancellation = cancellation or StructureCancellationToken()
         detected_format = _detected_native_indexed_format(path, fmt)
-        try:
-            n_frames = self._native_frame_count(path, detected_format)
+        with self._acquire_native_reader(path, detected_format) as (n_frames, read_frame, _):
             cancellation.check()
-            if n_frames == 0:
-                raise AppError("STRUCTURE_PARSE_FAILED", f"ASE did not find any frames in {path.name}", 400)
-            if n_frames > self.settings.viewer.ase.max_frames:
-                raise AppError(
-                    "STRUCTURE_TOO_MANY_FRAMES",
-                    f"Structure has more than {self.settings.viewer.ase.max_frames} frames",
-                    413,
-                )
-
-            first_frame = self._read_native_frame(path, detected_format, 0)
-            self._validate_structure_frame(first_frame, path)
-            file_incomplete = False
-            effective_frames = n_frames
+            self._validate_indexed_frame_count(path, n_frames)
+            first_frame = read_frame(0)
+            self._validate_frame_data(first_frame, path)
             last_frame = None
             last_error: Exception | None = None
-            min_probe_index = max(0, n_frames - 8)
-            for candidate_idx in range(n_frames - 1, min_probe_index - 1, -1):
+            effective_frames = n_frames
+            for candidate_idx in range(n_frames - 1, max(0, n_frames - 8) - 1, -1):
                 cancellation.check()
                 try:
-                    candidate = self._read_native_frame(path, detected_format, candidate_idx)
-                    self._validate_structure_frame(candidate, path)
-                    last_frame = candidate
-                    effective_frames = candidate_idx + 1
-                    file_incomplete = candidate_idx < n_frames - 1
-                    break
+                    candidate = first_frame if candidate_idx == 0 else read_frame(candidate_idx)
+                    self._validate_frame_data(candidate, path)
                 except Exception as exc:
                     last_error = exc
                     continue
+                last_frame = candidate
+                effective_frames = candidate_idx + 1
+                break
             if last_frame is None:
-                if isinstance(last_error, AppError):
-                    raise last_error
-                raise AppError("STRUCTURE_PARSE_FAILED", f"ASE could not parse {path.name}: {last_error}", 400) from last_error
-            first_numbers = _frame_numbers(first_frame)
-            last_numbers = _frame_numbers(last_frame)
-            topology_stable = _frame_atom_count(first_frame) == _frame_atom_count(last_frame) and first_numbers == last_numbers
-        except AppError:
-            raise
-        except Exception as exc:
-            raise AppError("STRUCTURE_PARSE_FAILED", f"ASE could not parse {path.name}: {exc}", 400) from exc
+                assert last_error is not None
+                raise last_error
 
         return StructureSummary(
             n_frames=effective_frames,
-            n_atoms=_frame_atom_count(first_frame),
-            last_atoms=last_frame if isinstance(last_frame, Atoms) else None,
-            last_frame_data=last_frame if isinstance(last_frame, FrameData) else None,
-            topology_stable=topology_stable,
+            n_atoms=len(first_frame.numbers),
+            last_atoms=None,
+            last_frame_data=last_frame,
+            topology_stable=bool(np.array_equal(first_frame.numbers, last_frame.numbers)) and first_frame.pbc == last_frame.pbc,
             detected_format=detected_format,
             fast_native_index=FastNativeIndex(n_frames=effective_frames, detected_format=detected_format),
-            file_incomplete=file_incomplete,
+            file_incomplete=effective_frames < n_frames,
         )
 
-    def _native_frame_count(self, path: Path, detected_format: str) -> int:
-        if detected_format == "traj":
-            with Trajectory(str(path), "r") as trajectory:
-                return len(trajectory)
-        if detected_format == "db":
-            with connect(path, serial=True) as database:
-                return database.count()
-        raise ValueError(f"Unsupported native indexed format: {detected_format}")
+    def _validate_indexed_atom_count(self, path: Path, n_atoms: int) -> None:
+        if n_atoms <= 0:
+            raise AppError("STRUCTURE_PARSE_FAILED", f"ASE found an empty frame in {path.name}", 400)
+        limit = self.settings.viewer.ase.max_atoms
+        if n_atoms > limit:
+            raise AppError("STRUCTURE_TOO_MANY_ATOMS", f"Structure has {n_atoms} atoms; limit is {limit}", 413)
 
     def _find_xdatcar_last_frame_offset(self, path: Path) -> int | None:
         """从文件尾部反向搜索最后一个 'Direct configuration=' 的偏移。"""
@@ -1599,8 +1860,9 @@ class StructureService:
         if estimated_n_frames <= 0:
             estimated_n_frames = 1
         if estimated_n_frames > self.settings.viewer.ase.max_frames:
-            # 快速预览不限制帧数，仅估算
-            pass
+            # An estimate alone must not reject a valid file; let the exact
+            # scanner confirm the limit, stopping once it is reached.
+            raise FastParserUnsupported("Estimated XYZ frame count exceeds the configured limit")
 
         # 阶段3：反向扫描获取最后一帧
         last_frame_offset = self._find_xyz_last_frame_offset(path)
@@ -2223,6 +2485,14 @@ class StructureService:
             self._validate_frame_data(frame, path)
             return frame
 
+        if summary and summary.fast_flashtraj_index:
+            if index >= summary.n_frames:
+                raise AppError("FRAME_INDEX_OUT_OF_RANGE", f"Frame index is outside range: {index}", 404)
+            with self._acquire_flashtraj(path) as handle:
+                frame = handle.read_frame_data(index)
+            self._validate_frame_data(frame, path)
+            return frame
+
         if summary and summary.fast_native_index:
             if index >= summary.n_frames:
                 raise AppError("FRAME_INDEX_OUT_OF_RANGE", f"Frame index is outside range: {index}", 404)
@@ -2301,6 +2571,15 @@ class StructureService:
                 self._validate_frame_data(frame, path)
             return frames
 
+        if summary and summary.fast_flashtraj_index:
+            _profile_set(profile, "read_path", "fast_flashtraj")
+            end = min(start + count, summary.n_frames)
+            with self._acquire_flashtraj(path) as handle:
+                frames = handle.read_frame_range(start, end)
+            for frame in frames:
+                self._validate_frame_data(frame, path)
+            return frames
+
         if summary and summary.fast_native_index:
             _profile_set(profile, "read_path", f"fast_native:{summary.fast_native_index.detected_format}")
             end = min(start + count, summary.n_frames)
@@ -2363,31 +2642,13 @@ class StructureService:
 
         return frames
 
-    def _read_native_frame(self, path: Path, detected_format: str, index: int) -> Atoms | FrameData:
-        try:
-            if detected_format == "traj":
-                with Trajectory(str(path), "r") as trajectory:
-                    return _frame_data_from_trajectory(trajectory, index)
-            if detected_format == "db":
-                with connect(path, serial=True) as database:
-                    selection = database.count() if index == -1 else index + 1
-                    return _frame_data_from_db_row(database.get(selection))
-            raise ValueError(f"Unsupported native indexed format: {detected_format}")
-        except Exception as exc:
-            raise AppError("STRUCTURE_PARSE_FAILED", f"ASE could not parse {path.name}: {exc}", 400) from exc
+    def _read_native_frame(self, path: Path, detected_format: str, index: int) -> FrameData:
+        with self._acquire_native_reader(path, detected_format) as (_, read_frame, _):
+            return read_frame(index)
 
-    def _read_native_frame_range(self, path: Path, detected_format: str, start: int, end: int) -> list[Atoms | FrameData]:
-        try:
-            if detected_format == "traj":
-                with Trajectory(str(path), "r") as trajectory:
-                    return [_frame_data_from_trajectory(trajectory, index) for index in range(start, end)]
-            if detected_format == "db":
-                with connect(path, serial=True) as database:
-                    safe_end = min(end, database.count())
-                    return [_frame_data_from_db_row(database.get(index + 1)) for index in range(start, safe_end)]
-            raise ValueError(f"Unsupported native indexed format: {detected_format}")
-        except Exception as exc:
-            raise AppError("STRUCTURE_PARSE_FAILED", f"ASE could not parse {path.name}: {exc}", 400) from exc
+    def _read_native_frame_range(self, path: Path, detected_format: str, start: int, end: int) -> list[FrameData]:
+        with self._acquire_native_reader(path, detected_format) as (_, _, read_range):
+            return read_range(start, end)
 
     def _read_xdatcar_frame(self, path: Path, index: FastXdatcarIndex, frame_index: int) -> FrameData:
         try:
@@ -2687,6 +2948,7 @@ class StructureService:
                             frame_offsets.append(pos_start)
                             frame_cells.append(current_cell if current_cell is not None else ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)))
                             frame_energies.append(None)
+                            self._validate_frame_limit(len(frame_offsets), indexed=False)
                             frame_fmaxes.append(_outcar_fmax_from_forces(forces, n_atoms, fixed_indices))
                         continue
 
@@ -3035,7 +3297,40 @@ class StructureService:
         count: int,
         n_frames_total: int,
         profile: dict[str, Any] | None,
+        codec: StructureStreamCodec = "raw",
     ) -> bytes | None:
+        direct_format = summary.detected_format
+        if count > 0 and summary.topology_stable and direct_format in {"flashtraj", "traj"}:
+            from backend.app.services.structure_readers import READER_POOL
+
+            t_read_0 = _profile_start(profile)
+            acquire = self._acquire_flashtraj if direct_format == "flashtraj" else READER_POOL.acquire_traj
+            try:
+                with acquire(path) as handle:
+                    n_atoms = handle.n_atoms if direct_format == "flashtraj" else handle.header_n_atoms
+                    self._validate_indexed_frame_count(path, handle.n_frames)
+                    self._validate_indexed_atom_count(path, n_atoms)
+                    # A concurrent file replacement must not defeat the chunk budget.
+                    arrays = (
+                        handle.read_fixed_chunk_arrays(start, count)
+                        if n_atoms == summary.n_atoms and start + count <= handle.n_frames
+                        else None
+                    )
+            except AppError:
+                raise
+            except Exception as exc:
+                raise AppError("STRUCTURE_PARSE_FAILED", f"ASE could not parse {path.name}: {exc}", 400) from exc
+            if arrays is not None:
+                _profile_add_ms(profile, "read_frame_range_ms", t_read_0)
+                _profile_set(profile, "read_path", f"fast_{direct_format}_direct_arrays")
+                t_build_0 = _profile_start(profile)
+                payload = self._build_fixed_binary_payload_from_arrays(
+                    path=path, arrays=arrays, start=start, n_frames_total=n_frames_total,
+                    detected_format=direct_format, profile=profile, codec=codec,
+                )
+                _profile_add_ms(profile, "build_payload_total_ms", t_build_0)
+                return payload
+
         xdatcar_payload = self._try_build_xdatcar_fixed_binary_payload(
             path=path,
             summary=summary,
@@ -3043,6 +3338,7 @@ class StructureService:
             count=count,
             n_frames_total=n_frames_total,
             profile=profile,
+            codec=codec,
         )
         if xdatcar_payload is not None:
             return xdatcar_payload
@@ -3053,6 +3349,7 @@ class StructureService:
             count=count,
             n_frames_total=n_frames_total,
             profile=profile,
+            codec=codec,
         )
 
     def _try_build_plain_xyz_fixed_binary_payload(
@@ -3064,6 +3361,7 @@ class StructureService:
         count: int,
         n_frames_total: int,
         profile: dict[str, Any] | None,
+        codec: StructureStreamCodec = "raw",
     ) -> bytes | None:
         index = summary.fast_xyz_index
         if (
@@ -3109,6 +3407,7 @@ class StructureService:
             n_frames_total=n_frames_total,
             detected_format=summary.detected_format,
             profile=profile,
+            codec=codec,
         )
         _profile_add_ms(profile, "build_payload_total_ms", t_build_0)
         return payload
@@ -3122,6 +3421,7 @@ class StructureService:
         count: int,
         n_frames_total: int,
         profile: dict[str, Any] | None,
+        codec: StructureStreamCodec = "raw",
     ) -> bytes | None:
         index = summary.fast_xdatcar_index
         if index is None or not summary.topology_stable or count <= 0:
@@ -3148,6 +3448,7 @@ class StructureService:
             n_frames_total=n_frames_total,
             detected_format=summary.detected_format,
             profile=profile,
+            codec=codec,
         )
         _profile_add_ms(profile, "build_payload_total_ms", t_build_0)
         return payload
@@ -3237,15 +3538,13 @@ class StructureService:
 
         positions = positions_flat.reshape((count, n_atoms, 3))
         cells = np.zeros((count, 3, 3), dtype="<f4")
-        tags = np.zeros((count, n_atoms), dtype="<i4")
-        fixed_mask = np.zeros((count, n_atoms), dtype=np.uint8)
 
         return StructureChunkArrays(
             count=count,
             positions=positions,
             cells=cells,
-            tags=tags,
-            fixed_mask=fixed_mask,
+            tags=None,
+            fixed_mask=None,
             energy=energy,
             fmax=fmax,
             symbols=symbols,
@@ -3301,11 +3600,12 @@ class StructureService:
         cells = np.broadcast_to(cell, (count, 3, 3)).copy()
         _profile_add_ms(profile, "fixed_xdatcar_transform_ms", t_transform_0)
 
-        tags = np.zeros((count, index.n_atoms), dtype="<i4")
-        fixed_mask = np.zeros((count, index.n_atoms), dtype=np.uint8)
-        for atom_index in index.fixed_indices:
-            if 0 <= atom_index < index.n_atoms:
-                fixed_mask[:, atom_index] = 1
+        fixed_mask: np.ndarray | None = None
+        if index.fixed_indices:
+            fixed_mask = np.zeros((count, index.n_atoms), dtype=np.uint8)
+            for atom_index in index.fixed_indices:
+                if 0 <= atom_index < index.n_atoms:
+                    fixed_mask[:, atom_index] = 1
         energy = np.full((count,), np.nan, dtype="<f4")
         fmax = np.full((count,), np.nan, dtype="<f4")
 
@@ -3313,7 +3613,7 @@ class StructureService:
             count=count,
             positions=positions,
             cells=cells,
-            tags=tags,
+            tags=None,
             fixed_mask=fixed_mask,
             energy=energy,
             fmax=fmax,
@@ -3760,50 +4060,6 @@ class StructureService:
             numbers=[int(value) for value in atoms.get_atomic_numbers()],
         )
 
-    def _build_binary_payload(
-        self,
-        *,
-        path: Path,
-        frames: list[Atoms],
-        start: int,
-        n_frames_total: int,
-        detected_format: str | None,
-        profile: dict[str, Any] | None = None,
-    ) -> bytes:
-        t_normalize_0 = _profile_start(profile)
-        normalized = [_normalize_atoms_atom_level(frame) for frame in frames]
-        _profile_add_ms(profile, "normalize_atoms_ms", t_normalize_0)
-        return self._build_binary_payload_from_normalized(
-            path=path,
-            frames=normalized,
-            start=start,
-            n_frames_total=n_frames_total,
-            detected_format=detected_format,
-            profile=profile,
-        )
-
-    def _build_binary_payload_from_data(
-        self,
-        *,
-        path: Path,
-        frames: list[FrameData],
-        start: int,
-        n_frames_total: int,
-        detected_format: str | None,
-        profile: dict[str, Any] | None = None,
-    ) -> bytes:
-        t_normalize_0 = _profile_start(profile)
-        normalized = [_normalize_frame_data_atom_level(frame) for frame in frames]
-        _profile_add_ms(profile, "normalize_frame_data_ms", t_normalize_0)
-        return self._build_binary_payload_from_normalized(
-            path=path,
-            frames=normalized,
-            start=start,
-            n_frames_total=n_frames_total,
-            detected_format=detected_format,
-            profile=profile,
-        )
-
     def _build_fixed_binary_payload_from_arrays(
         self,
         *,
@@ -3813,16 +4069,20 @@ class StructureService:
         n_frames_total: int,
         detected_format: str | None,
         profile: dict[str, Any] | None = None,
+        codec: StructureStreamCodec = "raw",
+        frame_indices: list[int] | None = None,
     ) -> bytes:
         _profile_set(profile, "topology", "fixed")
         count = arrays.count
         n_atoms = int(arrays.positions.shape[1])
         binary_arrays: dict[str, dict[str, Any]] = {}
-        binary_parts: list[bytes] = []
+        binary_parts: list[bytes | memoryview] = []
         offset = 0
 
-        def add_array(name: str, array: np.ndarray, *, alignment: int) -> None:
+        def add_array(name: str, array: np.ndarray | None, *, alignment: int) -> None:
             nonlocal offset
+            if array is None:
+                return
             if alignment > 1:
                 padding_size = (alignment - (offset % alignment)) % alignment
                 if padding_size:
@@ -3830,17 +4090,26 @@ class StructureService:
                     offset += padding_size
             contiguous = np.ascontiguousarray(array)
             t_add_array_0 = _profile_start(profile)
-            data = contiguous.tobytes()
+            view = memoryview(contiguous).cast("B")
+            byte_length = view.nbytes
             _profile_add_ms(profile, "add_array_tobytes_ms", t_add_array_0)
             binary_arrays[name] = {
                 "offset": offset,
-                "byte_length": len(data),
+                "byte_length": byte_length,
                 "shape": list(contiguous.shape),
             }
-            binary_parts.append(data)
-            offset += len(data)
+            binary_parts.append(view)
+            offset += byte_length
 
-        add_array("positions", arrays.positions, alignment=4)
+        encoded = _encode_qdelta16_positions(arrays.positions) if codec == "qdelta16" else None
+        if encoded is None:
+            add_array("positions", arrays.positions, alignment=4)
+        else:
+            q0, split = encoded
+            add_array("positions_q0", q0, alignment=4)
+            add_array("positions_qdelta_split", split, alignment=1)
+        if frame_indices is not None:
+            add_array("frame_indices", np.asarray(frame_indices, dtype="<i4"), alignment=4)
         add_array("cells", arrays.cells, alignment=4)
         add_array("tags", arrays.tags, alignment=4)
         add_array("energy", arrays.energy, alignment=4)
@@ -3865,19 +4134,22 @@ class StructureService:
             "arrays": binary_arrays,
             "nan_means_null": ["energy", "fmax"],
         }
+        if encoded is not None:
+            header["positions_encoding"] = "qdelta16-split-v1"
+            header["positions_scale"] = QDELTA16_SCALE
         t_header_0 = _profile_start(profile)
         header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         header_padding = b"\0" * ((4 - (len(header_bytes) % 4)) % 4)
         _profile_add_ms(profile, "header_json_ms", t_header_0)
 
         t_join_0 = _profile_start(profile)
-        payload = (
-            STRUCTURE_BINARY_MAGIC
-            + struct.pack("<I", len(header_bytes))
-            + header_bytes
-            + header_padding
-            + b"".join(binary_parts)
-        )
+        payload = b"".join([
+            STRUCTURE_BINARY_MAGIC,
+            struct.pack("<I", len(header_bytes)),
+            header_bytes,
+            header_padding,
+            *binary_parts,
+        ])
         _profile_add_ms(profile, "payload_join_ms", t_join_0)
         _profile_set(profile, "payload_bytes", len(payload))
         return payload
@@ -3889,7 +4161,11 @@ class StructureService:
         first_n = frames[0]["atom_count"]
         first_numbers = frames[0]["numbers"]
         for frame in frames[1:]:
-            if frame["atom_count"] != first_n or frame["numbers"] != first_numbers:
+            if (
+                frame["atom_count"] != first_n
+                or frame["numbers"] != first_numbers
+                or frame["pbc"] != frames[0]["pbc"]
+            ):
                 return False, None, None
         return True, first_n, first_numbers
 
@@ -3902,12 +4178,14 @@ class StructureService:
         n_frames_total: int,
         detected_format: str | None,
         profile: dict[str, Any] | None = None,
+        codec: StructureStreamCodec = "raw",
+        frame_indices: list[int] | None = None,
     ) -> bytes:
         if not frames:
             raise AppError("FRAME_INDEX_OUT_OF_RANGE", "Requested frame chunk is empty", 404)
 
         t_topology_0 = _profile_start(profile)
-        is_fixed, n_atoms, first_numbers = self._are_normalized_frames_fixed_topology(frames)
+        is_fixed, n_atoms, _ = self._are_normalized_frames_fixed_topology(frames)
         _profile_add_ms(profile, "topology_check_ms", t_topology_0)
         count = len(frames)
         _profile_set(profile, "topology", "fixed" if is_fixed else "variable")
@@ -3933,70 +4211,16 @@ class StructureService:
                     fmax[local_index] = frame["fmax"]
             _profile_add_ms(profile, "array_fill_ms", t_array_fill_0)
 
-            arrays: dict[str, dict[str, Any]] = {}
-            binary_parts: list[bytes] = []
-            offset = 0
-
-            def add_array(name: str, array: np.ndarray, *, alignment: int) -> None:
-                nonlocal offset
-                if alignment > 1:
-                    padding_size = (alignment - (offset % alignment)) % alignment
-                    if padding_size:
-                        binary_parts.append(b"\0" * padding_size)
-                        offset += padding_size
-                contiguous = np.ascontiguousarray(array)
-                t_add_array_0 = _profile_start(profile)
-                data = contiguous.tobytes()
-                _profile_add_ms(profile, "add_array_tobytes_ms", t_add_array_0)
-                arrays[name] = {
-                    "offset": offset,
-                    "byte_length": len(data),
-                    "shape": list(contiguous.shape),
-                }
-                binary_parts.append(data)
-                offset += len(data)
-
-            add_array("positions", positions, alignment=4)
-            add_array("cells", cells, alignment=4)
-            add_array("tags", tags, alignment=4)
-            add_array("energy", energy, alignment=4)
-            add_array("fmax", fmax, alignment=4)
-            add_array("fixed_mask", fixed_mask, alignment=1)
-
-            header = {
-                "version": 1,
-                "dtype": "float32-le",
-                "int_dtype": "int32-le",
-                "start": start,
-                "count": count,
-                "n_frames_total": n_frames_total,
-                "n_atoms": n_atoms,
-                "topology_stable": True,
-                "path": str(path),
-                "name": path.name,
-                "format": detected_format,
-                "symbols": frames[0]["symbols"],
-                "numbers": [int(value) for value in first_numbers],
-                "pbc": [bool(value) for value in frames[0]["pbc"]],
-                "arrays": arrays,
-                "nan_means_null": ["energy", "fmax"],
-            }
-            t_header_0 = _profile_start(profile)
-            header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            header_padding = b"\0" * ((4 - (len(header_bytes) % 4)) % 4)
-            _profile_add_ms(profile, "header_json_ms", t_header_0)
-
-            t_join_0 = _profile_start(profile)
-            payload = (
-                STRUCTURE_BINARY_MAGIC
-                + struct.pack("<I", len(header_bytes))
-                + header_bytes
-                + header_padding
-                + b"".join(binary_parts)
+            return self._build_fixed_binary_payload_from_arrays(
+                path=path,
+                arrays=StructureChunkArrays(
+                    count=count, positions=positions, cells=cells, tags=tags, fixed_mask=fixed_mask,
+                    energy=energy, fmax=fmax, symbols=frames[0]["symbols"],
+                    numbers=frames[0]["numbers_array"], pbc=frames[0]["pbc"],
+                ),
+                start=start, n_frames_total=n_frames_total, detected_format=detected_format,
+                profile=profile, codec=codec, frame_indices=frame_indices,
             )
-            _profile_add_ms(profile, "payload_join_ms", t_join_0)
-            _profile_set(profile, "payload_bytes", len(payload))
-            return payload
 
         # Variable-topology path
         return self._build_variable_binary_payload(
@@ -4005,6 +4229,7 @@ class StructureService:
             start=start,
             n_frames_total=n_frames_total,
             detected_format=detected_format,
+            frame_indices=frame_indices,
         )
 
     def _build_binary_payload_from_frames(
@@ -4016,36 +4241,24 @@ class StructureService:
         n_frames_total: int,
         detected_format: str | None,
         profile: dict[str, Any] | None = None,
+        codec: StructureStreamCodec = "raw",
+        frame_indices: list[int] | None = None,
     ) -> bytes:
         if not frames:
             raise AppError("FRAME_INDEX_OUT_OF_RANGE", "Requested frame chunk is empty", 404)
-        if isinstance(frames[0], FrameData):
-            frame_data = []
-            for frame in frames:
-                if not isinstance(frame, FrameData):
-                    raise AppError("STRUCTURE_PARSE_FAILED", "Mixed frame data is not supported", 400)
-                frame_data.append(frame)
-            return self._build_binary_payload_from_data(
-                path=path,
-                frames=frame_data,
-                start=start,
-                n_frames_total=n_frames_total,
-                detected_format=detected_format,
-                profile=profile,
-            )
-
-        atoms_frames = []
-        for frame in frames:
-            if isinstance(frame, FrameData):
-                raise AppError("STRUCTURE_PARSE_FAILED", "Mixed frame data is not supported", 400)
-            atoms_frames.append(frame)
-        return self._build_binary_payload(
-            path=path,
-            frames=atoms_frames,
-            start=start,
-            n_frames_total=n_frames_total,
-            detected_format=detected_format,
-            profile=profile,
+        t_normalize_0 = _profile_start(profile)
+        normalized = [
+            _normalize_frame_data_atom_level(frame) if isinstance(frame, FrameData)
+            else _normalize_atoms_atom_level(frame)
+            for frame in frames
+        ]
+        _profile_add_ms(
+            profile, "normalize_frame_data_ms" if isinstance(frames[0], FrameData) else "normalize_atoms_ms",
+            t_normalize_0,
+        )
+        return self._build_binary_payload_from_normalized(
+            path=path, frames=normalized, start=start, n_frames_total=n_frames_total,
+            detected_format=detected_format, profile=profile, codec=codec, frame_indices=frame_indices,
         )
 
     def _build_variable_binary_payload(
@@ -4057,6 +4270,7 @@ class StructureService:
         n_frames_total: int,
         detected_format: str | None,
         profile: dict[str, Any] | None = None,
+        frame_indices: list[int] | None = None,
     ) -> bytes:
         _profile_set(profile, "topology", "variable")
         count = len(frames)
@@ -4121,6 +4335,8 @@ class StructureService:
             binary_parts.append(data)
             array_offset += len(data)
 
+        if frame_indices is not None:
+            add_array("frame_indices", np.asarray(frame_indices, dtype="<i4"), alignment=4)
         add_array("frame_atom_counts", frame_atom_counts, alignment=4)
         add_array("positions", positions, alignment=4)
         add_array("numbers", numbers, alignment=4)
@@ -4166,6 +4382,37 @@ class StructureService:
         _profile_add_ms(profile, "payload_join_ms", t_join_0)
         _profile_set(profile, "payload_bytes", len(payload))
         return payload
+
+
+def _encode_qdelta16_positions(positions: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    count, n_atoms, _ = positions.shape
+    if count < 2 or n_atoms == 0:
+        return None
+
+    def quantize(frame: np.ndarray) -> np.ndarray | None:
+        quantized = np.rint(np.asarray(frame, dtype=np.float64) * QDELTA16_SCALE)
+        if not np.isfinite(quantized).all() or quantized.min() < -2**31 or quantized.max() > 2**31 - 1:
+            return None
+        return quantized.astype(np.int64)
+
+    previous = quantize(positions[0])
+    if previous is None:
+        return None
+    q0 = previous.astype("<i4")
+    # Limit int64 working memory to one frame rather than an entire stream block.
+    split = np.empty((2, count - 1, n_atoms, 3), dtype=np.uint8)
+    for slot, frame in enumerate(positions[1:]):
+        current = quantize(frame)
+        if current is None:
+            return None
+        delta = current - previous
+        if delta.min() < -32767 or delta.max() > 32767:
+            return None
+        delta_bytes = delta.astype("<i2").view(np.uint8).reshape(n_atoms, 3, 2)
+        split[0, slot] = delta_bytes[..., 0]
+        split[1, slot] = delta_bytes[..., 1]
+        previous = current
+    return q0, split
 
 
 def _normalize_atoms_atom_level(atoms: Atoms) -> dict[str, Any]:
@@ -4248,61 +4495,6 @@ def _frame_data_from_db_row(row: Any) -> FrameData:
     )
 
 
-def _frame_data_from_trajectory(trajectory: Any, index: int) -> FrameData:
-    backend = trajectory.backend[index]
-    if "numbers" in backend:
-        numbers = np.asarray(backend.numbers, dtype=np.int32)
-        pbc_values = np.asarray(backend.pbc, dtype=bool).reshape(-1)
-        constraints = backend.get("constraints", "[]")
-    else:
-        numbers = np.asarray(trajectory.numbers, dtype=np.int32)
-        pbc_values = np.asarray(trajectory.pbc, dtype=bool).reshape(-1)
-        constraints = trajectory.constraints
-    if pbc_values.size != 3:
-        raise ValueError("ASE trajectory frame has invalid pbc")
-
-    tags_value = backend.get("tags")
-    tags = None if tags_value is None else np.asarray(tags_value, dtype=np.int32)
-    decoded_constraints = _decode_constraints(constraints)
-    fixed_indices = tuple(_extract_fixed_indices_from_constraints(decoded_constraints, int(numbers.shape[0])))
-
-    energy = None
-    forces = None
-    if "calculator" in backend:
-        calculator = backend.calculator
-        for key in ("energy", "free_energy"):
-            if key in calculator:
-                energy = _safe_float(calculator.get(key))
-                if energy is not None:
-                    break
-        if "forces" in calculator:
-            forces = calculator.get("forces")
-
-    positions = np.asarray(backend.positions, dtype="<f4")
-    cell = np.asarray(backend.cell, dtype="<f4")
-    if energy is not None and decoded_constraints:
-        constraint_atoms = Atoms(
-            positions=np.asarray(backend.positions, dtype=np.float64),
-            numbers=numbers,
-            cell=np.asarray(backend.cell, dtype=np.float64),
-            pbc=pbc_values,
-            constraint=decoded_constraints,
-        )
-        energy = _apply_constraint_energy_correction(energy, constraint_atoms)
-
-    return FrameData(
-        positions=positions,
-        numbers=numbers,
-        symbols=tuple(chemical_symbols[int(value)] for value in numbers),
-        cell=cell,
-        pbc=tuple(bool(value) for value in pbc_values.tolist()),  # type: ignore[arg-type]
-        tags=tags,
-        fixed_indices=fixed_indices,
-        energy=energy,
-        fmax=_extract_fmax_from_forces(forces, int(numbers.shape[0]), fixed_indices),
-    )
-
-
 def _rounded_float32_list(values: Any, digits: int) -> list[list[float]]:
     array = np.asarray(values, dtype=np.float32).astype(np.float64)
     return np.round(array, digits).tolist()
@@ -4320,6 +4512,13 @@ def _is_xyz_like_format(path: Path, fmt: str | None) -> bool:
     if normalized is not None:
         return normalized in {"xyz", "extxyz"}
     return path.suffix.lower() in {".xyz", ".extxyz"}
+
+
+def _is_flashtraj_format(path: Path, fmt: str | None) -> bool:
+    normalized = _normalized_format(fmt)
+    if normalized is not None:
+        return normalized in {"flashtraj", "ftraj"}
+    return path.suffix.lower() == ".ftraj"
 
 
 def _is_native_indexed_format(path: Path, fmt: str | None) -> bool:

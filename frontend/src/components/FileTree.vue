@@ -173,8 +173,8 @@
               @error="handleSystemIconError(item)"
             />
             <el-icon v-else class="file-kind-icon">
-              <Folder v-if="item.type === 'directory'" />
-              <View v-else-if="isPreviewableItem(item)" />
+              <View v-if="isPreviewableItem(item)" />
+              <Folder v-else-if="item.type === 'directory'" />
               <Document v-else />
             </el-icon>
             <el-icon

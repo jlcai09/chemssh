@@ -19,6 +19,10 @@ class StructureConcurrencyMiddleware:
             return
 
         # Slow streams must not occupy the foreground read slots.
-        slots = self.stream_slots if path.endswith("/frames.stream") else self.read_slots
+        slots = (
+            self.stream_slots
+            if path.endswith(("/frames.stream", "/frames.bin-stream"))
+            else self.read_slots
+        )
         async with slots:
             await self.app(scope, receive, send)

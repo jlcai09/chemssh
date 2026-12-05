@@ -29,6 +29,9 @@ dev = [
   "httpx>=0.28",
   "pytest>=8.3"
 ]
+flashtraj = [
+  "flashtraj>=0.1.0"
+]
 
 [project.scripts]
 chemssh = "backend.app.cli:main"

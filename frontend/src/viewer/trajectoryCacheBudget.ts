@@ -1,7 +1,8 @@
 import type { AseFrame } from '../types/structure.ts'
 
-export const VIEWER_TRAJECTORY_BUDGET = 256 * 1024 * 1024
-export const SHARED_TRAJECTORY_BUDGET = 512 * 1024 * 1024
+export const VIEWER_TRAJECTORY_BUDGET = 1536 * 1024 * 1024
+export const DENSE_TRAJECTORY_BUDGET = 1024 * 1024 * 1024
+export const SHARED_TRAJECTORY_BUDGET = 2 * 1024 * 1024 * 1024
 
 export interface CompactAseFrame {
   readonly compact: true
@@ -158,12 +159,11 @@ export class TrajectoryCacheBudget {
     return Math.min(this.viewerLimit, this.totalLimit)
   }
 
-  // Elastic per-viewer cap for non-evictable dense reservations: a sole active
-  // trajectory viewer can use the full single-viewer cap (256 MiB), while
-  // concurrent viewers elastically share the remaining 512 MiB shared pool.
+  // Keep the non-evictable dense cap below the on-demand cache cap.
+  // Dense reservations must fit without evicting another viewer's frames.
   private denseLimitFor(state: ViewerCacheState) {
     const usedByOthers = Math.max(0, this.used - state.bytes)
-    return Math.min(this.singleViewerCap(), Math.max(0, this.totalLimit - usedByOthers))
+    return Math.min(DENSE_TRAJECTORY_BUDGET, this.singleViewerCap(), Math.max(0, this.totalLimit - usedByOthers))
   }
 
   private remove(entry: CacheEntry) {

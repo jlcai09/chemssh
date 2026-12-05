@@ -256,7 +256,7 @@ export class ChemSSHStructureViewer {
     this.root.style.background = this.style.backgroundColor
     this.renderer.setStyle(this.style)
     if (previous.mode !== this.style.mode || previous.atomScale !== this.style.atomScale) this.invalidateProjectedAtoms()
-    this.requestRender()
+    if (this.frame) this.requestRender()
   }
 
   setAllAtomsDisplayMode(mode: ViewerStyleMode) {
@@ -480,6 +480,44 @@ export class ChemSSHStructureViewer {
     }
   }
 
+  prepareForStructureSwitch() {
+    if (this.rafHandle) {
+      window.cancelAnimationFrame(this.rafHandle)
+      this.rafHandle = 0
+    }
+    this.trajectory = null
+    this.sourceFrame = null
+    this.frame = null
+    this.bonds = []
+    this.sourceAtomModes = null
+    this.displayAtomModes = null
+    this.followSelection = false
+    this.moleculeWrappedFrameIndex = null
+    this.moleculeWrappedPositions = null
+    this.pendingMoleculeWrapBounds = false
+    this.selectedAtomOrder = []
+    this.hoveredAtom = null
+    this.selectionStart = null
+    this.selectionEnd = null
+    this.isDragging = false
+    this.isRightButtonDown = false
+    this.rightDragStarted = false
+    this.lastLeftClickTime = 0
+    this.lastLeftClickAtom = null
+    this.projectedAtoms = []
+    this.clearProjectedPickBuckets()
+    this.projectedAtomsDirty = true
+    this.renderer.resetStructureState()
+  }
+
+  renderNow() {
+    if (this.rafHandle) {
+      window.cancelAnimationFrame(this.rafHandle)
+      this.rafHandle = 0
+    }
+    this.render()
+  }
+
   resetAtomStates() {
     this.sourceAtomModes = null
     this.displayAtomModes = null
@@ -498,7 +536,7 @@ export class ChemSSHStructureViewer {
 
   setLabelOptions(options: LabelOptions) {
     this.labelOptions = { ...this.labelOptions, ...options }
-    this.requestRender()
+    if (this.frame) this.requestRender()
   }
 
   setFixedAtomOptions(options: FixedAtomOptions) {

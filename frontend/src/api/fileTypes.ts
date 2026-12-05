@@ -21,13 +21,15 @@ const STRUCTURE_FALLBACK_EXTENSIONS = new Set([
   '.gjf',
   '.com',
   '.fdf',
-  '.pwi'
+  '.pwi',
+  '.ftraj'
 ])
 
 const STRUCTURE_FALLBACK_NAMES = new Set(['vasp.xml', 'vasprun.xml'])
 const VASP_STRUCTURE_NAME_TOKENS = ['POSCAR', 'CONTCAR', 'XDATCAR', 'OUTCAR']
 const BINARY_STRUCTURE_EXTENSIONS = new Set([
   '.traj',
+  '.ftraj',
   '.db',
   '.sqlite',
   '.sqlite3',
@@ -41,7 +43,7 @@ const BINARY_STRUCTURE_EXTENSIONS = new Set([
   '.npy',
   '.npz'
 ])
-const BINARY_STRUCTURE_FORMATS = new Set(['traj', 'db', 'sqlite', 'dcd', 'xtc', 'trr', 'h5', 'hdf5'])
+const BINARY_STRUCTURE_FORMATS = new Set(['traj', 'flashtraj', 'db', 'sqlite', 'dcd', 'xtc', 'trr', 'h5', 'hdf5'])
 
 export function pathBaseName(path: string) {
   return path.split(/[\\/]/).pop() ?? path
@@ -59,6 +61,10 @@ export function isForcedStructureName(name: string) {
 
 export function isStructurePreviewItem(item: Pick<FileItem, 'name' | 'preview_type'>) {
   return item.preview_type === 'structure' || isForcedStructureName(item.name)
+}
+
+export function isStructureBundleDirectory(item: Pick<FileItem, 'type' | 'preview_type'>) {
+  return item.type === 'directory' && item.preview_type === 'structure'
 }
 
 export function isStructurePreviewPath(path: string, previewType?: PreviewType | null) {

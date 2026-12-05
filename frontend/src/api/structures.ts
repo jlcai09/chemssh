@@ -7,7 +7,9 @@ import type {
   AseFragmentResponse,
   AseFrame,
   AseFrameChunk,
+  AseFrameChunkHeader,
   AseFrameJsonChunk,
+  AseMetricsResponse,
   AsePreviewResponse,
   BinaryArraySpec,
   StructureSource
@@ -52,6 +54,10 @@ export function readAseFrameChunk(path: string, start: number, count: number, fo
   return readStructureFrameChunk(ASE_STRUCTURE_SOURCE, path, start, count, format, force, options)
 }
 
+export function readAseMetrics(path: string, format?: string | null, force = false, points = 512, options: StructureRequestOptions = {}) {
+  return readStructureMetrics(ASE_STRUCTURE_SOURCE, path, format, force, points, options)
+}
+
 export function readStructurePreview(
   source: StructureSource | null | undefined,
   path: string,
@@ -77,6 +83,19 @@ export function readStructureFrameJsonChunk(source: StructureSource | null | und
   params.set('start', String(start))
   params.set('count', String(count))
   return request<AseFrameJsonChunk>(`${sourceBase(source)}/frames?${params.toString()}`, { signal: options.signal })
+}
+
+export function readStructureMetrics(
+  source: StructureSource | null | undefined,
+  path: string,
+  format?: string | null,
+  force = false,
+  points = 512,
+  options: StructureRequestOptions = {}
+) {
+  const params = aseQuery(path, format, force)
+  params.set('points', String(points))
+  return request<AseMetricsResponse>(`${sourceBase(source)}/metrics?${params.toString()}`, { signal: options.signal })
 }
 
 export function queryStructureFragments(
@@ -150,14 +169,18 @@ export function parseStructureBinaryChunk(buffer: ArrayBuffer): AseFrameChunk {
   const headerLength = view.getUint32(4, true)
   const headerStart = 8
   const headerEnd = headerStart + headerLength
-  const header = JSON.parse(new TextDecoder().decode(buffer.slice(headerStart, headerEnd)))
+  const header: AseFrameChunkHeader = JSON.parse(new TextDecoder().decode(buffer.slice(headerStart, headerEnd)))
   const padding = (4 - (headerLength % 4)) % 4
   const dataStart = headerEnd + padding
 
   function ensureArrayBounds(spec: BinaryArraySpec | undefined, elementSize: number, name: string) {
     if (!spec) return
-    if (spec.offset < 0 || spec.byte_length < 0 || dataStart + spec.offset + spec.byte_length > buffer.byteLength) {
+    if (!Number.isSafeInteger(spec.offset) || !Number.isSafeInteger(spec.byte_length) ||
+        spec.offset < 0 || spec.byte_length < 0 || dataStart + spec.offset + spec.byte_length > buffer.byteLength) {
       throw new ApiError('INVALID_STRUCTURE_BINARY', `Structure binary array ${name} is out of bounds`)
+    }
+    if (spec.offset % elementSize !== 0) {
+      throw new ApiError('INVALID_STRUCTURE_BINARY', `Structure binary array ${name} is misaligned`)
     }
     if (spec.byte_length % elementSize !== 0) {
       throw new ApiError('INVALID_STRUCTURE_BINARY', `Structure binary array ${name} has invalid byte length`)
@@ -188,8 +211,44 @@ export function parseStructureBinaryChunk(buffer: ArrayBuffer): AseFrameChunk {
     }
   }
 
-  const positions = floatArray(header.arrays.positions, 'positions')
-  if (!positions) throw new ApiError('INVALID_STRUCTURE_BINARY', 'Structure binary payload has no positions array')
+  const frameIndices = intArray(header.arrays.frame_indices, 'frame_indices')
+  if (frameIndices) assertLength('frame_indices', frameIndices.length, header.count)
+
+  let positions: Float32Array
+  if (header.positions_encoding === 'qdelta16-split-v1') {
+    const frameLen = header.n_atoms * 3
+    const planeLen = (header.count - 1) * frameLen
+    const scale = header.positions_scale || 1000
+    if (header.frame_encoding || !Number.isSafeInteger(header.n_atoms) ||
+        !Number.isSafeInteger(header.count) || frameLen <= 0 || header.count < 2 ||
+        !Number.isFinite(scale) || scale <= 0) {
+      throw new ApiError('INVALID_STRUCTURE_BINARY', 'Invalid quantized structure binary metadata')
+    }
+    const q0 = intArray(header.arrays.positions_q0, 'positions_q0')
+    const split = uint8Array(header.arrays.positions_qdelta_split, 'positions_qdelta_split')
+    assertLength('positions_q0', q0?.length, frameLen)
+    assertLength('positions_qdelta_split', split?.length, 2 * planeLen)
+    if (!q0 || !split) throw new ApiError('INVALID_STRUCTURE_BINARY', 'Missing quantized positions arrays')
+
+    positions = new Float32Array(header.count * frameLen)
+    const acc = q0.slice()
+    const invScale = 1 / scale
+    for (let j = 0; j < frameLen; j++) positions[j] = acc[j] * invScale
+    for (let f = 1; f < header.count; f++) {
+      for (let j = 0; j < frameLen; j++) {
+        const k = (f - 1) * frameLen + j
+        acc[j] += ((split[k] | (split[planeLen + k] << 8)) << 16) >> 16
+        positions[f * frameLen + j] = acc[j] * invScale
+      }
+    }
+  } else {
+    if (header.positions_encoding !== undefined) {
+      throw new ApiError('INVALID_STRUCTURE_BINARY', `Unsupported structure binary positions encoding: ${header.positions_encoding}`)
+    }
+    const rawPositions = floatArray(header.arrays.positions, 'positions')
+    if (!rawPositions) throw new ApiError('INVALID_STRUCTURE_BINARY', 'Structure binary payload has no positions array')
+    positions = rawPositions
+  }
 
   if (header.frame_encoding === 'variable-atoms-v1') {
     const frameAtomCounts = intArray(header.arrays.frame_atom_counts, 'frame_atom_counts')
@@ -228,6 +287,7 @@ export function parseStructureBinaryChunk(buffer: ArrayBuffer): AseFrameChunk {
       fixedMask,
       energy,
       fmax,
+      frameIndices,
       frameAtomCounts,
       numbers,
       pbc
@@ -246,9 +306,310 @@ export function parseStructureBinaryChunk(buffer: ArrayBuffer): AseFrameChunk {
     cells: floatArray(header.arrays.cells, 'cells') ?? new Float32Array(),
     tags: intArray(header.arrays.tags, 'tags'),
     fixedMask: uint8Array(header.arrays.fixed_mask, 'fixed_mask'),
+    frameIndices,
     energy: floatArray(header.arrays.energy, 'energy'),
     fmax: floatArray(header.arrays.fmax, 'fmax')
   }
+}
+
+export interface StructureStreamHandle {
+  close: () => void
+}
+
+export interface StructureBinaryStreamOptions {
+  start?: number
+  codec?: 'raw' | 'qdelta16'
+  stride?: number
+  // Fetch transparently decodes Brotli: bytes are per read, not encoded wire bytes.
+  onWireChunk?: (info: { bytes: number; elapsedMs: number }) => void
+}
+
+const CWS1_RECORD_CHUNK = 1
+const CWS1_RECORD_DONE = 2
+const CWS1_RECORD_ERROR = 3
+const CWS1_MAX_RECORD_BYTES = 128 * 1024 * 1024
+
+export interface Cws1RecordCallbacks {
+  onChunk: (payload: ArrayBuffer) => void
+  onDone: (nFrames: number) => void
+  onError: (error: Error) => void
+}
+
+/**
+ * Incremental zero-quadratic parser for the CWS1 binary trajectory stream:
+ *   4-byte magic ("CWS1") + sequence of [type: u8][length: u32-le][payload]
+ */
+export function createCws1StreamParser(callbacks: Cws1RecordCallbacks) {
+  let state: 'magic' | 'header' | 'payload' | 'finished' = 'magic'
+  const magicBuf = new Uint8Array(4)
+  let magicPos = 0
+  const headerBuf = new Uint8Array(5)
+  const headerView = new DataView(headerBuf.buffer)
+  let headerPos = 0
+  let recordType = 0
+  let payloadBuf: Uint8Array | null = null
+  let payloadPos = 0
+  const textDecoder = new TextDecoder()
+
+  const fail = (err: Error) => {
+    if (state === 'finished') return
+    state = 'finished'
+    callbacks.onError(err)
+  }
+
+  const dispatchRecord = (type: number, payload: Uint8Array): boolean => {
+    if (type === CWS1_RECORD_CHUNK) {
+      callbacks.onChunk(payload.buffer as ArrayBuffer)
+      return state !== 'finished'
+    }
+    if (type === CWS1_RECORD_DONE) {
+      state = 'finished'
+      try {
+        const info = JSON.parse(textDecoder.decode(payload))
+        callbacks.onDone(Number(info?.n_frames ?? 0))
+      } catch {
+        callbacks.onDone(0)
+      }
+      return false
+    }
+    if (type === CWS1_RECORD_ERROR) {
+      let code = 'STREAM_ERROR'
+      let message = 'Binary stream failed'
+      try {
+        const info = JSON.parse(textDecoder.decode(payload))
+        code = info?.code ?? code
+        message = info?.message ?? message
+      } catch {
+        // keep fallback error message
+      }
+      fail(new ApiError(code, message, 500))
+      return false
+    }
+    fail(new ApiError('INVALID_STRUCTURE_BINARY', `Unsupported structure stream record type: ${type}`))
+    return false
+  }
+
+  return {
+    get finished() {
+      return state === 'finished'
+    },
+    push(chunk: Uint8Array) {
+      let offset = 0
+      const len = chunk.byteLength
+      while (offset < len && state !== 'finished') {
+        if (state === 'magic') {
+          const take = Math.min(4 - magicPos, len - offset)
+          magicBuf.set(chunk.subarray(offset, offset + take), magicPos)
+          magicPos += take
+          offset += take
+          if (magicPos === 4) {
+            if (magicBuf[0] !== 0x43 || magicBuf[1] !== 0x57 || magicBuf[2] !== 0x53 || magicBuf[3] !== 0x31) {
+              fail(new ApiError('INVALID_STRUCTURE_BINARY', 'Invalid structure binary stream magic'))
+              return
+            }
+            state = 'header'
+            headerPos = 0
+          }
+          continue
+        }
+
+        if (state === 'header') {
+          const take = Math.min(5 - headerPos, len - offset)
+          headerBuf.set(chunk.subarray(offset, offset + take), headerPos)
+          headerPos += take
+          offset += take
+          if (headerPos === 5) {
+            recordType = headerBuf[0]
+            const payloadLen = headerView.getUint32(1, true)
+            if (payloadLen > CWS1_MAX_RECORD_BYTES) {
+              fail(new ApiError('INVALID_STRUCTURE_BINARY', `Structure stream record too large: ${payloadLen}`))
+              return
+            }
+            payloadBuf = new Uint8Array(payloadLen)
+            payloadPos = 0
+            if (payloadLen === 0) {
+              const keepGoing = dispatchRecord(recordType, payloadBuf)
+              payloadBuf = null
+              if (keepGoing) {
+                state = 'header'
+                headerPos = 0
+              }
+            } else {
+              state = 'payload'
+            }
+          }
+          continue
+        }
+
+        if (state === 'payload' && payloadBuf) {
+          const take = Math.min(payloadBuf.byteLength - payloadPos, len - offset)
+          payloadBuf.set(chunk.subarray(offset, offset + take), payloadPos)
+          payloadPos += take
+          offset += take
+          if (payloadPos === payloadBuf.byteLength) {
+            const completed = payloadBuf
+            payloadBuf = null
+            const keepGoing = dispatchRecord(recordType, completed)
+            if (keepGoing) {
+              state = 'header'
+              headerPos = 0
+            }
+          }
+        }
+      }
+    },
+    end() {
+      if (state !== 'finished') {
+        fail(new ApiError('STREAM_TRUNCATED', 'Structure binary stream ended before completion'))
+      }
+    }
+  }
+}
+
+/**
+ * High-throughput native binary stream over fetch + ReadableStream (`CWS1`).
+ * Eliminates SSE text framing, Base64 expansion/decoding, and per-chunk Brotli
+ * overhead on raw float32 coordinates. Automatically falls back to SSE
+ * (`/frames.stream`) if a custom plugin source returns 404/405.
+ */
+export function streamStructureFramesBinary(
+  source: StructureSource | null | undefined,
+  path: string,
+  onChunk: (chunk: AseFrameChunk) => void,
+  onDone: (nFrames: number) => void,
+  onError: (error: Error) => void,
+  format?: string | null,
+  force = false,
+  chunkSize = 256,
+  options?: StructureBinaryStreamOptions
+): StructureStreamHandle {
+  const base = sourceBase(source)
+  const params = aseQuery(path, format, force)
+  params.set('chunk', String(chunkSize))
+  if (options?.start && options.start > 0) params.set('start', String(options.start))
+  if (options?.codec === 'qdelta16') params.set('codec', options.codec)
+  if (options?.stride && options.stride > 1) params.set('stride', String(options.stride))
+  const startedAt = performance.now()
+
+  const controller = new AbortController()
+  let fallbackSource: EventSource | null = null
+  let closed = false
+
+  const close = () => {
+    if (closed) return
+    closed = true
+    controller.abort()
+    fallbackSource?.close()
+    fallbackSource = null
+  }
+
+  const startFallbackSse = () => {
+    if (closed) return
+    fallbackSource = streamStructureFrames(
+      source,
+      path,
+      onChunk,
+      nFrames => {
+        if (!closed) {
+          closed = true
+          onDone(nFrames)
+        }
+      },
+      err => {
+        if (!closed) {
+          closed = true
+          onError(err)
+        }
+      },
+      format,
+      force,
+      Math.min(chunkSize, 32)
+    )
+  }
+
+  void (async () => {
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+    try {
+      const response = await fetchWithAuthRetry(
+        `${API_BASE}${base}/frames.bin-stream?${params.toString()}`,
+        {
+          credentials: 'include',
+          signal: controller.signal,
+          headers: authHeaders({ Accept: 'application/vnd.chemssh.structure+stream' })
+        },
+        replaceAuth => authHeaders({ Accept: 'application/vnd.chemssh.structure+stream' }, { replaceAuth })
+      )
+      if (closed) return
+      if (response.status === 404 || response.status === 405 || !response.body) {
+        startFallbackSse()
+        return
+      }
+      if (!response.ok) {
+        const text = await response.text()
+        let code = 'HTTP_ERROR'
+        let message = response.statusText
+        if (text) {
+          try {
+            const data = JSON.parse(text)
+            code = data?.error?.code ?? code
+            message = data?.error?.message ?? message
+          } catch {
+            message = text
+          }
+        }
+        if (!closed) {
+          closed = true
+          onError(new ApiError(code, message, response.status))
+        }
+        return
+      }
+
+      const parser = createCws1StreamParser({
+        onChunk: payload => {
+          if (closed) return
+          try {
+            onChunk(parseStructureBinaryChunk(payload))
+          } catch (err) {
+            close()
+            onError(err instanceof Error ? err : new Error(String(err)))
+          }
+        },
+        onDone: nFrames => {
+          if (closed) return
+          closed = true
+          onDone(nFrames)
+        },
+        onError: err => {
+          if (closed) return
+          close()
+          onError(err)
+        }
+      })
+
+      reader = response.body.getReader()
+      while (!closed && !parser.finished) {
+        const { done, value } = await reader.read()
+        if (closed || done) break
+        if (value && value.byteLength > 0) {
+          options?.onWireChunk?.({ bytes: value.byteLength, elapsedMs: performance.now() - startedAt })
+          if (!closed) parser.push(value)
+        }
+      }
+      if (!closed && !parser.finished) {
+        parser.end()
+      }
+    } catch (err) {
+      if (closed || (err instanceof Error && err.name === 'AbortError')) return
+      closed = true
+      onError(err instanceof Error ? err : new Error(String(err)))
+    } finally {
+      if (reader) {
+        void reader.cancel().catch(() => {})
+      }
+    }
+  })()
+
+  return { close }
 }
 
 /**
@@ -360,7 +721,7 @@ function frameFromFixedStructureChunk(chunk: AseFrameChunk, localIndex: number):
   const fmax = chunk.fmax?.[localIndex]
 
   return {
-    frame_index: chunk.header.start + localIndex,
+    frame_index: chunk.frameIndices?.[localIndex] ?? (chunk.header.start + localIndex),
     positions,
     cell,
     pbc: chunk.header.pbc,
@@ -419,7 +780,7 @@ export function frameFromVariableStructureChunk(chunk: AseFrameChunk, localIndex
   const fmax = chunk.fmax?.[localIndex]
 
   return {
-    frame_index: chunk.header.start + localIndex,
+    frame_index: chunk.frameIndices?.[localIndex] ?? (chunk.header.start + localIndex),
     positions,
     cell,
     pbc,
@@ -467,7 +828,7 @@ export function compactFrameFromStructureChunk(
 
   return {
     compact: true,
-    frame_index: chunk.header.start + localIndex,
+    frame_index: chunk.frameIndices?.[localIndex] ?? (chunk.header.start + localIndex),
     n_atoms: nAtoms,
     positions,
     cell,
@@ -518,7 +879,7 @@ export function compactFrameFromVariableStructureChunk(
 
   return {
     compact: true,
-    frame_index: chunk.header.start + localIndex,
+    frame_index: chunk.frameIndices?.[localIndex] ?? (chunk.header.start + localIndex),
     n_atoms: nAtoms,
     positions,
     cell,

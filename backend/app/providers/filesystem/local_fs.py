@@ -69,6 +69,17 @@ class LocalFileSystemProvider(FileSystemProvider):
 
                     child_path = Path(child.path)
                     preview_type, fmt = detect_preview(child_path, is_dir=is_dir)
+                    is_flashtraj = is_dir and preview_type == "structure" and fmt == "flashtraj"
+                    size = None if is_dir or link_broken else stat.st_size
+                    if is_flashtraj:
+                        try:
+                            with os.scandir(child_path) as parts:
+                                size = sum(
+                                    part.stat(follow_symlinks=False).st_size
+                                    for part in parts if part.is_file(follow_symlinks=False)
+                                )
+                        except OSError:
+                            size = None
                     entries.append(
                         (
                             not is_dir,
@@ -77,9 +88,9 @@ class LocalFileSystemProvider(FileSystemProvider):
                                 name=child.name,
                                 path=child.path,
                                 type="directory" if is_dir else "file",
-                                size=None if is_dir or link_broken else stat.st_size,
+                                size=size,
                                 mtime=_mtime_iso(stat.st_mtime),
-                                extension="" if is_dir else child_path.suffix.lower(),
+                                extension=child_path.suffix.lower() if not is_dir or is_flashtraj else "",
                                 preview_type=preview_type,
                                 format=fmt,
                                 is_symlink=is_link,

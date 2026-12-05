@@ -406,7 +406,45 @@ GET /api/chemssh-bridge/open-sync-events?after=<lastSeq>
 
 ### `GET /api/structures/ase/preview?path=/workspace/project/mol.xyz&force=false`
 
-读取结构摘要和初始帧。大文件会返回 `STRUCTURE_FILE_TOO_LARGE`，用户确认后前端可用 `force=true` 重试。`XDATCAR` 预览可先返回尾部快速解析出的最后一帧，此时 `scan_completed=false` 表示后端尚未建立完整随机访问索引；后续 `/frame`、`/frames.bin` 和 XDATCAR 的 `/frames.stream` 会要求完整 summary 并按需重扫建立索引。普通固定步长 XYZ 的 `/frames.stream` 可复用快速 summary，先按稳定帧跨度推送二进制块，避免最后一帧已显示但缓存进度延迟启动。不能确认固定帧跨度的快速 XYZ 摘要，以及没有完整索引的 EXTXYZ 摘要，会在 SSE 推送前补全扫描，避免把估算帧数误当成已完成的精确帧数。
+读取结构摘要和初始帧。大文件会返回 `STRUCTURE_FILE_TOO_LARGE`，用户确认后前端可用 `force=true` 重试；对于 `O(1)` 原生索引格式（`flashtraj` `.ftraj/`、`traj`、`db`），后端不触发 `viewer.max_file_size_mb` 全文件大小拦截，并使用独立的 `viewer.ase.max_indexed_frames`（默认 `10_000_000`）替代扫描类格式上限 `viewer.ase.max_frames`（默认 `2_000`）。`XDATCAR` 预览可先返回尾部快速解析出的最后一帧，此时 `scan_completed=false` 表示后端尚未建立完整随机访问索引；后续 `/frame`、`/frames.bin` 和 XDATCAR 的 `/frames.stream` 会要求完整 summary 并按需重扫建立索引。普通固定步长 XYZ 的 `/frames.stream` 可复用快速 summary，先按稳定帧跨度推送二进制块，避免最后一帧已显示但缓存进度延迟启动。不能确认固定帧跨度的快速 XYZ 摘要，以及没有完整索引的 EXTXYZ 摘要，会在 SSE 推送前补全扫描，避免把估算帧数误当成已完成的精确帧数。
+
+响应除基本摘要字段外，还包含：
+- `has_global_metrics: bool`：为 `true` 时表示后端支持通过 `GET /api/structures/ase/metrics` 低成本拉取整条轨迹的降采样 `energy`/`fmax` 曲线（当前覆盖 `flashtraj`、SQLite `db`、快速解析的 `vasp-out` 以及已驻留内存的小轨迹）。
+- `preferred_chunk_frames: int | null`：可选的推荐分块帧数提示（如 `.ftraj/` 对齐底层 `chunk_frames` 约数，避免跨块重复解压）。
+
+对于目录型轨迹包 `.ftraj/`（含合法 `header.bin` 魔数 `FTRAJ001` 与 `chunks.idx`）：
+- `GET /api/files/list` 返回 `type="directory"`、`extension=".ftraj"`、`preview_type="structure"`、`format="flashtraj"`，并汇总目录顶层文件总大小到 `size`。
+- 工作台与无边画板文件管理器双击 `.ftraj/` 会直接打开结构预览，右键菜单额外提供「浏览目录内容 / Open as Folder」以进入内部文件排查；结构预览器下载原文件时自动走 `/api/files/download-selection` 打包为 zip。
+- 后端惰性导入可选依赖 `flashtraj`（启动不导入）；未安装时返回 `501 FLASHTRAJ_UNAVAILABLE`。
+
+### `GET /api/structures/ase/metrics?path=/workspace/project/md.ftraj&points=512&force=false`
+
+返回整条轨迹的标量降采样曲线与全局极值元数据，彻底解耦全轨迹能量/受力演化曲线与 3D 坐标按需加载。
+
+- **查询参数**：`path`（必填）、`format`（可选）、`force`（默认 `false`）、`points`（默认 `512`，范围 `16–4096`）。
+- **降采样语义**：按 `buckets = max(1, points // 2)` 分桶保留每桶局部最小值与最大值帧，固定保留首末有限帧与全局 `min_frame`/`max_frame`，去重并按帧号升序返回。
+- **响应（`AseMetricsResponse`）**：
+
+```json
+{
+  "path": "/workspace/project/md.ftraj",
+  "format": "flashtraj",
+  "n_frames": 100000,
+  "available": true,
+  "sampled": true,
+  "energy": {
+    "indices": [0, 3210, 6000, 99999],
+    "values": [-10.0, -25.5, -18.0, -12.0],
+    "min_frame": 3210,
+    "min_value": -25.5,
+    "max_frame": 0,
+    "max_value": -10.0
+  },
+  "fmax": null
+}
+```
+
+对于不支持快速列式读取的格式（如冷启动的 `.xyz`/`.traj`），返回 `available=false`（HTTP `200`）而不触发慢速全扫，前端自动回退为基于已缓存帧的曲线。前端封装：`frontend/src/api/structures.ts` 的 `readStructureMetrics()` / `readAseMetrics()`。
 
 响应包含 `warnings: string[]`，用于提示可预览但可能不完整或不适合作为结构源的情况。当前已定义：
 
@@ -426,9 +464,9 @@ GET /api/chemssh-bridge/open-sync-events?after=<lastSeq>
 
 读取轨迹二进制帧块。`count` 是请求上限，不保证返回这么多帧；调用方必须使用 CWB1 header 的 `start` / `count` 推进，不能按请求 count 跳到下一块。JSON `/ase/frames` 同样以响应的 `count` 和 `frames` 为准。
 
-`viewer.ase.max_chunk_size_mb` 默认 8，允许 1–64 MiB；与 `binary_chunk_frames` 一起限制块大小。固定拓扑使用摘要原子数估算，可变拓扑或未知摘要使用 `max_atoms` 保守估算；二进制按每原子 32 字节、JSON 按每原子 256 字节、每帧另加 256 字节计算。至少允许一帧，因此单帧可能超过该预算；这不是进程 RSS 或响应长度的硬上限，原子数限制仍有效。
+`viewer.ase.max_chunk_size_mb` 默认 8，允许 1–64 MiB；与 `binary_chunk_frames`（默认 32，用于单次 `/frames.bin` 与兼容 SSE `/frames.stream`）或 `stream_chunk_frames`（默认 256，允许 1–512，用于原生二进制流 `/frames.bin-stream`）一起限制块大小。固定拓扑使用摘要原子数估算，可变拓扑或未知摘要使用 `max_atoms` 保守估算；`/frames.bin` 与 `/frames.stream` 二进制按每原子 32 字节、`/frames.bin-stream` 按每原子 18 字节（省略全零 `tags`/`fixed_mask` 后固定拓扑仅约 12 B/atom）、JSON 按每原子 256 字节、每帧另加 256 字节计算。至少允许一帧，因此单帧可能超过该预算；这不是进程 RSS 或响应长度的硬上限，原子数限制仍有效。
 
-内置结构接口及队列 VASP 统计最多同时处理两个普通请求，另有两个独立的 SSE 名额，名额保持至响应发送结束；慢流不会占用普通读取名额。该限制不覆盖插件自定义接口，也不跨后端进程共享。
+内置结构接口及队列 VASP 统计最多同时处理两个普通请求，另有两个独立的流式名额（`/frames.stream` 与 `/frames.bin-stream` 共用），名额保持至响应发送结束；慢流不会占用普通读取名额。该限制不覆盖插件自定义接口，也不跨后端进程共享。
 
 `preview.transport` 在多帧轨迹且启用 `prefer_binary` 时返回 `binary-available`；前端据此决定是否预加载二进制帧块。拓扑稳定的轨迹走固定步长 `CWB1` 子格式，拓扑不稳定（每帧原子数或元素顺序不同）的轨迹走 `variable-atoms-v1` 子格式。
 
@@ -454,6 +492,8 @@ GET /api/chemssh-bridge/open-sync-events?after=<lastSeq>
   "nan_means_null": ["energy", "fmax"]
 }
 ```
+
+其中 `tags` 与 `fixed_mask` 为可选数组：当该块内全为 0 或无固定原子约束时，后端会省略对应字段以减少 ~30% 传输载荷与内存占用；前端解析器在缺省时将其保留为 `null`（`MoleculeViewer` 的 dense `TrajectoryStore` 也仅在首次收到非空块时按需分配 `tags`/`fixedMask`）。
 
 可变拓扑（`topology_stable=false`）header 增加 `frame_encoding` 标记，并把逐帧原子数据按帧拼接：
 
@@ -484,7 +524,7 @@ GET /api/chemssh-bridge/open-sync-events?after=<lastSeq>
 
 前端封装：`frontend/src/api/structures.ts` 的 `readStructureFrameChunk()` 解析二进制信封；需要从任意二进制块取单帧时使用 `frameFromStructureChunk(chunk, localIndex)`，它同时兼容固定拓扑块和 `variable-atoms-v1` 可变拓扑块。只有调用方已确认块级 `frame_encoding === "variable-atoms-v1"` 时才直接使用 `frameFromVariableStructureChunk(chunk, localIndex)`。新增模块不要自行解析 `CWB1` 信封，统一使用这些封装。
 
-支持格式由 `backend/app/services/file_types.py` 与 ASE 能力共同决定。当前常见格式包括 `xyz`、`extxyz`、`traj`、`pdb`、`mol`、`sdf`、`cif`、`xsd`、`xtd`、`arc`、`db`，并强制识别 `POSCAR`、`CONTCAR`、`XDATCAR`、`OUTCAR` 等 VASP 文件名。
+支持格式由 `backend/app/services/file_types.py` 与 ASE / 可选 `flashtraj` 能力共同决定。当前常见格式包括 `flashtraj`（`.ftraj/` 目录）、`xyz`、`extxyz`、`traj`、`pdb`、`mol`、`sdf`、`cif`、`xsd`、`xtd`、`arc`、`db`，并强制识别 `POSCAR`、`CONTCAR`、`XDATCAR`、`OUTCAR` 等 VASP 文件名。`traj`、`db` 与 `flashtraj` 在后端共享线程安全只读句柄池（`StructureReaderPool`，LRU 12 个、空闲 TTL 120s）：`.traj` 固定拓扑走 Raw-ULM 直通数组打包（无势能修正约束时不构造 `Atoms`），`.db` 走只读 SQLite 批量 BLOB 解码并按存活 `rowid` 顺序索引（兼容删行后的非连续 ID），`.ftraj/` 复用带 C++ 4 槽位解压块 LRU 的 `flashtraj.Reader` 并在追加写入时原地增量 `refresh()`。
 
 XSD 周期结构会优先走后端快速解析器。解析器读取 `Atom3d XYZ` 作为分数坐标、`SpaceGroup` 的 `AVector`/`BVector`/`CVector` 作为晶胞，并把 `Atom3d RestrictedProperties="FractionalXYZ"` 或 `CompleteRestriction`/`Restriction` 的 `RestrictsObjects=... RestrictsProperties="FractionalXYZ"` 转换为 `frame.fixed_indices`。`RestrictsObjects` 中的 `count+start`（如 `3+6`）表示从 `start` 开始的 `count` 个连续对象 ID；`RestrictsProperties` 与展开后的 ID 按位置一一对应，也兼容单个属性覆盖整条 restriction。当前结构协议只表达整原子固定，不表达单轴固定。
 
@@ -513,9 +553,49 @@ XSD 周期结构会优先走后端快速解析器。解析器读取 `Atom3d XYZ`
 - `GET {apiBase}/frame`
 - `GET {apiBase}/frames`
 - `GET {apiBase}/frames.bin`
+- `GET {apiBase}/frames.bin-stream`（可选，原生二进制流，缺失时前端回退到 `frames.stream`）
 - `GET {apiBase}/frames.stream`
 
 `frames.bin` 继续使用 `application/vnd.chemssh.structure+bin`，由现有 Brotli middleware 自动压缩。
+
+### `GET /api/structures/ase/frames.bin-stream?path=/workspace/project/traj.ftraj&chunk=256&force=false`
+
+原生二进制长连接流式端点，前端全量预取优先使用此接口，以消除 SSE 的 Base64 编码、对不可压缩 float32 流的 Brotli-1 CPU 开销以及前端 `atob()` 解码瓶颈。
+
+- **Content-Type**: `application/vnd.chemssh.structure+stream`（不经过 `BrotliMiddleware`；`raw` 始终零压缩透传）
+- **认证**: 标准 `fetch` 鉴权（自动附带认证头 / cookie，支持 `fetchWithAuthRetry`）
+- **查询参数**:
+  - `path` (必填): 工作区相对路径
+  - `format` (可选): 文件格式
+  - `force` (可选, 默认 `false`): 跳过大文件保护
+  - `chunk` (可选, 默认 `256`, 范围 1–512): 每块请求的帧数上限，实际数量还受 `viewer.ase.stream_chunk_frames`（默认 256）与字节预算裁剪
+  - `codec` (可选, 默认 `raw`): `raw` 为无损 float32；`qdelta16` 优先使用毫埃量化的帧间差分，按块回退到无损编码
+  - `start` (可选, 默认 `0`, 非负整数): 从该零基帧索引开始；大于等于总帧数时不发送 `CHUNK`，直接发送 `DONE`
+  - `stride` (可选, 默认 `1`, 范围 1–10000): 发送 `start, start+stride, …`，非空范围内总会包含末帧，索引严格递增且不重复
+- **响应头**:
+  - `Cache-Control: no-cache`
+  - `X-Accel-Buffering: no`
+  - `X-ChemSSH-Stream-Codec: raw|qdelta16` 与 `X-ChemSSH-Stream-Stride: <int>`：本次请求的流策略，不表示每块实际坐标编码
+  - `Content-Encoding: br`（仅 `qdelta16`、客户端接受 `br` 且服务端可用 Brotli 时）；`qdelta16` 响应按 `Vary: Accept-Encoding` 区分编码。浏览器自动解压，应用仍读取 `CWS1`。
+
+`CWS1` 二进制流线协议：
+- 流开头固定发送 4 字节魔数 `b"CWS1"`。
+- 随后是连续记录，每条记录为 `1 字节 type` + `<I`（4 字节小端无符号整型 `payload_len`）+ `payload_len` 字节原始载荷：
+  - `type = 1` (`CHUNK`)：载荷为完整的 `CWB1` 二进制块（无 Base64）。
+  - `type = 2` (`DONE`)：载荷为 UTF-8 JSON `{"n_frames": <int>}`，表示请求的帧发送完毕；`n_frames` 始终是原轨迹总帧数。
+  - `type = 3` (`ERROR`)：载荷为 UTF-8 JSON `{"code": "<str>", "message": "<str>"}`，发送后立即结束流。
+
+`stride > 1` 时，无论拓扑是否固定，`CWB1.arrays.frame_indices` 都是形状 `[count]` 的小端 int32 数组，保存每帧的绝对索引；不可用 `start + localIndex` 推算。`stride=1` 时省略此数组。
+
+`qdelta16` 对至少两帧且含原子的固定拓扑块设置 `positions_encoding: "qdelta16-split-v1"` 和 `positions_scale: 1000.0`，并用以下数组替代 `arrays.positions`：
+- `positions_q0`：小端 int32，形状 `[n_atoms, 3]`，第一帧坐标乘以 1000 后取整。
+- `positions_qdelta_split`：uint8，形状 `[2, count - 1, n_atoms, 3]`，有符号小端 int16 帧间差分的低字节平面在前、高字节平面在后。将两平面组合并符号扩展后逐帧累加，再除以 `positions_scale` 得到 Å 坐标。
+
+如坐标非有限、量化值超出 int32 或任一差分绝对值大于 32767，整个块回退到 `positions` float32，并省略 `positions_encoding`；单帧及可变拓扑块也使用原编码。
+
+后端使用单槽位异步预取流水线（发送当前块时在后台工作线程准备下一块，包括可选的 Brotli-1 流式压缩），并在客户端断连时取消后台预取任务。前端封装为 `frontend/src/api/structures.ts` 中的 `streamStructureFramesBinary()`（基于 `fetch` + `ReadableStream` 与增量单拷贝 `createCws1StreamParser()`），第九个参数可传 `{ start, codec, stride, onWireChunk }`；`onWireChunk` 提供每次读取的字节数及从请求开始的时间，Brotli 下该字节数为解压后大小。旧后端或插件返回 HTTP `404`/`405` 时自动回退到原有 SSE `streamStructureFrames()`，不传递新增查询参数。
+
+内置查看器按会话估计带宽（不依赖 hostname，适用于 SSH 端口转发）：没有估计时先用 `raw` 探测首个足够大的块，≥80 MiB/s 保持原连接；5–80 MiB/s 切换到 `qdelta16`，从首个缺失帧续传；低于 5 MiB/s 或首块超过 900 ms 未完成，改用 `qdelta16` 加稀疏步长（约 256 帧，包含末帧），其余帧按需读取。单块即可完成的小轨迹不进行中途切换。后续加载使用会话 EWMA 估计选档；浏览器无法直接读取压缩后的线上字节数，压缩样本使用近似压缩比估算。
 
 ### `GET /api/structures/ase/frames.stream?path=/workspace/project/traj.xyz&chunk=32&force=false`
 
@@ -553,13 +633,13 @@ Debug 诊断事件类型仅在后端以 `--debug` 启动，或配置 `server.deb
 
 `meta.profile` 用于开发 profiling，字段可能按实现扩展；当前包含 `read_frame_range_ms`、`build_payload_total_ms`、`normalize_frame_data_ms`、`normalize_atoms_ms`、`topology_check_ms`、`array_fill_ms`、`add_array_tobytes_ms`、`header_json_ms`、`payload_join_ms`、`payload_bytes`、`safe_count`、`read_path`、`topology`。业务前端不应依赖这些字段做渲染逻辑，开发测试页可用它们定位后端瓶颈。
 
-前端封装：`frontend/src/api/structures.ts` 的 `streamStructureFrames()` 创建 EventSource 并处理 SSE 事件，`onChunk` 回调直接调用 `parseStructureBinaryChunk()` 解码。单帧、JSON 块和二进制块读取函数的末尾参数均支持 `{ signal?: AbortSignal }`。
+前端封装：`frontend/src/api/structures.ts` 的 `streamStructureFramesBinary()`（优先，原生 `CWS1` 二进制流，返回 `404`/`405` 自动回退）与 `streamStructureFrames()`（SSE 兼容实现），`onChunk` 回调均直接接收 `parseStructureBinaryChunk()` 解码后的二进制块。单帧、JSON 块和二进制块读取函数的末尾参数均支持 `{ signal?: AbortSignal }`。
 
-`MoleculeViewer.vue` 使用单窗口 64 MiB、页面共享 256 MiB 的估算缓存预算。固定拓扑且预算足够时保留 dense store 和 SSE 预取；超预算、JSON 或可变拓扑使用有限邻域读取与按字节计费的 LRU，不全量预取。当前显示帧可以不放入缓存，作为单帧例外；初始预览对象、临时解码、渲染/GPU 内存不包含在缓存预算内。缓存/图表表示驻留或已缓存数据，不代表整条轨迹的完整统计。
+`MoleculeViewer.vue` 的按需帧缓存单窗口上限为 1.5 GiB，整轨迹预分配单窗口上限仍为 1 GiB，两者共用同一页面的 2 GiB 估算缓存预算。固定拓扑且预算足够时保留 dense store（切帧直接返回零拷贝 `CompactAseFrame` 视图，`tags`/`fixedMask` 仅在收到非空块时惰性分配）并启用流式全量预取；超预算、JSON 或可变拓扑使用有界紧凑 TypedArray LRU 帧池与双向低水位预热，不全量预取。若固定拓扑轨迹在流式或按需读取中途收到 `variable-atoms-v1` 块，前端会自动释放 dense store 并平滑降级到按需 LRU。滑块拖动与能量曲线点击跳帧优先发起 `count=1` 轻请求，停稳 140 ms 后再触发双向块预热；当 `preview.has_global_metrics=true` 时，迷你曲线直接消费 `GET /api/structures/ase/metrics` 的全轨迹 Min-Max 降采样序列，显示当前帧竖线并支持点击最低点一键跳转。
 
-前台跳帧从目标索引发起请求，并使用响应实际 count 判断覆盖；旧请求在切换目标、结构或卸载时取消并通过代次隔离。后台块只有覆盖当前显示帧时才触发当前场景更新。主动关闭 SSE 与自然 done/error 都会收束连接，不依赖额外轮询定时器。
+前台跳帧从目标索引发起请求，并使用响应实际 count 判断覆盖；旧请求在切换目标、结构或卸载时取消并通过代次隔离。后台块只有覆盖当前显示帧时才触发当前场景更新。主动关闭流式连接与自然 done/error 都会收束连接，不依赖额外轮询定时器。
 
-兼容接口扩展：插件如需 SSE 推送，可注册 `GET {apiBase}/frames.stream` 端点，遵循相同的 SSE 事件协议。
+兼容接口扩展：插件如需流式推送或全轨迹标量曲线，可注册 `GET {apiBase}/frames.bin-stream`、`GET {apiBase}/frames.stream` 与 `GET {apiBase}/metrics` 端点，遵循相同协议。
 
 ### `POST /api/structures/ase/fragments`
 

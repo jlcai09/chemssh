@@ -33,6 +33,27 @@ export interface AsePreviewResponse {
   file_incomplete?: boolean
   scan_completed?: boolean
   warnings?: string[]
+  has_global_metrics?: boolean
+  preferred_chunk_frames?: number | null
+}
+
+export interface AseMetricsPointSeries {
+  indices: number[]
+  values: number[]
+  min_frame?: number | null
+  min_value?: number | null
+  max_frame?: number | null
+  max_value?: number | null
+}
+
+export interface AseMetricsResponse {
+  path: string
+  format?: string | null
+  n_frames: number
+  available: boolean
+  sampled: boolean
+  energy?: AseMetricsPointSeries | null
+  fmax?: AseMetricsPointSeries | null
 }
 
 export interface BinaryArraySpec {
@@ -51,6 +72,8 @@ export interface AseFrameChunkHeader {
   n_atoms: number
   topology_stable: boolean
   frame_encoding?: 'variable-atoms-v1'
+  positions_encoding?: string
+  positions_scale?: number
   path?: string
   name?: string
   format?: string | null
@@ -71,6 +94,7 @@ export interface AseFrameChunk {
   fixedMask?: Uint8Array
   energy?: Float32Array
   fmax?: Float32Array
+  frameIndices?: Int32Array
   // Variable-topology (frame_encoding === 'variable-atoms-v1') fields.
   // positions is flattened to [total_atoms, 3]; numbers/tags/fixedMask are
   // concatenated by frame with offsets derived from frameAtomCounts prefix sums.

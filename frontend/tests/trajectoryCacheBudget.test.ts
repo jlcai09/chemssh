@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AseFrame } from '../src/types/structure.ts'
 import {
+  DENSE_TRAJECTORY_BUDGET,
   estimateAseFrameBytes,
   estimateCompactAseFrameBytes,
   estimateDenseTrajectoryBytes,
@@ -50,8 +51,9 @@ test('dense reservation is checked before allocation and released', () => {
 })
 
 test('default limits reject large dense trajectories without allocating them', () => {
-  assert.equal(VIEWER_TRAJECTORY_BUDGET, 256 * 1024 * 1024)
-  assert.equal(SHARED_TRAJECTORY_BUDGET, 512 * 1024 * 1024)
+  assert.equal(VIEWER_TRAJECTORY_BUDGET, 1.5 * 1024 ** 3)
+  assert.equal(DENSE_TRAJECTORY_BUDGET, 1024 ** 3)
+  assert.equal(SHARED_TRAJECTORY_BUDGET, 2 * 1024 ** 3)
   const budget = new TrajectoryCacheBudget()
   const cache = budget.registerViewer()
   assert.equal(cache.reserveDense(estimateDenseTrajectoryBytes(1000, 100000, frame())), false)
@@ -62,7 +64,7 @@ test('default limits reject large dense trajectories without allocating them', (
   assert.equal(budget.totalBytes, 0)
 })
 
-test('elastic budget lets a sole active trajectory viewer use 256 MiB while multiple viewers share 512 MiB via LRU', () => {
+test('dense reservations enforce the per-viewer cap and elastically share the pool', () => {
   const budget = new TrajectoryCacheBudget()
   const idleStatic = budget.registerViewer()
   const first = budget.registerViewer()
@@ -71,20 +73,23 @@ test('elastic budget lets a sole active trajectory viewer use 256 MiB while mult
 
   // Idle static-structure viewer (0 bytes) does not shrink the sole trajectory viewer's cap.
   assert.equal(budget.activeViewerCount, 0)
-  assert.equal(first.denseLimit, 256 * 1024 * 1024)
-  assert.equal(first.reserveDense(200 * 1024 * 1024), true)
+  assert.equal(first.denseLimit, DENSE_TRAJECTORY_BUDGET)
+  assert.equal(first.reserveDense(DENSE_TRAJECTORY_BUDGET + 1), false)
+  assert.equal(first.reserveDense(DENSE_TRAJECTORY_BUDGET), true)
   assert.equal(budget.activeViewerCount, 1)
 
-  // A second active trajectory viewer still gets up to 256 MiB (512 / 2).
-  assert.equal(second.denseLimit, 256 * 1024 * 1024)
-  assert.equal(second.reserveDense(150 * 1024 * 1024), true)
+  // A second viewer can still claim its full cap, but leaves room here for the third.
+  assert.equal(second.denseLimit, DENSE_TRAJECTORY_BUDGET)
+  const secondReservation = DENSE_TRAJECTORY_BUDGET / 2
+  assert.equal(second.reserveDense(secondReservation), true)
   assert.equal(budget.activeViewerCount, 2)
 
-  // A third active trajectory viewer elastically gets the remaining shared pool (512 - 350 = 162 MiB).
-  assert.equal(third.denseLimit, 162 * 1024 * 1024)
-  assert.equal(third.reserveDense(170 * 1024 * 1024), false) // 200 + 150 + 170 > 512
-  assert.equal(third.reserveDense(160 * 1024 * 1024), true)
+  const remaining = SHARED_TRAJECTORY_BUDGET - DENSE_TRAJECTORY_BUDGET - secondReservation
+  assert.equal(third.denseLimit, remaining)
+  assert.equal(third.reserveDense(remaining + 1), false)
+  assert.equal(third.reserveDense(remaining), true)
   assert.equal(budget.activeViewerCount, 3)
+  assert.equal(budget.totalBytes, SHARED_TRAJECTORY_BUDGET)
 
   idleStatic.dispose()
   first.dispose()
@@ -92,6 +97,38 @@ test('elastic budget lets a sole active trajectory viewer use 256 MiB while mult
   third.dispose()
   assert.equal(budget.totalBytes, 0)
   assert.equal(budget.activeViewerCount, 0)
+})
+
+test('default on-demand cache can exceed 1 GiB while obeying both cache caps', () => {
+  const budget = new TrajectoryCacheBudget()
+  const onDemand = budget.registerViewer()
+  // Reuse one buffer so this checks byte accounting without allocating GiBs.
+  const sample: CompactAseFrame = {
+    compact: true,
+    frame_index: 0,
+    n_atoms: 90000,
+    positions: new Float32Array(90000 * 3),
+    cell: new Float32Array(9),
+    pbc: [false, false, false],
+    shared_topology: true
+  }
+  const bytes = estimateCompactAseFrameBytes(sample)
+  const viewerFrames = Math.floor(VIEWER_TRAJECTORY_BUDGET / bytes)
+  for (let index = 0; index <= viewerFrames; index += 1) {
+    assert.equal(onDemand.set({ ...sample, frame_index: index }), true)
+  }
+  assert.equal(onDemand.has(0), false)
+  assert.equal(onDemand.bytes, viewerFrames * bytes)
+  assert.ok(onDemand.bytes > DENSE_TRAJECTORY_BUDGET)
+
+  const other = budget.registerViewer()
+  const remaining = SHARED_TRAJECTORY_BUDGET - onDemand.bytes
+  assert.equal(other.reserveDense(remaining + 1), false)
+  assert.equal(other.reserveDense(remaining), true)
+  assert.equal(budget.totalBytes, SHARED_TRAJECTORY_BUDGET)
+  assert.equal(other.set(sample), true)
+  assert.equal(onDemand.has(1), false)
+  assert.equal(budget.totalBytes, SHARED_TRAJECTORY_BUDGET)
 })
 
 test('multi-viewer LRU evicts across the shared pool when total usage exceeds totalLimit', () => {

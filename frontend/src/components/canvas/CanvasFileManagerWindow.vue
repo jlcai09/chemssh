@@ -110,6 +110,17 @@
         @contextmenu.prevent
       >
         <button
+          v-if="contextMenu.item && isStructureBundleDirectory(contextMenu.item)"
+          class="context-menu-item"
+          type="button"
+          role="menuitem"
+          @click="openContextAsFolder"
+        >
+          <el-icon><FolderOpened /></el-icon>
+          <span>{{ t('context.openAsFolder') }}</span>
+          <span />
+        </button>
+        <button
           v-if="contextMenu.item && canLauncherOpenItem(contextMenu.item, 'default')"
           class="context-menu-item"
           type="button"
@@ -322,6 +333,7 @@ import {
   type ChemSSHFileDragPayload
 } from '../../api/fileDrag'
 import { copyApiErrorMessage, moveApiErrorMessage, prepareMoveEntries } from '../../api/fileMove'
+import { isStructureBundleDirectory } from '../../api/fileTypes'
 import { ApiError, downloadUrl } from '../../api/http'
 import { apiErrorMessage, localizeBackendMessage } from '../../api/apiMessages'
 import {
@@ -579,7 +591,7 @@ function openHistoryPath(path: string) {
 }
 
 function openItem(item: FileItem) {
-  if (item.type === 'directory') {
+  if (item.type === 'directory' && !isStructureBundleDirectory(item)) {
     void loadDirectory(item.path, { recordHistory: true })
     return
   }
@@ -666,6 +678,13 @@ function canLauncherOpenItem(item: FileItem, mode: 'default' | 'text') {
     : Boolean(capabilities.features.open_text && capabilities.endpoints.open_text)
   if (!hasFeature) return false
   return isPathInsideWorkspace(item.path, props.workspaceRoot || capabilities.workspace_root || '')
+}
+
+function openContextAsFolder() {
+  const item = contextMenu.value.item
+  if (!item || !isStructureBundleDirectory(item)) return
+  closeContextMenu()
+  void loadDirectory(item.path, { recordHistory: true })
 }
 
 async function openContextWithLocalApp() {

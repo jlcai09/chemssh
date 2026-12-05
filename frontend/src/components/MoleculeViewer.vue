@@ -27,7 +27,7 @@
           :max="frameDisplayMax"
           :step="1"
           controls-position="right"
-          @change="scheduleFrameChange"
+          @change="scheduleFrameChange(false)"
         />
         <span class="frame-total">/ {{ frameDisplayMax }}</span>
         <el-slider
@@ -37,7 +37,7 @@
           :max="frameDisplayMax"
           :show-tooltip="false"
           size="small"
-          @input="scheduleFrameChange"
+          @input="scheduleFrameChange(true)"
         />
       </div>
 
@@ -255,13 +255,13 @@
         </button>
         <el-tooltip
           v-if="!overlayCollapsed && trajectoryMetricsChart?.sampled"
-          :content="t('viewer.sampledMetrics')"
+          :content="trajectoryMetricsChart.isGlobal ? t('viewer.sampledGlobalMetrics') : t('viewer.sampledMetrics')"
           placement="left"
           popper-class="chemssh-passive-tooltip"
           :enterable="false"
           :show-after="500"
         >
-          <span class="viewer-metric-sampled-warning" :aria-label="t('viewer.sampledMetrics')">
+          <span class="viewer-metric-sampled-warning" :aria-label="trajectoryMetricsChart.isGlobal ? t('viewer.sampledGlobalMetrics') : t('viewer.sampledMetrics')">
             <el-icon><WarningFilled /></el-icon>
           </span>
         </el-tooltip>
@@ -277,7 +277,14 @@
             >
               <div class="viewer-metric-plot-header">
                 <span>{{ curve.label }}</span>
-                <span>min {{ trajectoryMetricsChart.xAxisLabel }} {{ curve.min.display }}</span>
+                <button
+                  type="button"
+                  class="viewer-metric-min-btn"
+                  :title="t('viewer.jumpToMinFrame', { metric: curve.label })"
+                  @click="jumpToMetricMinFrame(curve.min.index)"
+                >
+                  min {{ trajectoryMetricsChart.xAxisLabel }} {{ curve.min.display }}
+                </button>
               </div>
               <svg
                 aria-hidden="true"
@@ -294,6 +301,14 @@
                 />
                 <path class="viewer-metric-area" :d="curve.areaPath" :style="{ fill: curve.areaColor }" />
                 <path class="viewer-metric-line" :d="curve.path" :style="{ stroke: curve.color }" />
+                <line
+                  v-if="trajectoryMetricsChart.currentX !== null"
+                  class="viewer-metric-cursor"
+                  :x1="trajectoryMetricsChart.currentX"
+                  :y1="trajectoryMetricsChart.padding.top"
+                  :x2="trajectoryMetricsChart.currentX"
+                  :y2="trajectoryMetricsChart.axisY"
+                />
                 <circle class="viewer-metric-min-dot" :cx="curve.min.x" :cy="curve.min.y" r="2.4" :style="{ fill: curve.color }" />
                 <text
                   class="viewer-metric-min-label"
@@ -389,22 +404,23 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, watchEffect } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { CaretBottom, CaretTop, Close, Connection, Crop, Download, Filter, Grid, Refresh, View, WarningFilled } from '@element-plus/icons-vue'
-import { compactFrameFromStructureChunk, evaluateStructureDynamicDisplay, queryStructureFragments, readStructureFrame, readStructureFrameChunk, readStructureFrameJsonChunk, streamStructureFrames } from '../api/structures'
-import { downloadUrl } from '../api/http'
+import { ASE_STRUCTURE_SOURCE, compactFrameFromStructureChunk, evaluateStructureDynamicDisplay, queryStructureFragments, readStructureFrame, readStructureFrameChunk, readStructureFrameJsonChunk, readStructureMetrics, streamStructureFramesBinary, type StructureStreamHandle } from '../api/structures'
+import { downloadSelectionUrl, downloadUrl } from '../api/http'
 import { t } from '../i18n'
-import type { AseFrame, AseFrameChunk, AsePreviewResponse, DynamicDisplayRule, DynamicDisplayStyle, FragmentQueryMode } from '../types/structure'
+import type { AseFrame, AseFrameChunk, AseMetricsPointSeries, AseMetricsResponse, AsePreviewResponse, DynamicDisplayRule, DynamicDisplayStyle, FragmentQueryMode } from '../types/structure'
 import type { AtomDisplayMode, AtomIndexBase, StructureFrame, TrajectoryStore, ViewerContextMenuEvent, ViewerStyleMode, WrapMode } from '../viewer'
-import { estimateDenseTrajectoryBytes, isCompactAseFrame, materializeAseFrame, nextTrajectoryChunkIndex, trajectoryCacheBudget, trajectoryChunkRequest, type CachedTrajectoryFrame } from '../viewer/trajectoryCacheBudget'
+import { loadChemSSHViewer } from '../viewer/loadViewer'
+import { adaptiveStreamPolicy, MIN_SAMPLE_BYTES, PROBE_STALL_MS } from '../viewer/adaptiveStreamPolicy'
+import { estimateDenseTrajectoryBytes, isCompactAseFrame, materializeAseFrame, nextTrajectoryChunkIndex, trajectoryCacheBudget, trajectoryChunkRequest, type CachedTrajectoryFrame, type CompactAseFrame } from '../viewer/trajectoryCacheBudget'
 import { exportSelectedAtomsToXYZ, exportToXYZ, exportToXSD, downloadTrajectoryExport, TrajectoryExportTooLargeError, downloadTextFile, getBaseFilename } from '../utils/structureExport'
 import StructureContextMenu, { type StructureContextAction } from './StructureContextMenu.vue'
 import DynamicDisplayPanel from './DynamicDisplayPanel.vue'
 import { ElMessage } from 'element-plus'
 
 type StyleMode = ViewerStyleMode
-type ViewerModule = typeof import('../viewer')
-type ChemSSHViewerInstance = InstanceType<ViewerModule['ChemSSHStructureViewer']>
+type ChemSSHViewerInstance = InstanceType<Awaited<ReturnType<typeof loadChemSSHViewer>>['ChemSSHStructureViewer']>
 type FrameNumberMode = 'index' | 'frame'
 type TrajectoryMetricKey = 'energy' | 'fmax'
 
@@ -427,6 +443,7 @@ interface TrajectoryMetricCurve {
   color: string
   areaColor: string
   sampled: boolean
+  isGlobal: boolean
   path: string
   areaPath: string
   min: TrajectoryMetricPoint & {
@@ -528,6 +545,7 @@ const cachedFrameCount = ref(0)
 const cacheRevision = ref(0)
 const isOnDemandTrajectory = ref(false)
 const currentFrame = shallowRef<CachedTrajectoryFrame>(props.asePreview?.frame ?? emptyFrame())
+const globalMetrics = shallowRef<AseMetricsResponse | null>(null)
 const overlayCollapsed = ref(false)
 const structureWarningDismissed = ref(false)
 
@@ -535,16 +553,27 @@ let chemsshViewer: ChemSSHViewerInstance | null = null
 let resizeObserver: ResizeObserver | null = null
 let renderVersion = 0
 let scheduledFrame: number | null = null
+let scheduledPreferSingleFrame = false
 let frameRequestHandle = 0
 let frameLoadVersion = 0
 let frameLoadingVersion = 0
 let frameLoadingTimer: number | null = null
+let warmDebounceTimer: number | null = null
+let preloadStartRafHandle = 0
+let preloadStartTimer: number | null = null
+let preloadPendingAfterRender = false
+let streamProgressRafHandle = 0
+let hasRenderedCurrentPreview = false
 let preloadVersion = 0
 let trajectoryStore: TrajectoryStore | null = null
-let viewerModulePromise: Promise<ViewerModule> | null = null
+let storeAvailableCount = 0
+let storeHasEnergyMetrics = false
+let storeHasFmaxMetrics = false
+let skeletonPreloadComplete = false
 let finishActiveStream: (() => void) | null = null
 let foregroundRequest: AbortController | null = null
 let backgroundRequest: AbortController | null = null
+let metricsRequest: AbortController | null = null
 let exportRequest: AbortController | null = null
 let fragmentRequest: AbortController | null = null
 let wrapRequest: AbortController | null = null
@@ -556,8 +585,10 @@ let disposed = false
 
 const frameCache = trajectoryCacheBudget.registerViewer(updateCachedFrameCount)
 const chunkSize = 32
-const streamChunkSize = 32
+const binaryStreamChunkSize = 256
 const frameLoadingDelayMs = 120
+const warmDebounceMs = 140
+const globalMetricsPoints = 512
 const maxSupercellAxis = 10
 const metricChartWidth = 132
 const metricChartHeight = 44
@@ -569,11 +600,18 @@ const atomIndexBaseOptions = [
   { label: '1', value: 1 }
 ]
 
+const hasGlobalMetrics = computed(() =>
+  Boolean(globalMetrics.value?.available && (globalMetrics.value.energy || globalMetrics.value.fmax))
+)
+
 const cacheStatus = computed(() => {
   if (!props.asePreview?.is_trajectory) return ''
   if (cachedFrameCount.value >= props.asePreview.n_frames) return ''
   if (isOnDemandTrajectory.value) {
-    return t('viewer.onDemandCachedFrames', { cached: cachedFrameCount.value, total: props.asePreview.n_frames })
+    return t(
+      hasGlobalMetrics.value ? 'viewer.onDemandCachedFramesWithMetrics' : 'viewer.onDemandCachedFrames',
+      { cached: cachedFrameCount.value, total: props.asePreview.n_frames }
+    )
   }
   return t('viewer.cachedFrames', { cached: cachedFrameCount.value, total: props.asePreview.n_frames })
 })
@@ -619,11 +657,18 @@ const trajectoryMetricsChart = computed(() => {
 
   // LRU replacement can change the resident metrics without changing the count.
   void cacheRevision.value
+  void globalMetrics.value
 
   const energy = buildMetricCurve('energy', 'Energy', '#176b87', 'rgba(23, 107, 135, 0.12)')
   const fmax = buildMetricCurve('fmax', 'Fmax', '#9a5b13', 'rgba(154, 91, 19, 0.12)')
   const curves = [energy, fmax].filter((curve): curve is TrajectoryMetricCurve => curve !== null)
   if (curves.length === 0) return null
+
+  const plotWidth = metricChartWidth - metricChartPadding.left - metricChartPadding.right
+  const currentIndex = currentFrame.value.frame_index
+  const currentX = currentIndex >= 0 && currentIndex < preview.n_frames
+    ? roundSvg(metricChartPadding.left + (currentIndex / (preview.n_frames - 1)) * plotWidth)
+    : null
 
   return {
     width: metricChartWidth,
@@ -632,6 +677,8 @@ const trajectoryMetricsChart = computed(() => {
     axisY: metricChartHeight - metricChartPadding.bottom,
     xAxisLabel: frameNumberModeLabel.value,
     sampled: curves.some(curve => curve.sampled),
+    isGlobal: curves.some(curve => curve.isGlobal),
+    currentX,
     curves
   }
 })
@@ -649,11 +696,6 @@ function emptyFrame(): AseFrame {
     symbols: [],
     numbers: []
   }
-}
-
-function loadChemSSHViewer() {
-  viewerModulePromise ??= import('../viewer')
-  return viewerModulePromise
 }
 
 function viewerStyleMode(): ViewerStyleMode {
@@ -1055,7 +1097,15 @@ function handleMetricChartClick(event: MouseEvent) {
   const ratio = Math.min(1, Math.max(0, (relX - metricChartPadding.left) / Math.max(1, plotWidth)))
   const targetFrame = Math.round(ratio * (preview.n_frames - 1))
   requestedFrameIndex.value = targetFrame
-  void setFrame(targetFrame)
+  void setFrame(targetFrame, { preferSingleFrame: true })
+}
+
+function jumpToMetricMinFrame(frameIndex: number) {
+  const preview = props.asePreview
+  if (!preview?.is_trajectory || preview.n_frames < 2) return
+  const targetFrame = clampFrameIndex(frameIndex)
+  requestedFrameIndex.value = targetFrame
+  void setFrame(targetFrame, { preferSingleFrame: true })
 }
 
 const canTrackGeometry = computed(() => {
@@ -1188,26 +1238,44 @@ const geometryTrajectoryChart = computed(() => {
   }
 })
 
-async function renderStructure(keepView = false) {
+async function renderStructure(keepView = false, options: { startPreloadAfterRender?: boolean } = {}) {
   const version = ++renderVersion
+  const readGeneration = generation
+  const shouldStartPreload = Boolean(options.startPreloadAfterRender)
+  if (shouldStartPreload) preloadPendingAfterRender = true
   emit('render-start')
   await nextTick()
-  if (!container.value || version !== renderVersion) return
+  if (!container.value || version !== renderVersion || readGeneration !== generation) {
+    if (version === renderVersion) preloadPendingAfterRender = false
+    return
+  }
 
   if (!props.asePreview) {
     disposeChemSSHViewer()
     container.value.innerHTML = ''
-    if (version === renderVersion) emit('render-complete')
+    hasRenderedCurrentPreview = false
+    if (version === renderVersion) {
+      preloadPendingAfterRender = false
+      emit('render-complete')
+    }
     return
   }
 
+  let rendered = false
   try {
-    await renderChemSSHStructure(keepView, version, generation)
+    await renderChemSSHStructure(keepView, version, readGeneration)
+    rendered = !disposed && version === renderVersion && readGeneration === generation
   } catch (error) {
     console.warn('ChemSSH viewer failed.', error)
     disposeChemSSHViewer()
+    hasRenderedCurrentPreview = false
   } finally {
-    if (version === renderVersion) emit('render-complete')
+    if (version === renderVersion) {
+      const startPreload = preloadPendingAfterRender && rendered
+      preloadPendingAfterRender = false
+      emit('render-complete')
+      if (startPreload) schedulePostRenderPreload(readGeneration)
+    }
   }
 }
 
@@ -1240,7 +1308,9 @@ async function renderChemSSHStructure(keepView: boolean, version: number, readGe
     })
   }
 
+  chemsshViewer.resize?.()
   chemsshViewer.setStyle({
+    mode: viewerStyleMode(),
     bondScale: bondScale.value,
     backgroundColor: props.backgroundColor,
     showCell: true
@@ -1257,6 +1327,8 @@ async function renderChemSSHStructure(keepView: boolean, version: number, readGe
       keepView,
       initialFrameIndex: currentFrame.value.frame_index
     })
+    chemsshViewer.renderNow?.()
+    hasRenderedCurrentPreview = true
     if (wrapMode.value === 'molecule') {
       void ensureWholeMoleculeWrapForFrame(currentFrame.value.frame_index)
     }
@@ -1267,6 +1339,8 @@ async function renderChemSSHStructure(keepView: boolean, version: number, readGe
   }
 
   chemsshViewer.setStructure(frameToViewerFrame(currentFrame.value), { keepView })
+  chemsshViewer.renderNow?.()
+  hasRenderedCurrentPreview = true
   if (wrapMode.value === 'molecule') {
     void ensureWholeMoleculeWrapForFrame(currentFrame.value.frame_index)
   }
@@ -1346,10 +1420,11 @@ function handleExportCommand(command: string) {
 function exportOriginal() {
   if (!props.asePreview) return
   const path = props.asePreview.path
-  const url = downloadUrl(path)
+  const isDirectoryBundle = props.asePreview.format === 'flashtraj' || path.toLowerCase().endsWith('.ftraj')
+  const url = isDirectoryBundle ? downloadSelectionUrl([path]) : downloadUrl(path)
   const link = document.createElement('a')
   link.href = url
-  link.download = props.asePreview.name
+  link.download = isDirectoryBundle ? `${props.asePreview.name}.zip` : props.asePreview.name
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
@@ -1446,6 +1521,48 @@ function formatMetric(value: number | null | undefined, unit: string) {
   return `${value.toFixed(6)}${unit}`
 }
 
+function collectGlobalMetricSamples(series: AseMetricsPointSeries | null | undefined, nFrames: number, sampled: boolean) {
+  if (!series || series.indices.length < 2 || series.indices.length !== series.values.length) return null
+  const samples: TrajectoryMetricSample[] = []
+  let min = Number.POSITIVE_INFINITY
+  let max = Number.NEGATIVE_INFINITY
+  let minPoint: TrajectoryMetricSample | null = null
+  for (let i = 0; i < series.indices.length; i += 1) {
+    const index = series.indices[i]
+    const value = series.values[i]
+    if (!Number.isFinite(index) || !Number.isFinite(value) || index < 0 || index >= nFrames) continue
+    const point = { index, value }
+    samples.push(point)
+    if (value < min) {
+      min = value
+      minPoint = point
+    }
+    if (value > max) max = value
+  }
+  if (samples.length < 2 || !minPoint) return null
+  if (
+    series.min_frame !== null && series.min_frame !== undefined &&
+    series.min_value !== null && series.min_value !== undefined &&
+    Number.isFinite(series.min_value) &&
+    series.min_frame >= 0 && series.min_frame < nFrames
+  ) {
+    minPoint = { index: series.min_frame, value: series.min_value }
+    min = Math.min(min, series.min_value)
+  }
+  if (series.max_value !== null && series.max_value !== undefined && Number.isFinite(series.max_value)) {
+    max = Math.max(max, series.max_value)
+  }
+  return {
+    min,
+    max,
+    count: samples.length,
+    minPoint,
+    sampled,
+    isGlobal: true,
+    samples
+  }
+}
+
 function buildMetricCurve(
   key: TrajectoryMetricKey,
   label: string,
@@ -1455,7 +1572,11 @@ function buildMetricCurve(
   const preview = props.asePreview
   if (!preview?.is_trajectory || preview.n_frames < 2) return null
 
-  const series = collectMetricSamples(key, preview.n_frames)
+  const globalSeries = globalMetrics.value?.available
+    ? collectGlobalMetricSamples(globalMetrics.value[key], preview.n_frames, globalMetrics.value.sampled)
+    : null
+  const localSeries = globalSeries ? null : collectMetricSamples(key, preview.n_frames)
+  const series = globalSeries ?? (localSeries ? { ...localSeries, isGlobal: false } : null)
   if (!series || series.count < 2 || series.samples.length < 2) return null
 
   const minValue = series.min
@@ -1499,6 +1620,7 @@ function buildMetricCurve(
     color,
     areaColor,
     sampled: series.sampled,
+    isGlobal: series.isGlobal,
     path,
     areaPath,
     min: {
@@ -1537,6 +1659,9 @@ function collectMetricSamples(key: TrajectoryMetricKey, nFrames: number) {
 
   const storeValues = trajectoryStore?.[key]
   if (storeValues) {
+    if ((key === 'energy' && !storeHasEnergyMetrics) || (key === 'fmax' && !storeHasFmaxMetrics)) {
+      return null
+    }
     for (let index = 0; index < Math.min(nFrames, storeValues.length); index += 1) {
       visit(index, storeValues[index])
     }
@@ -1574,14 +1699,17 @@ function clampNumber(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value))
 }
 
-function scheduleFrameChange() {
+function scheduleFrameChange(preferSingleFrame = false) {
   if (!props.asePreview) return
   scheduledFrame = clampFrameIndex(Number(requestedFrameIndex.value))
+  scheduledPreferSingleFrame = preferSingleFrame
   if (frameRequestHandle) return
   frameRequestHandle = window.requestAnimationFrame(() => {
     frameRequestHandle = 0
     if (scheduledFrame === null) return
-    void setFrame(scheduledFrame)
+    const preferSingle = scheduledPreferSingleFrame
+    scheduledPreferSingleFrame = false
+    void setFrame(scheduledFrame, { preferSingleFrame: preferSingle })
   })
 }
 
@@ -1615,8 +1743,7 @@ function resetStructureSwitchState() {
   followSelection.value = false
   trackGeometry.value = false
   selectedStyle.value = lastBaseStyle.value
-  chemsshViewer?.resetAtomStates()
-  chemsshViewer?.resetView()
+  chemsshViewer?.prepareForStructureSwitch?.()
 }
 
 function toggleFrameNumberMode() {
@@ -1679,21 +1806,50 @@ function hasUsableCell(cell: Float32Array | number[][] | undefined) {
   return Math.abs(det) > 1e-10
 }
 
-async function setFrame(index: number) {
+function effectiveChunkSize(preview: AsePreviewResponse | null | undefined = props.asePreview) {
+  const preferred = preview?.preferred_chunk_frames
+  if (preferred && Number.isFinite(preferred) && preferred > 0) {
+    return Math.max(1, Math.min(64, Math.floor(preferred)))
+  }
+  return chunkSize
+}
+
+function clearWarmDebounceTimer() {
+  if (warmDebounceTimer !== null) {
+    window.clearTimeout(warmDebounceTimer)
+    warmDebounceTimer = null
+  }
+}
+
+function scheduleWarmFramesAround(index: number, nextIndex = index + 1) {
+  clearWarmDebounceTimer()
+  const expectedGeneration = generation
+  const expectedVersion = frameLoadVersion
+  warmDebounceTimer = window.setTimeout(() => {
+    warmDebounceTimer = null
+    if (disposed || !props.active || generation !== expectedGeneration || frameLoadVersion !== expectedVersion) return
+    warmFramesAround(index, nextIndex)
+  }, warmDebounceMs)
+}
+
+async function setFrame(index: number, options: { preferSingleFrame?: boolean } = {}) {
   const preview = props.asePreview
   if (!preview || !props.active || disposed) return
   foregroundRequest?.abort()
   foregroundRequest = null
   cancelBackgroundRequest()
+  clearWarmDebounceTimer()
   const target = clampFrameIndex(index)
   requestedFrameIndex.value = target
   const requestVersion = ++frameLoadVersion
   const readGeneration = generation
   const isCurrent = () => !disposed && props.active && generation === readGeneration
     && props.asePreview === preview && requestVersion === frameLoadVersion && requestedFrameIndex.value === target
+  const preferSingle = Boolean(options.preferSingleFrame)
   if (target === currentFrame.value.frame_index) {
     clearFrameLoading(requestVersion)
-    warmFramesAround(target)
+    if (preferSingle) scheduleWarmFramesAround(target)
+    else warmFramesAround(target)
     return
   }
 
@@ -1706,16 +1862,21 @@ async function setFrame(index: number) {
     clearFrameLoading(requestVersion)
     applyCachedFrame(cachedFrame)
     await renderStructure(true)
-    if (isCurrent()) warmFramesAround(target)
+    if (isCurrent()) {
+      if (preferSingle) scheduleWarmFramesAround(target)
+      else warmFramesAround(target)
+    }
     return
   }
 
   const controller = new AbortController()
   foregroundRequest = controller
   const context: FrameReadContext = { preview, generation: readGeneration, signal: controller.signal }
+  // A request reaches this point only if its target is missing (including in a partial dense store).
+  const readCount = preferSingle ? 1 : effectiveChunkSize(preview)
   showFrameLoading(requestVersion)
   try {
-    const result = await readFrameForDisplay(target, context)
+    const result = await readFrameForDisplay(target, context, readCount)
     if (!isCurrent() || controller.signal.aborted) return
     if (trajectoryStore && isStoreFrameAvailable(trajectoryStore, target)) {
       applyTrajectoryFrame(target, requestVersion)
@@ -1723,7 +1884,10 @@ async function setFrame(index: number) {
       applyCachedFrame(result.frame)
       await renderStructure(true)
     }
-    if (isCurrent()) warmFramesAround(target, result.nextIndex)
+    if (isCurrent()) {
+      if (preferSingle) scheduleWarmFramesAround(target, result.nextIndex)
+      else warmFramesAround(target, result.nextIndex)
+    }
   } catch (error) {
     if (isCurrent() && !controller.signal.aborted) console.warn('Failed to load trajectory frame.', error)
   } finally {
@@ -1786,11 +1950,74 @@ function canUseFixedBinaryStore(preview: AsePreviewResponse) {
   return canUseBinaryStream(preview) && preview.topology_stable
 }
 
+function cancelMetricsRequest() {
+  metricsRequest?.abort()
+  metricsRequest = null
+}
+
+function loadGlobalMetrics(preview: AsePreviewResponse) {
+  cancelMetricsRequest()
+  if (disposed || !props.active || !preview.is_trajectory || !preview.has_global_metrics || preview.n_frames < 2) return
+  if (globalMetrics.value && globalMetrics.value.path === preview.path && globalMetrics.value.n_frames === preview.n_frames) return
+  const controller = new AbortController()
+  metricsRequest = controller
+  const readGeneration = generation
+  void (async () => {
+    try {
+      const response = await readStructureMetrics(
+        preview.source,
+        preview.path,
+        preview.format,
+        preview.size_limit_overridden === true,
+        globalMetricsPoints,
+        { signal: controller.signal }
+      )
+      if (disposed || controller.signal.aborted || generation !== readGeneration || props.asePreview !== preview) return
+      globalMetrics.value = response.available ? response : null
+    } catch {
+      // Transient metrics load failure; chart cleanly falls back to resident cached frames.
+    } finally {
+      if (metricsRequest === controller) metricsRequest = null
+    }
+  })()
+}
+
+function detachCompactFrameCopy(frame: CachedTrajectoryFrame): CachedTrajectoryFrame {
+  if (!isCompactAseFrame(frame)) return frame
+  return {
+    ...frame,
+    positions: frame.positions.slice(),
+    cell: frame.cell.slice(),
+    tags: frame.tags?.slice(),
+    fixed_mask: frame.fixed_mask?.slice()
+  }
+}
+
+function downgradeDenseStoreToOnDemand(chunk?: AseFrameChunk, targetIndex?: number): CachedTrajectoryFrame | null {
+  if (trajectoryStore) {
+    currentFrame.value = detachCompactFrameCopy(currentFrame.value)
+    closeActiveEventSource()
+    clearStreamProgressUpdate()
+    trajectoryStore = null
+    storeAvailableCount = 0
+    storeHasEnergyMetrics = false
+    storeHasFmaxMetrics = false
+    skeletonPreloadComplete = false
+    frameCache.releaseDense()
+    isOnDemandTrajectory.value = true
+  }
+  const target = targetIndex ?? currentFrame.value.frame_index
+  const requested = chunk ? writeVariableChunkToCache(chunk, target) : null
+  updateCachedFrameCount()
+  return requested
+}
+
 async function preloadTrajectoryFrames(version: number) {
   const preview = props.asePreview
   if (!props.active || !preview?.is_trajectory || disposed) return
+  loadGlobalMetrics(preview)
   if (trajectoryStore) {
-    if (trajectoryStore.availableFrames?.every(value => value === 1)) return
+    if (storeAvailableCount >= trajectoryStore.nFrames || skeletonPreloadComplete) return
     await streamBinaryTrajectoryFrames(version, preview)
     return
   }
@@ -1804,45 +2031,119 @@ async function streamBinaryTrajectoryFrames(version: number, preview: AsePreview
   closeActiveEventSource()
   cancelBackgroundRequest()
 
+  // Only the built-in endpoint guarantees that stream codec/start/stride are supported.
+  const adaptive = !preview.source || preview.source.apiBase.replace(/\/+$/, '') === ASE_STRUCTURE_SOURCE.apiBase
+  const preferred = adaptive ? adaptiveStreamPolicy.preferredTier() : 'raw'
+  const isCurrent = () => !disposed && generation === readGeneration && version === preloadVersion && props.active
+    && props.asePreview === preview && trajectoryStore === store
+  const nextMissingFrame = () => {
+    let index = 0
+    while (index < store.nFrames && isStoreFrameAvailable(store, index)) index += 1
+    return index
+  }
+
   await new Promise<void>((resolve) => {
-    let es: EventSource | null = null
+    let stopConnection: (() => void) | undefined
     let finished = false
     const finish = () => {
       if (finished) return
       finished = true
-      es?.close()
+      stopConnection?.()
+      clearStreamProgressUpdate()
+      if (!disposed && generation === readGeneration && trajectoryStore === store) updateCachedFrameCount()
       if (finishActiveStream === finish) finishActiveStream = null
       resolve()
     }
     finishActiveStream = finish
-    try {
-      es = streamStructureFrames(
-        preview.source,
-        preview.path,
-        chunk => {
-          if (finished) return
-          if (disposed || generation !== readGeneration || version !== preloadVersion || !props.active
-            || props.asePreview !== preview || trajectoryStore !== store) {
+
+    const startConnection = (tier: typeof preferred, start = 0) => {
+      if (finished || !isCurrent() || start >= store.nFrames || storeAvailableCount >= store.nFrames) {
+        finish()
+        return
+      }
+      const skeleton = tier === 'weak'
+      const probe = tier === 'raw' && adaptive
+      const canSwitch = probe && preview.n_frames > binaryStreamChunkSize
+      const stride = skeleton ? Math.min(10_000, adaptiveStreamPolicy.computeSkeletonStride(preview.n_frames)) : undefined
+      const startedAt = performance.now()
+      let streamHandle: StructureStreamHandle | undefined
+      let watchdog: number | undefined
+      let stopped = false
+      let sampled = false
+      let wireElapsedMs: number | undefined
+      let rawEquivalentBytes = 0
+      const clearWatchdog = () => {
+        if (watchdog !== undefined) window.clearTimeout(watchdog)
+        watchdog = undefined
+      }
+      const stop = () => {
+        if (stopped) return
+        stopped = true
+        clearWatchdog()
+        streamHandle?.close()
+      }
+      stopConnection = stop
+      const switchTier = (nextTier: 'qdelta16' | 'weak') => {
+        stop()
+        startConnection(nextTier, nextTier === 'qdelta16' ? nextMissingFrame() : 0)
+      }
+
+      if (skeleton) isOnDemandTrajectory.value = true
+      if (canSwitch) watchdog = window.setTimeout(() => switchTier('weak'), PROBE_STALL_MS)
+      try {
+        streamHandle = streamStructureFramesBinary(
+          preview.source,
+          preview.path,
+          chunk => {
+            if (stopped) return
+            if (!isCurrent()) { finish(); return }
+            // The stall watchdog only covers chunk zero, even if it is too small to sample.
+            clearWatchdog()
+            if (chunk.header.frame_encoding || chunk.header.n_atoms !== store.nAtoms) {
+              finish()
+              downgradeDenseStoreToOnDemand(chunk)
+              return
+            }
+            writeChunkToStore(chunk)
+            scheduleStreamProgressUpdate()
+            if (tier === 'qdelta16' && wireElapsedMs !== undefined) {
+              rawEquivalentBytes += chunk.positions.byteLength
+            }
+            if (probe && !sampled && wireElapsedMs !== undefined && chunk.buffer.byteLength >= MIN_SAMPLE_BYTES) {
+              sampled = true
+              const nextTier = adaptiveStreamPolicy.recordSample(chunk.buffer.byteLength, wireElapsedMs)
+              if (canSwitch && nextTier !== 'raw') switchTier(nextTier)
+            }
+          },
+          () => {
+            if (stopped) return
+            if (isCurrent()) {
+              if (skeleton) skeletonPreloadComplete = true
+              if (rawEquivalentBytes > 0) {
+                adaptiveStreamPolicy.recordSample(rawEquivalentBytes, performance.now() - startedAt, { compressed: true })
+              }
+            }
             finish()
-            return
+          },
+          () => { if (!stopped) finish() },
+          preview.format,
+          preview.size_limit_overridden === true,
+          binaryStreamChunkSize,
+          {
+            start,
+            codec: tier === 'raw' ? 'raw' : 'qdelta16',
+            stride,
+            onWireChunk: (probe || tier === 'qdelta16') ? ({ elapsedMs }) => { wireElapsedMs = elapsedMs } : undefined
           }
-          if (chunk.header.frame_encoding || chunk.header.n_atoms !== store.nAtoms) {
-            finish()
-            return
-          }
-          writeChunkToStore(chunk)
-          updateCachedFrameCount()
-        },
-        finish,
-        finish,
-        preview.format,
-        preview.size_limit_overridden === true,
-        streamChunkSize
-      )
-      if (finished) es.close()
-    } catch {
-      finish()
+        )
+        // Some stream implementations invoke callbacks before returning the handle.
+        if (stopped) streamHandle.close()
+      } catch {
+        if (!stopped) finish()
+      }
     }
+
+    startConnection(preferred, preferred === 'qdelta16' ? nextMissingFrame() : 0)
   })
 }
 
@@ -1899,6 +2200,10 @@ async function readBinaryChunk(index: number, context: FrameReadContext, count: 
   const chunk = await readStructureFrameChunk(preview.source, preview.path, range.start, range.count,
     preview.format, preview.size_limit_overridden === true, { signal: context.signal })
   assertReadActive(context)
+  if (chunk.frameIndices?.length === chunk.header.count) {
+    if (!chunk.frameIndices.includes(index)) throw new Error('Trajectory chunk misses the requested frame')
+    return { chunk, nextIndex: index + 1 }
+  }
   const nextIndex = nextTrajectoryChunkIndex(chunk.header.start, chunk.header.count, preview.n_frames)
   if (index < chunk.header.start || index >= nextIndex) throw new Error('Trajectory chunk misses the requested frame')
   return { chunk, nextIndex }
@@ -1908,7 +2213,9 @@ async function ensureChunk(index: number, context: FrameReadContext, count: numb
   const { chunk, nextIndex } = await readBinaryChunk(index, context, count)
   assertReadActive(context)
   if (!trajectoryStore || chunk.header.frame_encoding || chunk.header.n_atoms !== trajectoryStore.nAtoms) {
-    throw new Error('Trajectory topology changed')
+    const frame = downgradeDenseStoreToOnDemand(chunk, index)
+    if (!frame) throw new Error('Trajectory chunk misses the requested frame')
+    return { frame, nextIndex }
   }
   writeChunkToStore(chunk)
   updateCachedFrameCount()
@@ -1944,30 +2251,31 @@ async function ensureJsonChunk(index: number, context: FrameReadContext, count: 
 }
 
 function computeWarmTargets(index: number, nFrames: number, nextIndex: number): Array<{ start: number; count: number }> {
-  const lowWatermark = Math.max(1, Math.floor(chunkSize / 2))
+  const stepSize = effectiveChunkSize()
+  const lowWatermark = Math.max(1, Math.floor(stepSize / 2))
   const targets: Array<{ start: number; count: number }> = []
 
   // Forward runway check: count contiguous cached frames immediately after `index`.
   let forwardCursor = Math.max(index + 1, nextIndex)
-  const forwardHorizon = Math.min(nFrames, index + chunkSize + 1)
+  const forwardHorizon = Math.min(nFrames, index + stepSize + 1)
   while (forwardCursor < forwardHorizon && frameCache.has(forwardCursor)) {
     forwardCursor += 1
   }
   const forwardRunway = forwardCursor - (index + 1)
   if (forwardCursor < nFrames && forwardRunway < lowWatermark) {
-    const count = Math.min(chunkSize, nFrames - forwardCursor)
+    const count = Math.min(stepSize, nFrames - forwardCursor)
     if (count > 0) targets.push({ start: forwardCursor, count })
   }
 
   // Backward runway check: count contiguous cached frames immediately before `index`.
   let backwardCursor = index - 1
-  const backwardHorizon = Math.max(0, index - chunkSize)
+  const backwardHorizon = Math.max(0, index - stepSize)
   while (backwardCursor >= backwardHorizon && frameCache.has(backwardCursor)) {
     backwardCursor -= 1
   }
   const backwardRunway = (index - 1) - backwardCursor
   if (backwardCursor >= 0 && backwardRunway < lowWatermark) {
-    const start = Math.max(0, backwardCursor - chunkSize + 1)
+    const start = Math.max(0, backwardCursor - stepSize + 1)
     const count = backwardCursor - start + 1
     if (count > 0) targets.push({ start, count })
   }
@@ -2006,6 +2314,8 @@ function createTrajectoryStore(preview: AsePreviewResponse): TrajectoryStore | n
   const bytes = estimateDenseTrajectoryBytes(preview.n_frames, preview.n_atoms, preview.frame)
   if (!frameCache.reserveDense(bytes)) return null
   try {
+    const hasInitialTags = Boolean(preview.frame.tags?.some(value => value !== 0))
+    const hasInitialFixed = Boolean(preview.frame.fixed_indices?.length)
     const store: TrajectoryStore = {
       nFrames: preview.n_frames,
       nAtoms: preview.n_atoms,
@@ -2013,17 +2323,23 @@ function createTrajectoryStore(preview: AsePreviewResponse): TrajectoryStore | n
       numbers: preview.frame.numbers ?? [],
       positions: new Float32Array(preview.n_frames * preview.n_atoms * 3),
       cells: new Float32Array(preview.n_frames * 9),
-      tags: new Int32Array(preview.n_frames * preview.n_atoms),
-      fixedMask: new Uint8Array(preview.n_frames * preview.n_atoms),
+      tags: hasInitialTags ? new Int32Array(preview.n_frames * preview.n_atoms) : undefined,
+      fixedMask: hasInitialFixed ? new Uint8Array(preview.n_frames * preview.n_atoms) : undefined,
       energy: filledFloatArray(preview.n_frames),
       fmax: filledFloatArray(preview.n_frames),
       pbc: preview.frame.pbc,
       availableFrames: new Uint8Array(preview.n_frames),
       initialFrameIndex: preview.initial_frame_index
     }
+    storeAvailableCount = 0
+    storeHasEnergyMetrics = false
+    storeHasFmaxMetrics = false
     writeFrameToStore(store, frameToViewerFrame(preview.frame))
     return store
   } catch {
+    storeAvailableCount = 0
+    storeHasEnergyMetrics = false
+    storeHasFmaxMetrics = false
     frameCache.releaseDense()
     return null
   }
@@ -2044,9 +2360,28 @@ function writeFrameToStore(store: TrajectoryStore, frame: StructureFrame) {
 
   const cellOffset = frame.frameIndex * 9
   if (store.cells && frame.cell) store.cells.set(flattenCell(frame.cell), cellOffset)
-  if (store.tags && frame.tags) {
-    const tags = frame.tags instanceof Int32Array ? frame.tags : new Int32Array(frame.tags)
-    store.tags.set(tags.subarray(0, store.nAtoms), atomOffset)
+  if (frame.tags) {
+    if (!store.tags) {
+      let hasNonZeroTag = false
+      for (let i = 0; i < Math.min(store.nAtoms, frame.tags.length); i += 1) {
+        if (frame.tags[i] !== 0) {
+          hasNonZeroTag = true
+          break
+        }
+      }
+      if (hasNonZeroTag) store.tags = new Int32Array(store.nFrames * store.nAtoms)
+    }
+    if (store.tags) {
+      const tags = frame.tags instanceof Int32Array ? frame.tags : new Int32Array(frame.tags)
+      store.tags.set(tags.subarray(0, store.nAtoms), atomOffset)
+    }
+  }
+  const hasFixedData = Boolean(
+    (frame.fixedMask && frame.fixedMask.some(value => value !== 0)) ||
+    (frame.fixedIndices && frame.fixedIndices.length > 0)
+  )
+  if (hasFixedData && !store.fixedMask) {
+    store.fixedMask = new Uint8Array(store.nFrames * store.nAtoms)
   }
   if (store.fixedMask) {
     store.fixedMask.fill(0, atomOffset, atomOffset + store.nAtoms)
@@ -2058,9 +2393,16 @@ function writeFrameToStore(store: TrajectoryStore, frame: StructureFrame) {
       }
     }
   }
-  if (store.energy) store.energy[frame.frameIndex] = finiteOrNaN(frame.energy)
-  if (store.fmax) store.fmax[frame.frameIndex] = finiteOrNaN(frame.fmax)
-  if (store.availableFrames) store.availableFrames[frame.frameIndex] = 1
+  const energyValue = finiteOrNaN(frame.energy)
+  const fmaxValue = finiteOrNaN(frame.fmax)
+  if (store.energy) store.energy[frame.frameIndex] = energyValue
+  if (store.fmax) store.fmax[frame.frameIndex] = fmaxValue
+  if (Number.isFinite(energyValue)) storeHasEnergyMetrics = true
+  if (Number.isFinite(fmaxValue)) storeHasFmaxMetrics = true
+  if (store.availableFrames && store.availableFrames[frame.frameIndex] !== 1) {
+    store.availableFrames[frame.frameIndex] = 1
+    storeAvailableCount += 1
+  }
 }
 
 function writeChunkToStore(chunk: AseFrameChunk) {
@@ -2070,23 +2412,96 @@ function writeChunkToStore(chunk: AseFrameChunk) {
   const nAtoms = chunk.header.n_atoms
   if (nAtoms !== trajectoryStore.nAtoms) return
 
+  const currentIndex = currentFrame.value.frame_index
+  const currentWasAvailable = isStoreFrameAvailable(trajectoryStore, currentIndex)
+
+  const indices = chunk.frameIndices
+  if (indices?.length === count) {
+    const store = trajectoryStore
+    const positionWidth = nAtoms * 3
+    if (chunk.tags) store.tags ??= new Int32Array(store.nFrames * nAtoms)
+    if (chunk.fixedMask) store.fixedMask ??= new Uint8Array(store.nFrames * nAtoms)
+    store.symbols = chunk.header.symbols
+    store.numbers = chunk.header.numbers
+    store.pbc = chunk.header.pbc
+    for (let localIndex = 0; localIndex < count; localIndex += 1) {
+      const index = indices[localIndex]
+      if (index < 0 || index >= store.nFrames) continue
+      store.positions.set(chunk.positions.subarray(localIndex * positionWidth, (localIndex + 1) * positionWidth), index * positionWidth)
+      if (store.cells && chunk.cells) store.cells.set(chunk.cells.subarray(localIndex * 9, (localIndex + 1) * 9), index * 9)
+      if (store.tags && chunk.tags) store.tags.set(chunk.tags.subarray(localIndex * nAtoms, (localIndex + 1) * nAtoms), index * nAtoms)
+      if (store.fixedMask && chunk.fixedMask) store.fixedMask.set(chunk.fixedMask.subarray(localIndex * nAtoms, (localIndex + 1) * nAtoms), index * nAtoms)
+      if (store.energy && chunk.energy) {
+        const value = chunk.energy[localIndex]
+        store.energy[index] = value
+        if (Number.isFinite(value)) storeHasEnergyMetrics = true
+      }
+      if (store.fmax && chunk.fmax) {
+        const value = chunk.fmax[localIndex]
+        store.fmax[index] = value
+        if (Number.isFinite(value)) storeHasFmaxMetrics = true
+      }
+      if (store.availableFrames && store.availableFrames[index] !== 1) {
+        store.availableFrames[index] = 1
+        storeAvailableCount += 1
+      }
+    }
+    if (!currentWasAvailable && isStoreFrameAvailable(store, currentIndex)) {
+      const frame = frameFromStore(currentIndex)
+      if (frame) currentFrame.value = frame
+      chemsshViewer?.setFrame(currentIndex)
+    }
+    return
+  }
+
   trajectoryStore.positions.set(chunk.positions, start * nAtoms * 3)
   if (trajectoryStore.cells && chunk.cells) trajectoryStore.cells.set(chunk.cells, start * 9)
-  if (trajectoryStore.tags && chunk.tags) trajectoryStore.tags.set(chunk.tags, start * nAtoms)
-  if (trajectoryStore.fixedMask && chunk.fixedMask) trajectoryStore.fixedMask.set(chunk.fixedMask, start * nAtoms)
-  if (trajectoryStore.energy && chunk.energy) trajectoryStore.energy.set(chunk.energy, start)
-  if (trajectoryStore.fmax && chunk.fmax) trajectoryStore.fmax.set(chunk.fmax, start)
+  if (chunk.tags) {
+    trajectoryStore.tags ??= new Int32Array(trajectoryStore.nFrames * nAtoms)
+    trajectoryStore.tags.set(chunk.tags, start * nAtoms)
+  }
+  if (chunk.fixedMask) {
+    trajectoryStore.fixedMask ??= new Uint8Array(trajectoryStore.nFrames * nAtoms)
+    trajectoryStore.fixedMask.set(chunk.fixedMask, start * nAtoms)
+  }
+  if (trajectoryStore.energy && chunk.energy) {
+    trajectoryStore.energy.set(chunk.energy, start)
+    if (!storeHasEnergyMetrics) {
+      for (let i = 0; i < chunk.energy.length; i += 1) {
+        if (Number.isFinite(chunk.energy[i])) {
+          storeHasEnergyMetrics = true
+          break
+        }
+      }
+    }
+  }
+  if (trajectoryStore.fmax && chunk.fmax) {
+    trajectoryStore.fmax.set(chunk.fmax, start)
+    if (!storeHasFmaxMetrics) {
+      for (let i = 0; i < chunk.fmax.length; i += 1) {
+        if (Number.isFinite(chunk.fmax[i])) {
+          storeHasFmaxMetrics = true
+          break
+        }
+      }
+    }
+  }
   trajectoryStore.symbols = chunk.header.symbols
   trajectoryStore.numbers = chunk.header.numbers
   trajectoryStore.pbc = chunk.header.pbc
-  for (let localIndex = 0; localIndex < count; localIndex += 1) {
-    if (trajectoryStore.availableFrames) trajectoryStore.availableFrames[start + localIndex] = 1
+  if (trajectoryStore.availableFrames) {
+    for (let localIndex = 0; localIndex < count; localIndex += 1) {
+      const idx = start + localIndex
+      if (trajectoryStore.availableFrames[idx] !== 1) {
+        trajectoryStore.availableFrames[idx] = 1
+        storeAvailableCount += 1
+      }
+    }
   }
-  const currentIndex = currentFrame.value.frame_index
   if (currentIndex >= start && currentIndex < start + count) {
     const frame = frameFromStore(currentIndex)
     if (frame) currentFrame.value = frame
-    chemsshViewer?.setFrame(currentIndex)
+    if (!currentWasAvailable) chemsshViewer?.setFrame(currentIndex)
   }
 }
 
@@ -2103,10 +2518,30 @@ function writeVariableChunkToCache(chunk: AseFrameChunk, target: number): Cached
   return requested
 }
 
+function clearStreamProgressUpdate() {
+  if (streamProgressRafHandle && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(streamProgressRafHandle)
+  }
+  streamProgressRafHandle = 0
+}
+
+function scheduleStreamProgressUpdate() {
+  if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+    updateCachedFrameCount()
+    return
+  }
+  if (streamProgressRafHandle) return
+  streamProgressRafHandle = window.requestAnimationFrame(() => {
+    streamProgressRafHandle = 0
+    if (!disposed) updateCachedFrameCount()
+  })
+}
+
 function updateCachedFrameCount() {
   cacheRevision.value += 1
-  const fixedCount = trajectoryStore?.availableFrames?.reduce((total, value) => total + value, 0)
-  cachedFrameCount.value = fixedCount ?? frameCache.size + (props.asePreview ? 1 : 0)
+  cachedFrameCount.value = trajectoryStore
+    ? storeAvailableCount
+    : frameCache.size + (props.asePreview ? 1 : 0)
 }
 
 function cacheFrame(frame: CachedTrajectoryFrame) {
@@ -2117,50 +2552,30 @@ function isStoreFrameAvailable(store: TrajectoryStore, index: number) {
   return index >= 0 && index < store.nFrames && (!store.availableFrames || store.availableFrames[index] === 1)
 }
 
-function frameFromStore(index: number): AseFrame | null {
+function frameFromStore(index: number): CompactAseFrame | null {
   if (!trajectoryStore || !isStoreFrameAvailable(trajectoryStore, index)) return null
   const nAtoms = trajectoryStore.nAtoms
   const atomOffset = index * nAtoms
   const positionOffset = atomOffset * 3
   const cellOffset = index * 9
-  const positions: number[][] = []
-  const tags: number[] = []
-  const fixedIndices: number[] = []
-  const cell: number[][] = []
-
-  for (let atomIndex = 0; atomIndex < nAtoms; atomIndex += 1) {
-    const offset = positionOffset + atomIndex * 3
-    positions.push([
-      trajectoryStore.positions[offset] ?? 0,
-      trajectoryStore.positions[offset + 1] ?? 0,
-      trajectoryStore.positions[offset + 2] ?? 0
-    ])
-    tags.push(trajectoryStore.tags?.[atomOffset + atomIndex] ?? 0)
-    if (trajectoryStore.fixedMask?.[atomOffset + atomIndex]) fixedIndices.push(atomIndex)
-  }
-
-  for (let row = 0; row < 3; row += 1) {
-    const offset = cellOffset + row * 3
-    cell.push([
-      trajectoryStore.cells?.[offset] ?? 0,
-      trajectoryStore.cells?.[offset + 1] ?? 0,
-      trajectoryStore.cells?.[offset + 2] ?? 0
-    ])
-  }
-
   const energy = trajectoryStore.energy?.[index]
   const fmax = trajectoryStore.fmax?.[index]
   return {
+    compact: true,
     frame_index: index,
-    positions,
-    cell,
+    n_atoms: nAtoms,
+    positions: trajectoryStore.positions.subarray(positionOffset, positionOffset + nAtoms * 3),
+    cell: trajectoryStore.cells
+      ? trajectoryStore.cells.subarray(cellOffset, cellOffset + 9)
+      : new Float32Array(9),
     pbc: trajectoryStore.pbc ?? [false, false, false],
-    tags,
-    fixed_indices: fixedIndices,
+    tags: trajectoryStore.tags?.subarray(atomOffset, atomOffset + nAtoms),
+    fixed_mask: trajectoryStore.fixedMask?.subarray(atomOffset, atomOffset + nAtoms),
     energy: energy === undefined || Number.isNaN(energy) ? null : energy,
     fmax: fmax === undefined || Number.isNaN(fmax) ? null : fmax,
     symbols: trajectoryStore.symbols,
-    numbers: trajectoryStore.numbers
+    numbers: trajectoryStore.numbers,
+    shared_topology: true
   }
 }
 
@@ -2199,14 +2614,19 @@ function clampFrameIndex(index: number) {
   return Math.min(max, Math.max(0, Math.round(index)))
 }
 
-function resetAseState() {
+function resetAseState(options: { deferPreload?: boolean } = {}) {
   exportRequest?.abort()
   exportRequest = null
   generation += 1
   renderVersion += 1
+  hasRenderedCurrentPreview = false
   pauseTrajectoryPreload()
-  disposeChemSSHViewer()
+  globalMetrics.value = null
   trajectoryStore = null
+  storeAvailableCount = 0
+  storeHasEnergyMetrics = false
+  storeHasFmaxMetrics = false
+  skeletonPreloadComplete = false
   frameCache.reset()
   const frame = props.asePreview?.frame ?? emptyFrame()
   currentFrame.value = frame
@@ -2214,23 +2634,61 @@ function resetAseState() {
   trajectoryStore = props.asePreview ? createTrajectoryStore(props.asePreview) : null
   isOnDemandTrajectory.value = Boolean(props.asePreview?.is_trajectory && !trajectoryStore)
   updateCachedFrameCount()
-  startTrajectoryPreload()
+  if (!options.deferPreload) startTrajectoryPreload()
+}
+
+function clearPreloadStartHandle() {
+  if (preloadStartRafHandle && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(preloadStartRafHandle)
+  }
+  preloadStartRafHandle = 0
+  if (preloadStartTimer !== null) {
+    window.clearTimeout(preloadStartTimer)
+    preloadStartTimer = null
+  }
+}
+
+function schedulePostRenderPreload(expectedGeneration: number) {
+  clearPreloadStartHandle()
+  if (disposed || !props.active || !props.asePreview?.is_trajectory || generation !== expectedGeneration) return
+  const launch = () => {
+    preloadStartRafHandle = 0
+    preloadStartTimer = null
+    if (disposed || !props.active || !props.asePreview?.is_trajectory || generation !== expectedGeneration) return
+    startTrajectoryPreload()
+  }
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    preloadStartRafHandle = window.requestAnimationFrame(() => {
+      preloadStartRafHandle = 0
+      if (disposed || !props.active || generation !== expectedGeneration) return
+      preloadStartTimer = window.setTimeout(launch, 0)
+    })
+  } else {
+    preloadStartTimer = window.setTimeout(launch, 0)
+  }
 }
 
 function pauseTrajectoryPreload() {
   preloadVersion += 1
   frameLoadVersion += 1
+  preloadPendingAfterRender = false
+  clearPreloadStartHandle()
+  clearStreamProgressUpdate()
   closeActiveEventSource()
   foregroundRequest?.abort()
   foregroundRequest = null
   cancelBackgroundRequest()
+  cancelMetricsRequest()
+  clearWarmDebounceTimer()
   clearFrameLoading(frameLoadVersion)
   if (frameRequestHandle) window.cancelAnimationFrame(frameRequestHandle)
   frameRequestHandle = 0
   scheduledFrame = null
+  scheduledPreferSingleFrame = false
 }
 
 function startTrajectoryPreload() {
+  clearPreloadStartHandle()
   if (!props.active || !props.asePreview?.is_trajectory) return
   const version = ++preloadVersion
   void preloadTrajectoryFrames(version)
@@ -2239,11 +2697,12 @@ function startTrajectoryPreload() {
 function disposeChemSSHViewer() {
   chemsshViewer?.dispose()
   chemsshViewer = null
+  hasRenderedCurrentPreview = false
 }
 
 onMounted(() => {
-  resetAseState()
-  void renderStructure()
+  resetAseState({ deferPreload: true })
+  void renderStructure(false, { startPreloadAfterRender: true })
   if (container.value && typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(resizeViewer)
     resizeObserver.observe(container.value)
@@ -2269,9 +2728,12 @@ onBeforeUnmount(() => {
   resizeObserver = null
   disposeChemSSHViewer()
   trajectoryStore = null
+  storeAvailableCount = 0
+  storeHasEnergyMetrics = false
+  storeHasFmaxMetrics = false
+  globalMetrics.value = null
   frameCache.dispose()
   currentFrame.value = emptyFrame()
-  viewerModulePromise = null
 })
 
 watch(
@@ -2279,8 +2741,8 @@ watch(
   () => {
     structureWarningDismissed.value = false
     resetStructureSwitchState()
-    resetAseState()
-    void renderStructure()
+    resetAseState({ deferPreload: true })
+    void renderStructure(false, { startPreloadAfterRender: true })
   }
 )
 
@@ -2300,53 +2762,48 @@ watch(
     }
     await nextTick()
     resizeViewer()
-    startTrajectoryPreload()
+    if (!preloadPendingAfterRender && !preloadStartRafHandle && preloadStartTimer === null) {
+      startTrajectoryPreload()
+    }
   },
   { flush: 'post' }
 )
 
-// Optimize: Combine style and display option watches into a single watchEffect
-watchEffect(() => {
-  // Track dependencies first
-  const styleChanged = [bondScale.value, showAtomIndex.value, showAtomTag.value, atomIndexBase.value]
-  const displayChanged = [supercellX.value, supercellY.value, supercellZ.value, wrapMode.value, structureHasCell.value]
+watch(
+  [bondScale, showAtomIndex, showAtomTag, atomIndexBase, supercellX, supercellY, supercellZ, wrapMode, () => props.backgroundColor, structureHasCell],
+  () => {
+    if (!props.asePreview) return
 
-  // Early return if viewer not ready, but still track dependencies
-  if (!chemsshViewer || !props.asePreview) {
-    // If viewer doesn't exist but dependencies changed, trigger re-render
-    void styleChanged
-    void displayChanged
-    void renderStructure(true)
-    return
-  }
+    // Keep cell-only controls constrained without blocking atom labels or bond styling.
+    if (!structureHasCell.value) {
+      if (supercellX.value !== 1 || supercellY.value !== 1 || supercellZ.value !== 1) resetSupercell()
+      if (wrapMode.value !== 'off') wrapMode.value = 'off'
+    } else {
+      clampSupercell()
+    }
 
-  // Keep cell-only controls constrained without blocking atom labels or bond styling.
-  if (!structureHasCell.value) {
-    if (supercellX.value !== 1 || supercellY.value !== 1 || supercellZ.value !== 1) resetSupercell()
-    if (wrapMode.value !== 'off') wrapMode.value = 'off'
-  } else {
-    clampSupercell()
-  }
+    if (!chemsshViewer || !hasRenderedCurrentPreview) return
 
-  // Apply updates to viewer without clobbering per-atom mixed display modes
-  chemsshViewer.setStyle({
-    bondScale: bondScale.value,
-    backgroundColor: props.backgroundColor,
-    showCell: true
-  })
-  chemsshViewer.setLabelOptions({
-    showAtomIndex: showAtomIndex.value,
-    showAtomTag: showAtomTag.value,
-    atomIndexBase: atomIndexBase.value
-  })
-  chemsshViewer.setDisplayOptions(viewerDisplayOptions())
-  if (wrapMode.value === 'molecule' && structureHasCell.value) {
-    void ensureWholeMoleculeWrapForFrame(currentFrame.value.frame_index)
+    // Apply updates to viewer without clobbering per-atom mixed display modes
+    chemsshViewer.setStyle({
+      bondScale: bondScale.value,
+      backgroundColor: props.backgroundColor,
+      showCell: true
+    })
+    chemsshViewer.setLabelOptions({
+      showAtomIndex: showAtomIndex.value,
+      showAtomTag: showAtomTag.value,
+      atomIndexBase: atomIndexBase.value
+    })
+    chemsshViewer.setDisplayOptions(viewerDisplayOptions())
+    if (wrapMode.value === 'molecule' && structureHasCell.value) {
+      void ensureWholeMoleculeWrapForFrame(currentFrame.value.frame_index)
+    }
+    if (activeDynamicRuleCount.value > 0) {
+      void evaluateDynamicRulesForFrame(currentFrame.value.frame_index)
+    }
   }
-  if (activeDynamicRuleCount.value > 0) {
-    void evaluateDynamicRulesForFrame(currentFrame.value.frame_index)
-  }
-})
+)
 </script>
 
 <style scoped>
@@ -2399,6 +2856,28 @@ watchEffect(() => {
 
 .viewer-metric-svg.is-clickable {
   cursor: pointer;
+}
+
+.viewer-metric-min-btn {
+  padding: 0 2px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background-color var(--transition-fast, 0.12s) ease;
+}
+
+.viewer-metric-min-btn:hover {
+  background: rgba(23, 107, 135, 0.14);
+}
+
+.viewer-metric-cursor {
+  stroke: rgba(220, 38, 38, 0.72);
+  stroke-width: 1;
+  stroke-dasharray: 2 1.5;
+  pointer-events: none;
 }
 
 .radius-dialog-body {

@@ -66,8 +66,24 @@ def is_forced_structure_name(path: Path) -> bool:
     return any(token in name for token in VASP_STRUCTURE_NAME_TOKENS)
 
 
+FLASHTRAJ_HEADER_MAGIC = b"FTRAJ001"
+
+
+def is_flashtraj_dir(path: Path) -> bool:
+    header = path / "header.bin"
+    try:
+        if not path.is_dir() or not header.is_file() or not (path / "chunks.idx").is_file():
+            return False
+        with header.open("rb") as handle:
+            return handle.read(len(FLASHTRAJ_HEADER_MAGIC)) == FLASHTRAJ_HEADER_MAGIC
+    except OSError:
+        return False
+
+
 def detect_preview(path: Path, *, is_dir: bool = False) -> tuple[str, Optional[str]]:
     if is_dir:
+        if path.suffix.lower() == ".ftraj" and is_flashtraj_dir(path):
+            return "structure", "flashtraj"
         return "directory", None
 
     lower_name = path.name.lower()

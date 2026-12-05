@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
+import type { StructureBinaryStreamOptions } from '../src/api/structures.ts'
 import type { AseFrame, AseFrameChunk, AsePreviewResponse } from '../src/types/structure.ts'
+import { adaptiveStreamPolicy, MIN_SAMPLE_BYTES, PROBE_STALL_MS } from '../src/viewer/adaptiveStreamPolicy.ts'
 import * as cacheHelpers from '../src/viewer/trajectoryCacheBudget.ts'
 
 const require = createRequire(import.meta.url)
@@ -14,11 +16,22 @@ const transpile = (source: string) => ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
 }).outputText
 
-function loadApi(http: Record<string, unknown> = {}) {
+class MockApiError extends Error {
+  code: string
+  status?: number
+  constructor(code: string, message: string, status?: number) {
+    super(message)
+    this.code = code
+    this.status = status
+  }
+}
+
+function loadApi(http: Record<string, unknown> = {}, globals: Record<string, unknown> = {}) {
   const exports: Record<string, any> = {}
   runInNewContext(transpile(apiSource), {
-    exports, URLSearchParams, AbortController, DataView, TextDecoder, Uint8Array, Float32Array, Int32Array,
-    require: (name: string) => name === './http' ? http : { elementFromNumber: () => 'H' }
+    exports, URLSearchParams, AbortController, DataView, TextDecoder, Uint8Array, Float32Array, Int32Array, Int16Array, performance,
+    ...globals,
+    require: (name: string) => name === './http' ? { ApiError: MockApiError, API_BASE: '', ...http } : { elementFromNumber: () => 'H' }
   })
   return exports
 }
@@ -51,7 +64,18 @@ function deferred<T>() {
 }
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
 
-function viewerHarness(budget: cacheHelpers.TrajectoryCacheBudget, api: Record<string, any> = {}, initial = preview()) {
+type Tier = 'raw' | 'qdelta16' | 'weak'
+interface MockPolicy {
+  preferredTier: () => Tier
+  recordSample: (bytes: number, elapsedMs: number, options?: { compressed?: boolean }) => Tier
+}
+
+function viewerHarness(
+  budget: cacheHelpers.TrajectoryCacheBudget,
+  api: Record<string, any> = {},
+  initial = preview(),
+  policy: MockPolicy = { preferredTier: () => 'raw', recordSample: () => 'raw' }
+) {
   let unmount = () => {}
   const props = { asePreview: initial, active: true, styleMode: 'stick', backgroundColor: '#fff' }
   const vue = {
@@ -62,28 +86,47 @@ function viewerHarness(budget: cacheHelpers.TrajectoryCacheBudget, api: Record<s
     watch: () => {}, watchEffect: () => {}, onMounted: () => {}, onBeforeUnmount: (fn: () => void) => { unmount = fn }
   }
   const script = componentSource.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)![1]
+  const timers = new Map<number, { cb: () => void, delay: number }>()
+  let nextTimerId = 1
   const context: Record<string, any> = {
-    exports: {}, console, AbortController, DOMException, Float32Array, Int32Array, Uint8Array,
+    exports: {}, console, AbortController, DOMException, Float32Array, Int32Array, Uint8Array, performance,
     defineProps: () => props, withDefaults: (value: unknown) => value, defineEmits: () => () => {},
-    window: { setTimeout: () => 1, clearTimeout: () => {}, cancelAnimationFrame: () => {} },
+    window: {
+      setTimeout: (cb: () => void, delay: number) => {
+        const id = nextTimerId++
+        timers.set(id, { cb, delay })
+        return id
+      },
+      clearTimeout: (id: number) => { timers.delete(id) },
+      cancelAnimationFrame: () => {}
+    },
     require: (name: string) => {
       if (name === 'vue') return vue
       if (name === '../api/structures') return { ...actualApi, ...api }
       if (name === '../viewer/trajectoryCacheBudget') return { ...cacheHelpers, trajectoryCacheBudget: budget }
+      if (name === '../viewer/adaptiveStreamPolicy') return { adaptiveStreamPolicy: { ...policy, computeSkeletonStride: adaptiveStreamPolicy.computeSkeletonStride }, MIN_SAMPLE_BYTES, PROBE_STALL_MS }
       if (name === '../i18n') return { t: (value: string) => value }
       return {}
     }
   }
   runInNewContext(transpile(`${script}\n;(globalThis as any).viewer = {
-    resetAseState, setFrame, pauseTrajectoryPreload, streamBinaryTrajectoryFrames, closeActiveEventSource,
-    writeChunkToStore, frameCache,
+    resetAseState, resetStructureSwitchState, renderStructure, setFrame, pauseTrajectoryPreload, preloadTrajectoryFrames, streamBinaryTrajectoryFrames, closeActiveEventSource,
+    writeChunkToStore, frameCache, jumpToMetricMinFrame,
     get current() { return currentFrame.value }, get store() { return trajectoryStore },
     get revision() { return cacheRevision.value }, get count() { return cachedFrameCount.value },
     get status() { return cacheStatus.value }, get onDemand() { return isOnDemandTrajectory.value },
-    get preloadVersion() { return preloadVersion },
+    get preloadVersion() { return preloadVersion }, get chart() { return trajectoryMetricsChart.value },
+    get globalMetrics() { return globalMetrics.value },
+    setContainer(value: any) { container.value = value },
     setRenderer(value: any) { chemsshViewer = value }
   }`), context)
-  return { viewer: context.viewer, props, unmount: () => unmount() }
+  const flushTimers = () => {
+    const callbacks = [...timers.values()]
+    timers.clear()
+    for (const { cb } of callbacks) cb()
+  }
+  return { viewer: context.viewer, props, unmount: () => unmount(), flushTimers,
+    pendingTimerCount: () => timers.size, timerDelays: () => [...timers.values()].map(({ delay }) => delay) }
 }
 
 test('fixed binary without dense reads the unaligned target as compact frame and prefetches bidirectionally', async () => {
@@ -244,8 +287,10 @@ test('dense applies full coordinates and unrelated chunks do not rerender the cu
   harness.viewer.writeChunkToStore(chunk(47))
   assert.deepEqual(rendered, [])
   await harness.viewer.setFrame(47)
-  assert.equal(harness.viewer.current.positions[0][0], 47)
-  assert.equal(harness.viewer.current.tags[0], 47)
+  assert.equal(cacheHelpers.isCompactAseFrame(harness.viewer.current), true)
+  assert.equal((harness.viewer.current.positions as Float32Array).buffer, harness.viewer.store.positions.buffer)
+  assert.equal((harness.viewer.current.positions as Float32Array)[0], 47)
+  assert.equal((harness.viewer.current.tags as Int32Array)[0], 47)
   assert.equal(harness.viewer.current.energy, 47)
   assert.deepEqual(rendered, [47])
   harness.viewer.writeChunkToStore(chunk(48))
@@ -254,12 +299,224 @@ test('dense applies full coordinates and unrelated chunks do not rerender the cu
   assert.equal(budget.totalBytes, 0)
 })
 
+function indexedChunk(indices: number[], { bytes = 0, compressed = false } = {}): AseFrameChunk {
+  return {
+    ...chunk(indices[0]),
+    header: { ...chunk(indices[0]).header, count: indices.length,
+      positions_encoding: compressed ? 'qdelta16-split-v1' : undefined },
+    buffer: new ArrayBuffer(bytes),
+    frameIndices: Int32Array.from(indices),
+    positions: Float32Array.from(indices.flatMap(index => [index, 1, 2])),
+    cells: Float32Array.from(indices.flatMap(index => [index, 0, 0, 0, 1, 0, 0, 0, 1])),
+    tags: Int32Array.from(indices),
+    fixedMask: Uint8Array.from(indices, () => 1),
+    energy: Float32Array.from(indices, index => -index),
+    fmax: Float32Array.from(indices, index => index / 2)
+  }
+}
+
+function binaryStreamMock() {
+  const streams: Array<{
+    options: StructureBinaryStreamOptions
+    onChunk: (chunk: AseFrameChunk) => void
+    done: () => void
+    closes: number
+  }> = []
+  const streamStructureFramesBinary = (
+    _source: unknown, _path: string, onChunk: (chunk: AseFrameChunk) => void, done: () => void,
+    _error: unknown, _format: unknown, _force: unknown, _size: number, options: StructureBinaryStreamOptions
+  ) => {
+    const stream = { options, onChunk, done, closes: 0 }
+    streams.push(stream)
+    return { close: () => { stream.closes += 1 } }
+  }
+  return { streams, streamStructureFramesBinary }
+}
+
+function startBinaryTest(harness: ReturnType<typeof viewerHarness>) {
+  harness.props.active = false
+  harness.viewer.resetAseState()
+  harness.props.active = true
+  return harness.viewer.streamBinaryTrajectoryFrames(harness.viewer.preloadVersion, harness.props.asePreview)
+}
+
+test('dense sparse chunks write exact slots, ignore duplicate availability, and do not reapply the current frame', async () => {
+  const mock = binaryStreamMock()
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), mock)
+  const pending = startBinaryTest(harness)
+  const applied: number[] = []
+  harness.viewer.setRenderer({ setFrame: (index: number) => applied.push(index), dispose: () => {} })
+  const initial = harness.viewer.current
+  mock.streams[0].onChunk(indexedChunk([0, 47, 13, 47]))
+  const store = harness.viewer.store
+  assert.equal(harness.viewer.current, initial)
+  assert.equal(harness.viewer.count, 3)
+  assert.deepEqual(Array.from(store.availableFrames as Uint8Array).flatMap((available, index) => available ? [index] : []), [0, 13, 47])
+  assert.deepEqual(applied, [])
+  for (const index of [13, 47]) {
+    assert.equal(store.positions[index * 3], index)
+    assert.equal(store.cells[index * 9], index)
+    assert.equal(store.tags[index], index)
+    assert.equal(store.fixedMask[index], 1)
+    assert.equal(store.energy[index], -index)
+    assert.equal(store.fmax[index], index / 2)
+  }
+  assert.equal(store.positions[3], 0)
+  assert.ok(Number.isNaN(store.energy[1]))
+  await harness.viewer.setFrame(13)
+  assert.equal(harness.viewer.current.positions[0], 13)
+  assert.deepEqual(applied, [13])
+  mock.streams[0].done()
+  await pending
+  harness.unmount()
+})
+
+test('slow raw probe switches once to qdelta16, resumes at the first missing frame, and samples compressed completion', async () => {
+  const mock = binaryStreamMock()
+  const samples: Array<{ bytes: number; elapsedMs: number; compressed?: boolean }> = []
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), mock, { ...preview(), n_frames: 1024 }, {
+    preferredTier: () => 'raw',
+    recordSample: (bytes, elapsedMs, options) => { samples.push({ bytes, elapsedMs, compressed: options?.compressed }); return 'qdelta16' }
+  })
+  const pending = startBinaryTest(harness)
+  const [raw] = mock.streams
+  assert.equal(raw.options.codec, 'raw')
+  assert.deepEqual(harness.timerDelays(), [PROBE_STALL_MS])
+  raw.options.onWireChunk?.({ bytes: MIN_SAMPLE_BYTES / 2, elapsedMs: 100 })
+  raw.onChunk(indexedChunk([0, 1, 2], { bytes: MIN_SAMPLE_BYTES / 2 }))
+  assert.equal(harness.pendingTimerCount(), 0)
+  assert.equal(mock.streams.length, 1)
+  raw.options.onWireChunk?.({ bytes: MIN_SAMPLE_BYTES, elapsedMs: 650 })
+  raw.onChunk(indexedChunk([3, 4, 17], { bytes: MIN_SAMPLE_BYTES }))
+  const compressed = mock.streams[1]
+  assert.equal(raw.closes, 1)
+  assert.equal(compressed.options.codec, 'qdelta16')
+  assert.equal(compressed.options.start, 5)
+  assert.equal(compressed.options.stride, undefined)
+  assert.equal(harness.pendingTimerCount(), 0)
+  raw.onChunk(chunk(6))
+  raw.done()
+  assert.equal(harness.viewer.store.availableFrames[6], 0)
+  compressed.options.onWireChunk?.({ bytes: 100, elapsedMs: 50 })
+  compressed.onChunk(indexedChunk([5, 6], { compressed: true }))
+  compressed.done()
+  await pending
+  assert.equal(compressed.closes, 1)
+  assert.equal(harness.viewer.count, 8)
+  assert.deepEqual(samples[0], { bytes: MIN_SAMPLE_BYTES, elapsedMs: 650, compressed: undefined })
+  assert.equal(samples[1].bytes, 24)
+  assert.equal(samples[1].compressed, true)
+  harness.unmount()
+})
+
+test('remembered qdelta16 starts compressed with no raw probe and counts raw-encoded positions too', async () => {
+  const mock = binaryStreamMock()
+  const samples: Array<{ bytes: number; compressed?: boolean }> = []
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), mock, { ...preview(), n_frames: 1024 }, {
+    preferredTier: () => 'qdelta16',
+    recordSample: (bytes, _elapsedMs, options) => { samples.push({ bytes, compressed: options?.compressed }); return 'raw' }
+  })
+  const pending = startBinaryTest(harness)
+  const [compressed] = mock.streams
+  assert.equal(compressed.options.codec, 'qdelta16')
+  assert.equal(harness.pendingTimerCount(), 0)
+  compressed.options.onWireChunk?.({ bytes: 100, elapsedMs: 50 })
+  compressed.onChunk(indexedChunk([1], { compressed: true }))
+  compressed.onChunk(chunk(2))
+  assert.deepEqual(samples, [])
+  compressed.done()
+  await pending
+  assert.deepEqual(samples, [{ bytes: 24, compressed: true }])
+  assert.equal(mock.streams.length, 1)
+  assert.equal(compressed.closes, 1)
+  harness.unmount()
+})
+
+test('fast raw retains its connection and small raw never switches even if it measures a weak link', async () => {
+  for (const n_frames of [100, 1024]) {
+    const mock = binaryStreamMock()
+    let samples = 0
+    const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), mock, { ...preview(), n_frames }, {
+      preferredTier: () => 'raw',
+      recordSample: () => { samples += 1; return n_frames === 100 ? 'weak' : 'raw' }
+    })
+    const pending = startBinaryTest(harness)
+    const [raw] = mock.streams
+    assert.deepEqual(harness.timerDelays(), n_frames === 100 ? [] : [PROBE_STALL_MS])
+    for (let index = 1; index < 3; index += 1) {
+      raw.options.onWireChunk?.({ bytes: MIN_SAMPLE_BYTES, elapsedMs: index * 3 })
+      raw.onChunk(indexedChunk([index], { bytes: MIN_SAMPLE_BYTES }))
+    }
+    assert.equal(samples, 1)
+    assert.equal(mock.streams.length, 1)
+    assert.equal(raw.closes, 0)
+    assert.equal(harness.pendingTimerCount(), 0)
+    raw.done()
+    await pending
+    assert.equal(raw.closes, 1)
+    assert.equal(harness.viewer.count, 3)
+    harness.unmount()
+  }
+})
+
+test('weak policy decision or stalled chunk zero uses one sparse skeleton and leaves gaps on demand', async () => {
+  for (const method of ['probe', 'watchdog', 'remembered']) {
+    const mock = binaryStreamMock()
+    const reads: Array<{ start: number; count: number }> = []
+    const initial = { ...preview(), n_frames: 1024 }
+    const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), {
+      ...mock,
+      readStructureFrameChunk: async (_source: unknown, _path: string, start: number, count: number) => {
+        reads.push({ start, count })
+        return chunk(start)
+      }
+    }, initial, {
+      preferredTier: () => method === 'remembered' ? 'weak' : 'raw',
+      recordSample: () => 'weak'
+    })
+    const pending = startBinaryTest(harness)
+    if (method !== 'remembered') {
+      const [raw] = mock.streams
+      assert.equal(raw.options.codec, 'raw')
+      if (method === 'probe') {
+        raw.options.onWireChunk?.({ bytes: MIN_SAMPLE_BYTES, elapsedMs: 850 })
+        raw.onChunk(indexedChunk([0], { bytes: MIN_SAMPLE_BYTES }))
+      } else {
+        assert.deepEqual(harness.timerDelays(), [PROBE_STALL_MS])
+        harness.flushTimers()
+      }
+      assert.equal(raw.closes, 1)
+    }
+    const skeleton = mock.streams.at(-1)!
+    const stride = adaptiveStreamPolicy.computeSkeletonStride(initial.n_frames)
+    assert.equal(skeleton.options.codec, 'qdelta16')
+    assert.equal(skeleton.options.stride, stride)
+    assert.equal(harness.pendingTimerCount(), 0)
+    skeleton.onChunk(indexedChunk([0, stride, 2 * stride, initial.n_frames - 1], { compressed: true }))
+    skeleton.done()
+    await pending
+    assert.equal(skeleton.closes, 1)
+    assert.equal(harness.viewer.onDemand, true)
+    assert.equal(harness.viewer.count, 4)
+    assert.equal(harness.viewer.store.availableFrames[1], 0)
+    assert.deepEqual(reads, [])
+    await harness.viewer.preloadTrajectoryFrames(harness.viewer.preloadVersion)
+    assert.equal(mock.streams.length, method === 'remembered' ? 1 : 2)
+    await harness.viewer.setFrame(1, { preferSingleFrame: true })
+    assert.deepEqual(reads, [{ start: 1, count: 1 }])
+    assert.equal(harness.viewer.current.frame_index, 1)
+    harness.unmount()
+  }
+})
+
 test('SSE done, error, explicit close, reset and unmount all settle without polling', async () => {
   for (const reason of ['done', 'error', 'close', 'reset', 'unmount']) {
+    let starts = 0
     let callbacks: { done: () => void, error: () => void } | undefined
     let closes = 0
     const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), {
-      streamStructureFrames: (_source: unknown, _path: string, _chunk: unknown, done: () => void, error: () => void) => {
+      streamStructureFramesBinary: (_source: unknown, _path: string, _chunk: unknown, done: () => void, error: () => void) => {
+        starts += 1
         callbacks = { done, error }
         return { close: () => { closes += 1 } }
       }
@@ -269,6 +526,7 @@ test('SSE done, error, explicit close, reset and unmount all settle without poll
     harness.props.active = true
     const pending = harness.viewer.streamBinaryTrajectoryFrames(harness.viewer.preloadVersion, harness.props.asePreview)
     assert.ok(callbacks)
+    assert.equal(harness.pendingTimerCount(), 0)
     if (reason === 'done') callbacks.done()
     else if (reason === 'error') callbacks.error()
     else if (reason === 'reset') { harness.props.active = false; harness.viewer.resetAseState() }
@@ -277,6 +535,8 @@ test('SSE done, error, explicit close, reset and unmount all settle without poll
     await pending
     callbacks.done()
     assert.equal(closes, 1)
+    assert.equal(starts, 1)
+    assert.equal(harness.pendingTimerCount(), 0)
     if (reason !== 'unmount') harness.unmount()
   }
 })
@@ -298,6 +558,317 @@ test('single, JSON and binary API wrappers forward optional AbortSignal', async 
   await api.readAseFrame('/test', 0, null, false, { signal })
   await api.readAseFrameJsonChunk('/test', 0, 32, null, false, { signal })
   await assert.rejects(api.readAseFrameChunk('/test', 0, 32, null, false, { signal }))
-  assert.equal(signals.length, 6)
+  await api.readStructureMetrics(null, '/test', 'flashtraj', false, 256, { signal })
+  await api.readAseMetrics('/test', 'flashtraj', false, 256, { signal })
+  assert.equal(signals.length, 8)
   assert.ok(signals.every(value => value === signal))
+})
+
+test('scrubbing in on-demand mode requests a single frame first and defers neighbor prefetch until settled', async () => {
+  const budget = new cacheHelpers.TrajectoryCacheBudget(0, 0)
+  const requests: Array<{ start: number, count: number }> = []
+  const harness = viewerHarness(budget, {
+    readStructureFrameChunk: async (_source: unknown, _path: string, start: number, count: number) => {
+      requests.push({ start, count })
+      return chunk(start)
+    }
+  })
+  harness.props.active = false
+  harness.viewer.resetAseState()
+  harness.props.active = true
+  await harness.viewer.setFrame(47, { preferSingleFrame: true })
+  await flush()
+  // Only the lightweight single-frame fetch ran before the debounce timer settles.
+  assert.deepEqual(requests, [{ start: 47, count: 1 }])
+  assert.equal(harness.viewer.current.frame_index, 47)
+  assert.equal(harness.pendingTimerCount(), 1)
+  // Once settled, bidirectional neighbor warm-up triggers automatically.
+  harness.flushTimers()
+  await flush()
+  assert.deepEqual(requests, [
+    { start: 47, count: 1 },
+    { start: 48, count: 32 },
+    { start: 15, count: 32 }
+  ])
+  harness.unmount()
+})
+
+test('global metrics drive full-trajectory chart in on-demand mode and jumpToMetricMinFrame uses count=1', async () => {
+  const budget = new cacheHelpers.TrajectoryCacheBudget(0, 0)
+  const chunkRequests: Array<{ start: number, count: number }> = []
+  let metricsRequested = 0
+  const ftrajPreview: AsePreviewResponse = {
+    ...preview(),
+    path: '/md.ftraj',
+    name: 'md.ftraj',
+    format: 'flashtraj',
+    n_frames: 10000,
+    initial_frame_index: 9999,
+    has_global_metrics: true,
+    preferred_chunk_frames: 64,
+    frame: frame(9999)
+  }
+  const harness = viewerHarness(budget, {
+    readStructureMetrics: async () => {
+      metricsRequested += 1
+      return {
+        path: '/md.ftraj',
+        format: 'flashtraj',
+        n_frames: 10000,
+        available: true,
+        sampled: true,
+        energy: {
+          indices: [0, 3210, 6000, 9999],
+          values: [-10.0, -25.5, -18.0, -12.0],
+          min_frame: 3210,
+          min_value: -25.5,
+          max_frame: 0,
+          max_value: -10.0
+        },
+        fmax: null
+      }
+    },
+    readStructureFrameChunk: async (_source: unknown, _path: string, start: number, count: number) => {
+      chunkRequests.push({ start, count })
+      return chunk(start)
+    }
+  }, ftrajPreview)
+  harness.viewer.resetAseState()
+  await flush()
+  assert.equal(metricsRequested, 1)
+  assert.equal(harness.viewer.status, 'viewer.onDemandCachedFramesWithMetrics')
+  assert.equal(harness.viewer.chart?.isGlobal, true)
+  assert.equal(harness.viewer.chart?.sampled, true)
+  assert.equal(harness.viewer.chart?.curves[0].min.index, 3210)
+  assert.notEqual(harness.viewer.chart?.currentX, null)
+  // Clicking min frame badge jumps immediately with count=1.
+  chunkRequests.length = 0
+  harness.viewer.jumpToMetricMinFrame(3210)
+  await flush()
+  assert.deepEqual(chunkRequests, [{ start: 3210, count: 1 }])
+  assert.equal(harness.viewer.current.frame_index, 3210)
+  harness.unmount()
+})
+
+test('mid-trajectory variable-atoms-v1 chunk gracefully downgrades dense store to on-demand LRU', async () => {
+  const budget = new cacheHelpers.TrajectoryCacheBudget()
+  let onChunkCb: ((c: AseFrameChunk) => void) | undefined
+  let closes = 0
+  const harness = viewerHarness(budget, {
+    streamStructureFramesBinary: (_source: unknown, _path: string, onChunk: (c: AseFrameChunk) => void, _done: () => void, _err: () => void) => {
+      onChunkCb = onChunk
+      return { close: () => { closes += 1 } }
+    }
+  })
+  harness.props.active = false
+  harness.viewer.resetAseState()
+  harness.props.active = true
+  assert.ok(harness.viewer.store)
+  assert.ok(budget.totalBytes > 0)
+  const pending = harness.viewer.streamBinaryTrajectoryFrames(harness.viewer.preloadVersion, harness.props.asePreview)
+  assert.ok(onChunkCb)
+  const variableChunk: AseFrameChunk = {
+    header: {
+      version: 1, dtype: 'float32-le', int_dtype: 'int32-le', start: 1, count: 1,
+      n_frames_total: 100, n_atoms: 0, topology_stable: false, frame_encoding: 'variable-atoms-v1',
+      symbols: [], numbers: [], pbc: [false, false, false], arrays: {}
+    },
+    buffer: new ArrayBuffer(0), dataStart: 0,
+    positions: new Float32Array([1, 2, 3, 4, 5, 6]),
+    cells: new Float32Array(9),
+    frameAtomCounts: new Int32Array([2]),
+    frameIndices: new Int32Array([17]),
+    numbers: new Int32Array([1, 8]),
+    pbc: new Uint8Array([0, 0, 0]),
+    energy: new Float32Array([-5.0]),
+    fmax: new Float32Array([0.1])
+  }
+  onChunkCb(variableChunk)
+  await pending
+  assert.equal(closes, 1)
+  assert.equal(harness.viewer.store, null)
+  assert.equal(harness.viewer.onDemand, true)
+  assert.equal(harness.viewer.frameCache.denseBytes, 0)
+  assert.equal(harness.viewer.frameCache.has(1), false)
+  assert.equal(harness.viewer.frameCache.has(17), true)
+  harness.unmount()
+  assert.equal(budget.totalBytes, 0)
+})
+
+test('CWS1 binary stream parser handles arbitrary byte fragmentation, DONE and ERROR records', () => {
+  const chunks: number[][] = []
+  let doneFrames = -1
+  let errorMsg = ''
+  const parser = actualApi.createCws1StreamParser({
+    onChunk: (buf: ArrayBuffer) => chunks.push(Array.from(new Uint8Array(buf))),
+    onDone: (n: number) => { doneFrames = n },
+    onError: (err: Error) => { errorMsg = err.message }
+  })
+
+  const makeRec = (type: number, bytes: Uint8Array) => {
+    const out = new Uint8Array(5 + bytes.length)
+    out[0] = type
+    new DataView(out.buffer).setUint32(1, bytes.length, true)
+    out.set(bytes, 5)
+    return out
+  }
+
+  const magic = new Uint8Array([0x43, 0x57, 0x53, 0x31]) // CWS1
+  const rec1 = makeRec(1, new Uint8Array([10, 20, 30, 40]))
+  const rec2 = makeRec(1, new Uint8Array([50, 60]))
+  const doneBytes = new TextEncoder().encode(JSON.stringify({ n_frames: 42 }))
+  const recDone = makeRec(2, doneBytes)
+  const full = new Uint8Array(magic.length + rec1.length + rec2.length + recDone.length)
+  let off = 0
+  for (const part of [magic, rec1, rec2, recDone]) {
+    full.set(part, off)
+    off += part.length
+  }
+
+  // Feed 1 byte at a time to stress state transitions.
+  for (let i = 0; i < full.length; i += 1) {
+    parser.push(full.subarray(i, i + 1))
+  }
+  assert.equal(parser.finished, true)
+  assert.deepEqual(chunks, [[10, 20, 30, 40], [50, 60]])
+  assert.equal(doneFrames, 42)
+  assert.equal(errorMsg, '')
+
+  // Error record propagation.
+  let gotErr = ''
+  const errParser = actualApi.createCws1StreamParser({
+    onChunk: () => {},
+    onDone: () => {},
+    onError: (err: Error) => { gotErr = err.message }
+  })
+  const errRec = makeRec(3, new TextEncoder().encode(JSON.stringify({ code: 'CHUNK_FAILED', message: 'boom' })))
+  errParser.push(magic)
+  errParser.push(errRec)
+  assert.equal(errParser.finished, true)
+  assert.equal(gotErr, 'boom')
+})
+
+test('dense TrajectoryStore lazily omits tags and fixedMask when initial frame has none', () => {
+  const budget = new cacheHelpers.TrajectoryCacheBudget()
+  const harness = viewerHarness(budget)
+  harness.props.active = false
+  harness.viewer.resetAseState()
+  assert.ok(harness.viewer.store)
+  // frame(0) has tags=[0] and fixed_indices=[] -> neither array allocated up front.
+  assert.equal(harness.viewer.store.tags, undefined)
+  assert.equal(harness.viewer.store.fixedMask, undefined)
+  // Writing a chunk that carries non-empty tags lazily allocates store.tags.
+  harness.viewer.writeChunkToStore(chunk(47))
+  assert.ok(harness.viewer.store.tags instanceof Int32Array)
+  assert.equal(harness.viewer.store.tags[47], 47)
+  assert.equal(harness.viewer.store.fixedMask, undefined)
+  harness.unmount()
+})
+
+test('streamStructureFramesBinary falls back to SSE when frames.bin-stream returns 404', async () => {
+  const openedUrls: string[] = []
+  let closed = 0
+  let sseListeners: Record<string, (ev: any) => void> = {}
+  class FakeEventSource {
+    onerror: (() => void) | null = null
+    constructor(url: string) {
+      openedUrls.push(url)
+    }
+    addEventListener(name: string, fn: (ev: any) => void) {
+      sseListeners[name] = fn
+    }
+    close() {
+      closed += 1
+    }
+  }
+  const api = loadApi(
+    {
+      authHeaders: (extra: Record<string, string>) => extra,
+      applyAuthQuery: () => {},
+      getAuthToken: () => null,
+      fetchWithAuthRetry: async () => ({ status: 404, ok: false, body: null })
+    },
+    { EventSource: FakeEventSource }
+  )
+  let doneFrames = -1
+  const handle = api.streamStructureFramesBinary(
+    { id: 'custom', parser: 'ase', apiBase: '/api/plugins/foo/api/structures' },
+    '/a.traj',
+    () => {},
+    (n: number) => { doneFrames = n },
+    (err: Error) => { throw err }
+  )
+  await flush()
+  assert.equal(openedUrls.length, 1)
+  assert.match(openedUrls[0], /\/api\/plugins\/foo\/api\/structures\/frames\.stream\?/)
+  assert.match(openedUrls[0], /chunk=32/)
+  sseListeners.done({ data: JSON.stringify({ n_frames: 7 }) })
+  assert.equal(doneFrames, 7)
+  assert.equal(closed, 1)
+  handle.close()
+})
+
+test('switching structures reuses WebGL viewer without disposing and defers stream preload until after first render', async () => {
+  const budget = new cacheHelpers.TrajectoryCacheBudget()
+  let streamStarts = 0
+  let onChunkCb: ((c: AseFrameChunk) => void) | undefined
+  let onDoneCb: ((n: number) => void) | undefined
+  let prepareCalls = 0
+  let disposeCalls = 0
+  let renderNowCalls = 0
+  let setTrajectoryCalls = 0
+  let setFrameCalls = 0
+  const harness = viewerHarness(budget, {
+    streamStructureFramesBinary: (_src: unknown, _path: string, onChunk: (c: AseFrameChunk) => void, onDone: (n: number) => void) => {
+      streamStarts += 1
+      onChunkCb = onChunk
+      onDoneCb = onDone
+      return { close: () => {} }
+    }
+  })
+  harness.viewer.setContainer({ innerHTML: '' })
+  harness.viewer.setRenderer({
+    prepareForStructureSwitch: () => { prepareCalls += 1 },
+    resize: () => {},
+    setStyle: () => {},
+    setLabelOptions: () => {},
+    setDisplayOptions: () => {},
+    setTrajectory: () => { setTrajectoryCalls += 1 },
+    setStructure: () => {},
+    renderNow: () => { renderNowCalls += 1 },
+    setFrame: () => { setFrameCalls += 1 },
+    dispose: () => { disposeCalls += 1 }
+  })
+
+  // Simulate switching to a new trajectory preview.
+  harness.viewer.resetStructureSwitchState()
+  harness.viewer.resetAseState({ deferPreload: true })
+  assert.equal(prepareCalls, 1)
+  assert.equal(disposeCalls, 0)
+  assert.equal(streamStarts, 0)
+
+  await harness.viewer.renderStructure(false, { startPreloadAfterRender: true })
+  assert.equal(setTrajectoryCalls, 1)
+  assert.equal(renderNowCalls, 1)
+  assert.equal(disposeCalls, 0)
+  // Preload is still deferred until the post-render macrotask fires so the first frame paints unblocked.
+  assert.equal(streamStarts, 0)
+  assert.equal(harness.pendingTimerCount(), 1)
+  harness.flushTimers()
+  await flush()
+  assert.equal(streamStarts, 1)
+  assert.ok(onChunkCb && onDoneCb)
+
+  // Overlapping chunk covering already-rendered frame 0 should NOT redundantly call setFrame().
+  onChunkCb(chunk(0))
+  assert.equal(setFrameCalls, 0)
+  assert.equal(harness.viewer.count, 1)
+  onChunkCb(chunk(1))
+  assert.equal(harness.viewer.count, 2)
+  onDoneCb(100)
+  await flush()
+
+  // Only unmount disposes the WebGL viewer.
+  harness.unmount()
+  assert.equal(disposeCalls, 1)
 })

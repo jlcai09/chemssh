@@ -30,6 +30,8 @@ python -m pip install -e ".[dev]"
 # 就这样！不需要 Node.js 或 npm。
 ```
 
+可选：如需启用 FlashTraj（`.ftraj/`）极速轨迹预览，可附加 `flashtraj` 可选依赖（`pip install -e ".[flashtraj]"` 或 `".[dev,flashtraj]"`）。
+
 预构建的 `frontend/dist/` 目录包含所有优化后的静态文件。
 
 #### 旧版 Linux 系统

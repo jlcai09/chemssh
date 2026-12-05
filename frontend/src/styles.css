@@ -1528,6 +1528,10 @@ p {
   pointer-events: none;
 }
 
+.structure-module-retry {
+  pointer-events: auto;
+}
+
 .structure-loading-spinner {
   width: 34px;
   height: 34px;

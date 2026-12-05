@@ -33,6 +33,27 @@ class AsePreviewResponse(BaseModel):
     file_incomplete: bool = False
     scan_completed: bool = True
     warnings: list[str] = Field(default_factory=list)
+    has_global_metrics: bool = False
+    preferred_chunk_frames: Optional[int] = None
+
+
+class AseMetricsPointSeries(BaseModel):
+    indices: list[int] = Field(default_factory=list)
+    values: list[float] = Field(default_factory=list)
+    min_frame: Optional[int] = None
+    min_value: Optional[float] = None
+    max_frame: Optional[int] = None
+    max_value: Optional[float] = None
+
+
+class AseMetricsResponse(BaseModel):
+    path: str
+    format: Optional[str] = None
+    n_frames: int
+    available: bool = True
+    sampled: bool = False
+    energy: Optional[AseMetricsPointSeries] = None
+    fmax: Optional[AseMetricsPointSeries] = None
 
 
 class AseFrameChunkResponse(BaseModel):

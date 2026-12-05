@@ -287,6 +287,17 @@
         @contextmenu.prevent
       >
         <button
+          v-if="contextMenu.item && isStructureBundleDirectory(contextMenu.item)"
+          class="context-menu-item"
+          type="button"
+          role="menuitem"
+          @click="openContextAsFolder"
+        >
+          <el-icon><FolderOpened /></el-icon>
+          <span>{{ t('context.openAsFolder') }}</span>
+          <span />
+        </button>
+        <button
           v-if="contextMenu.item && canLauncherOpenItem(contextMenu.item, 'default')"
           class="context-menu-item"
           type="button"
@@ -496,7 +507,7 @@ import {
   type FilePreviewProvider,
   type PreviewProbeResponse
 } from '../api/filePreviewProviders'
-import { isBinaryStructureFile, isStructurePreviewItem } from '../api/fileTypes'
+import { isBinaryStructureFile, isStructureBundleDirectory, isStructurePreviewItem } from '../api/fileTypes'
 import {
   defaultPreviewAutoOpenSettings,
   findAutoOpenCandidate,
@@ -550,6 +561,7 @@ import { useWorkspaceLayout } from '../composables/useWorkspaceLayout'
 import { useWorkspaceUpload } from '../composables/useWorkspaceUpload'
 import { fileClipboardItems, hasFileClipboard, setFileClipboard } from '../stores/fileClipboard'
 import { useSystemStore } from '../stores/system'
+import { scheduleViewerWarmup } from '../viewer/loadViewer'
 
 type OpenPathRequest = {
   path: string
@@ -1199,7 +1211,7 @@ async function openHistoryPath(path: string) {
 
 async function openItem(item: FileItem) {
   setSelection([item], item)
-  if (item.type === 'directory') {
+  if (item.type === 'directory' && !isStructureBundleDirectory(item)) {
     await loadDirectory(item.path, { recordHistory: true })
     return
   }
@@ -1283,7 +1295,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
         if (preview.value?.path !== path) preview.value = null
       }
       try {
-        const structure = await readStructurePreviewWithLargeConfirmation(path, ASE_STRUCTURE_SOURCE, nextStructurePreviewSignal(), options)
+        const structure = await readStructurePreviewWithLargeConfirmation(path, ASE_STRUCTURE_SOURCE, nextStructurePreviewSignal(), { ...options, format: item.format })
         if (!isCurrentRequest()) return
         if (structure) {
           previewCandidate.value = item
@@ -1394,12 +1406,16 @@ async function loadStructurePreview() {
   previewLoading.value = true
   previewError.value = null
   try {
-    const structure = await readStructurePreviewWithLargeConfirmation(path, currentStructureSource.value, signal)
+    const structure = await readStructurePreviewWithLargeConfirmation(path, currentStructureSource.value, signal, { format: previewCandidate.value?.format })
     if (!isCurrentRequest()) return
     if (structure) asePreview.value = structure
   } catch (error) {
     if (!isCurrentRequest() || isAbortError(error)) return
     previewError.value = previewApiErrorMessage(error)
+    if (isBinaryStructureFile(path, previewCandidate.value?.format)) {
+      ElMessage.error(previewError.value)
+      return
+    }
     previewMode.value = 'text'
     await loadTextPreview()
   } finally {
@@ -1416,7 +1432,7 @@ async function refreshStructurePreview() {
   previewLoading.value = true
   previewError.value = null
   try {
-    const structure = await readStructurePreviewWithLargeConfirmation(path, currentStructureSource.value, signal)
+    const structure = await readStructurePreviewWithLargeConfirmation(path, currentStructureSource.value, signal, { format: previewCandidate.value?.format })
     if (!isCurrentRequest()) return
     if (structure) {
       asePreview.value = structure
@@ -1448,11 +1464,11 @@ async function readStructurePreviewWithLargeConfirmation(
   path: string,
   source: StructureSource = ASE_STRUCTURE_SOURCE,
   signal?: AbortSignal,
-  options: { auto?: boolean } = {}
+  options: { auto?: boolean; format?: string | null } = {}
 ) {
   const cacheKey = `${source.id}:${path}`
   try {
-    return await readStructurePreview(source, path, undefined, forcedLargeStructurePreviews.has(cacheKey), { signal })
+    return await readStructurePreview(source, path, options.format ?? undefined, forcedLargeStructurePreviews.has(cacheKey), { signal })
   } catch (error) {
     if (isAbortError(error)) throw error
     if (!isLargePreviewError(error, 'STRUCTURE_FILE_TOO_LARGE')) throw error
@@ -1461,7 +1477,7 @@ async function readStructurePreviewWithLargeConfirmation(
     throwIfAborted(signal)
     if (!confirmed) return null
     forcedLargeStructurePreviews.add(cacheKey)
-    return readStructurePreview(source, path, undefined, true, { signal })
+    return readStructurePreview(source, path, options.format ?? undefined, true, { signal })
   }
 }
 
@@ -1527,6 +1543,13 @@ function canLauncherOpenItem(item: FileItem, mode: 'default' | 'text') {
 
 function launcherWorkspaceRoot() {
   return systemInfo.value?.workspace_root || launcherBridgeCapabilities.value?.workspace_root || ''
+}
+
+async function openContextAsFolder() {
+  const item = contextMenu.value.item
+  if (!item || !isStructureBundleDirectory(item)) return
+  closeContextMenu()
+  await loadDirectory(item.path, { recordHistory: true })
 }
 
 async function openContextWithLocalApp() {
@@ -1990,6 +2013,8 @@ async function confirmDelete() {
   }
 }
 
+let cancelViewerWarmup: (() => void) | undefined
+
 async function initializeWorkspace() {
   if (!mounted || initialized || !systemInfo.value) return
   initialized = true
@@ -1999,7 +2024,9 @@ async function initializeWorkspace() {
   applyWorkspacePreferences()
   const initialPath = workspacePathOrRoot(getClientPreferences().workspace?.currentPath, systemInfo.value?.workspace_root)
   await loadDirectory(initialPath)
+  if (!mounted) return
   workspacePreferencesReady.value = true
+  cancelViewerWarmup = scheduleViewerWarmup()
   void loadLauncherBridge()
   void loadPluginManifests()
   window.addEventListener('click', closeContextMenu)
@@ -2047,6 +2074,8 @@ watch(logCollapsed, () => {
 })
 
 onBeforeUnmount(() => {
+  mounted = false
+  cancelViewerWarmup?.()
   if (uploadConflictDialog.value.resolve) chooseUploadConflict('cancel')
   stopResize()
   window.removeEventListener('click', closeContextMenu)

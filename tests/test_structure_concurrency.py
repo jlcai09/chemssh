@@ -7,7 +7,15 @@ import pytest
 from backend.app.middleware.structure_concurrency import StructureConcurrencyMiddleware
 
 
-@pytest.mark.parametrize("path", ["/api/structures/ase/frames.bin", "/api/structures/ase/frames.stream", "/api/queue/vasp-stats"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/structures/ase/frames.bin",
+        "/api/structures/ase/frames.stream",
+        "/api/structures/ase/frames.bin-stream",
+        "/api/queue/vasp-stats",
+    ],
+)
 def test_structure_slots_are_held_until_body_is_sent(path: str) -> None:
     async def run() -> None:
         started = []
@@ -40,20 +48,21 @@ def test_structure_slots_are_held_until_body_is_sent(path: str) -> None:
     asyncio.run(run())
 
 
-def test_streams_do_not_block_foreground_or_unrelated_requests() -> None:
+@pytest.mark.parametrize("stream_path", ["/api/structures/ase/frames.stream", "/api/structures/ase/frames.bin-stream"])
+def test_streams_do_not_block_foreground_or_unrelated_requests(stream_path: str) -> None:
     async def run() -> None:
         stream_started = asyncio.Event()
         release = asyncio.Event()
         completed = []
 
         async def app(scope, receive, send):
-            if scope["path"].endswith("frames.stream"):
+            if scope["path"].endswith(("frames.stream", "frames.bin-stream")):
                 stream_started.set()
                 await release.wait()
             completed.append(scope["path"])
 
         middleware = StructureConcurrencyMiddleware(app, max_reads=1, max_streams=1)
-        stream = asyncio.create_task(middleware({"type": "http", "path": "/api/structures/ase/frames.stream"}, None, None))
+        stream = asyncio.create_task(middleware({"type": "http", "path": stream_path}, None, None))
         await stream_started.wait()
         for path in ("/api/structures/ase/frame", "/api/system/info", "/api/files/list"):
             await asyncio.wait_for(middleware({"type": "http", "path": path}, None, None), 1)

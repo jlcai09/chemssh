@@ -30,6 +30,8 @@ python -m pip install -e ".[dev]"
 # That's it! No Node.js or npm needed.
 ```
 
+Optional: to enable FlashTraj (`.ftraj/`) trajectory preview, install with the `flashtraj` extra (`pip install -e ".[flashtraj]"` or `".[dev,flashtraj]"`).
+
 The pre-built `frontend/dist/` directory contains all optimized static files.
 
 #### Old Linux systems

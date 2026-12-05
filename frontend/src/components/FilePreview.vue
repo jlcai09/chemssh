@@ -55,8 +55,9 @@
     </div>
 
     <Teleport :disabled="!shouldTeleportToPopout" :to="popoutPaneContainer ?? 'body'">
-      <MoleculeViewer
-        v-if="structurePaneMounted"
+      <component
+        :is="moleculeViewer"
+        v-if="moleculeViewer"
         v-show="showStructurePane"
         :class="shouldTeleportToPopout ? 'preview-popout-pane' : 'preview-pane'"
         :ase-preview="aseStructure"
@@ -84,9 +85,15 @@
       </div>
     </Teleport>
 
-    <div v-if="showStructureLoadingOverlay" class="structure-loading-overlay" aria-live="polite" aria-busy="true">
-      <el-icon class="structure-loading-spinner"><Loading /></el-icon>
-      <span>{{ t('common.loading') }}</span>
+    <div v-if="showStructureLoadingOverlay" class="structure-loading-overlay" aria-live="polite" :aria-busy="!structureModuleFailed">
+      <template v-if="structureModuleFailed">
+        <span>{{ t('preview.structureModuleFailed') }}</span>
+        <el-button class="structure-module-retry" size="small" @click="loadStructurePane">{{ t('toolbar.refresh') }}</el-button>
+      </template>
+      <template v-else>
+        <el-icon class="structure-loading-spinner"><Loading /></el-icon>
+        <span>{{ t('common.loading') }}</span>
+      </template>
     </div>
 
     <div v-if="showStructureErrorWarning" class="preview-structure-warning" role="status">
@@ -158,9 +165,15 @@
 
           <div ref="popoutPaneContainer" class="preview-popout-pane" />
 
-          <div v-if="showPopoutStructureLoadingOverlay" class="structure-loading-overlay" aria-live="polite" aria-busy="true">
-            <el-icon class="structure-loading-spinner"><Loading /></el-icon>
-            <span>{{ t('common.loading') }}</span>
+          <div v-if="showPopoutStructureLoadingOverlay" class="structure-loading-overlay" aria-live="polite" :aria-busy="!structureModuleFailed">
+            <template v-if="structureModuleFailed">
+              <span>{{ t('preview.structureModuleFailed') }}</span>
+              <el-button class="structure-module-retry" size="small" @click="loadStructurePane">{{ t('toolbar.refresh') }}</el-button>
+            </template>
+            <template v-else>
+              <el-icon class="structure-loading-spinner"><Loading /></el-icon>
+              <span>{{ t('common.loading') }}</span>
+            </template>
           </div>
         </div>
       </div>
@@ -169,13 +182,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, defineComponent, h, ref, shallowRef, watch } from 'vue'
 import { EditPen, FullScreen, Loading, Refresh, ScaleToOriginal, WarningFilled } from '@element-plus/icons-vue'
 import type { FileReadResponse } from '../api/files'
 import { t } from '../i18n'
 import type { AsePreviewResponse } from '../types/structure'
 import type { PreviewAutoOpenSettings, PreviewAutoOpenTerminalOption } from '../api/previewAutoOpen'
-import MoleculeViewer from './MoleculeViewer.vue'
 import PreviewAutoOpenSettingsPopover from './PreviewAutoOpenSettingsPopover.vue'
 // Monaco 体积巨大，异步加载以确保其主包与 CSS 不进入首屏，仅在实际打开文本文件预览时才拉取。
 const MonacoTextEditor = defineAsyncComponent(() => import('./MonacoTextEditor.vue'))
@@ -217,7 +229,9 @@ const SaveIcon = defineComponent({
 const draft = ref('')
 const editingEnabled = ref(false)
 const currentFilePath = ref<string | null>(null)
-const structurePaneMounted = ref(false)
+const moleculeViewer = shallowRef<typeof import('./MoleculeViewer.vue')['default']>()
+const structureModuleLoading = ref(false)
+const structureModuleFailed = ref(false)
 const textPaneMounted = ref(false)
 const structureRenderPending = ref(false)
 const popoutOpen = ref(false)
@@ -250,8 +264,8 @@ const showStructurePane = computed(() => props.mode === 'structure' && Boolean(p
 const showTextPane = computed(() => props.mode === 'text' && Boolean(props.file))
 const showPopoutStructurePane = computed(() => popoutOpen.value && showStructurePane.value)
 const showEmptyState = computed(() => !props.loading && !showStructurePane.value && !showTextPane.value)
-const showStructureLoadingOverlay = computed(() => showStructurePane.value && (props.loading || structureRenderPending.value))
-const showPopoutStructureLoadingOverlay = computed(() => showPopoutStructurePane.value && (props.loading || structureRenderPending.value))
+const showStructureLoadingOverlay = computed(() => showStructurePane.value && (props.loading || structureModuleLoading.value || structureRenderPending.value || structureModuleFailed.value))
+const showPopoutStructureLoadingOverlay = computed(() => showPopoutStructurePane.value && (props.loading || structureModuleLoading.value || structureRenderPending.value || structureModuleFailed.value))
 const showPopoutLoadingOverlay = computed(() => popoutOpen.value && props.loading && !showStructurePane.value && !showTextPane.value)
 const showStructureErrorWarning = computed(() => Boolean(props.structureError && isOutcarPath(displayPath.value)))
 const canOpenPopout = computed(() =>
@@ -263,10 +277,23 @@ const canOpenPopout = computed(() =>
 watch(
   showStructurePane,
   active => {
-    if (active) structurePaneMounted.value = true
+    if (active) void loadStructurePane()
   },
   { immediate: true }
 )
+
+async function loadStructurePane() {
+  if (moleculeViewer.value || structureModuleLoading.value) return
+  structureModuleFailed.value = false
+  structureModuleLoading.value = true
+  try {
+    moleculeViewer.value = (await import('./MoleculeViewer.vue')).default
+  } catch {
+    structureModuleFailed.value = true
+  } finally {
+    structureModuleLoading.value = false
+  }
+}
 
 watch(
   showTextPane,
@@ -286,10 +313,12 @@ watch(
 
 watch(
   () => [props.loading, props.mode, props.aseStructure] as const,
-  ([loading, mode, structure]) => {
+  ([loading, mode, structure], previous) => {
     if (loading && mode === 'structure' && structure) {
       structureRenderPending.value = true
     } else if (mode !== 'structure' || !structure) {
+      structureRenderPending.value = false
+    } else if (!loading && previous?.[0] && structure === previous[2]) {
       structureRenderPending.value = false
     }
   }

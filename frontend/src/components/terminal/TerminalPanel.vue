@@ -266,12 +266,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Ref } from 'vue'
 import { ArrowDown, Close, FullScreen, Link, MoreFilled, Plus, Search as SearchIcon, Setting } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { BrowserClipboardProvider, ClipboardAddon, type ClipboardSelectionType } from '@xterm/addon-clipboard'
 import { FitAddon } from '@xterm/addon-fit'
-import { WebglAddon } from '@xterm/addon-webgl'
+import type { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal, type IDisposable } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import {
@@ -291,6 +291,7 @@ import type { CanvasFileManagerBindingTarget, CanvasTerminalTabBinding } from '.
 import { useTerminalSettings } from '../../composables/useTerminalSettings'
 import { useTerminalTransfer } from '../../composables/useTerminalTransfer'
 import { useTerminalSearch, type SearchableTab } from '../../composables/useTerminalSearch'
+import { afterPaintIdle } from '../../utils/afterPaintIdle'
 import { writePreservingTerminalHistory, type TerminalHistoryState } from '../../utils/terminalHistory'
 
 type TerminalMessage =
@@ -711,7 +712,7 @@ function normalizeInitialBindings() {
 }
 
 async function createTab(cwd?: string, binding?: CanvasTerminalTabBinding) {
-  const tab = createEmptyTab(cwd)
+  const tab = reactive(createEmptyTab(cwd))
   if (binding) {
     tab.syncMode = binding.syncMode
     tab.boundFileManagerId = binding.boundFileManagerId
@@ -746,8 +747,6 @@ async function ensureInitialTab(cwd?: string) {
 
 function activateTab(tabId: string) {
   activeTabId.value = tabId
-  const tab = tabs.value.find(item => item.localId === tabId)
-  if (tab) attachWebglRenderer(tab)
   emitTerminalBindingSummary()
 }
 
@@ -780,13 +779,33 @@ function isHardwareWebglAvailable(): boolean {
   return hardwareWebglChecked
 }
 
-function attachWebglRenderer(tab: TerminalTab) {
-  if (!tab.terminal || tab.webglAddon || tab.webglUnavailable) return
+// The default DOM renderer displays the prompt before this optional upgrade.
+watch(
+  () => activeTab.value?.interactiveReady ? activeTab.value : null,
+  (tab, _previous, onCleanup) => {
+    if (!tab?.terminal || tab.webglAddon || tab.webglUnavailable) return
+    let active = true
+    const cancel = afterPaintIdle(() => void attachWebglRenderer(tab, () => active))
+    onCleanup(() => {
+      active = false
+      cancel()
+    })
+  },
+  { flush: 'post' }
+)
+
+async function attachWebglRenderer(tab: TerminalTab, scheduled: () => boolean) {
+  const terminal = tab.terminal
+  if (!terminal || tab.webglAddon || tab.webglUnavailable) return
+  const stillActive = () => scheduled() && activeTab.value === tab && tab.interactiveReady && tab.terminal === terminal
+  if (!stillActive()) return
   if (!isHardwareWebglAvailable()) {
     tab.webglUnavailable = true
     return
   }
   try {
+    const { WebglAddon } = await import('@xterm/addon-webgl')
+    if (!stillActive() || tab.webglAddon) return
     const addon = markRaw(new WebglAddon())
     addon.onContextLoss(() => {
       try {
@@ -796,11 +815,11 @@ function attachWebglRenderer(tab: TerminalTab) {
       }
       if (tab.webglAddon === addon) tab.webglAddon = null
     })
-    tab.terminal.loadAddon(addon)
+    terminal.loadAddon(addon)
     tab.webglAddon = addon
-    window.requestAnimationFrame(() => void requestTabFit(tab))
+    scheduleTabFit(tab)
   } catch {
-    tab.webglUnavailable = true
+    if (stillActive()) tab.webglUnavailable = true
   }
 }
 
@@ -946,7 +965,6 @@ async function initializeTabTerminal(tab: TerminalTab) {
   tab.terminal = terminal
   tab.fitAddon = fitAddon
   tab.clipboardAddon = clipboardAddon
-  attachWebglRenderer(tab)
   tab.bufferChangeDisposable = terminal.buffer.onBufferChange(buffer => {
     const alt = buffer.type === 'alternate'
     tab.historyState.altScreen = alt
