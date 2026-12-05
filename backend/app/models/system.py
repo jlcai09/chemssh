@@ -11,6 +11,7 @@ class SystemInfo(BaseModel):
     python_version: str
     scheduler: str
     workspace_root: str
+    allow_outside_root: bool = False
     max_upload_size_mb: int
 
 

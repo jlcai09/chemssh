@@ -9,7 +9,7 @@ from typing import Any
 
 from backend.app.core.config import Settings
 from backend.app.core.errors import AppError
-from backend.app.core.security import WorkspaceSecurity
+from backend.app.core.security import OUTSIDE_ROOT_HINT, WorkspaceSecurity
 from backend.app.models.file import (
     ArchiveTools,
     DirectoryListing,
@@ -35,7 +35,10 @@ ARCHIVE_TIMEOUT_SECONDS = 600
 class FileService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.security = WorkspaceSecurity(settings.workspace.root)
+        self.security = WorkspaceSecurity(
+            settings.workspace.root,
+            allow_outside_root=settings.workspace.allow_outside_root,
+        )
         self.provider = LocalFileSystemProvider()
 
     def list_dir(self, raw_path: str | None = None) -> DirectoryListing:
@@ -261,7 +264,7 @@ class FileService:
 
         target = directory.joinpath(*parts).resolve(strict=False)
         if not self.security.is_allowed(target):
-            raise AppError("FORBIDDEN_PATH", f"Path is outside workspace root: {relative_path}", 403)
+            raise AppError("FORBIDDEN_PATH", f"Path is outside workspace root: {relative_path}. {OUTSIDE_ROOT_HINT}", 403)
         if target.exists() and target.is_dir():
             raise AppError("NOT_A_FILE", f"Upload target is a directory: {target}", 400)
         return target
@@ -296,17 +299,25 @@ class FileService:
         root = self.security.root
         added_entries: set[str] = set()
 
+        def archive_entry_name(entry_path: Path) -> str:
+            try:
+                return entry_path.relative_to(root).as_posix()
+            except ValueError:
+                anchor_len = len(entry_path.anchor)
+                rel = entry_path.as_posix()[anchor_len:].lstrip("/")
+                return rel or entry_path.name
+
         def add_directory(archive: zipfile.ZipFile, directory: Path) -> None:
             if directory == root:
                 return
-            arcname = directory.relative_to(root).as_posix().rstrip("/") + "/"
+            arcname = archive_entry_name(directory).rstrip("/") + "/"
             if arcname in added_entries:
                 return
             archive.writestr(arcname, b"")
             added_entries.add(arcname)
 
         def add_file(archive: zipfile.ZipFile, file_path: Path) -> None:
-            arcname = file_path.relative_to(root).as_posix()
+            arcname = archive_entry_name(file_path)
             if arcname in added_entries:
                 return
             archive.write(file_path, arcname)
@@ -431,7 +442,11 @@ class FileService:
 
     def _safe_parent(self, path: Path) -> str | None:
         parent = path.parent.resolve(strict=False)
-        if path == self.security.root or not self.security.is_allowed(parent):
+        if parent == path:
+            return None
+        if not self.security.allow_outside_root and path == self.security.root:
+            return None
+        if not self.security.is_allowed(parent):
             return None
         return str(parent)
 

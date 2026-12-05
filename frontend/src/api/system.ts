@@ -8,6 +8,7 @@ export interface SystemInfo {
   python_version: string
   scheduler: string
   workspace_root: string
+  allow_outside_root?: boolean
   max_upload_size_mb: number
 }
 

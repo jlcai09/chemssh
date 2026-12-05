@@ -81,6 +81,7 @@
         class="workspace-terminal"
         :initial-cwd="terminalInitialPath"
         :workspace-root="systemInfo?.workspace_root"
+        :allow-outside-root="systemInfo?.allow_outside_root"
         :current-file-manager-path="currentPath"
         :layout-version="terminalLayoutVersion"
         :transfer-upload-handler="handleTerminalTransferUpload"
@@ -754,7 +755,7 @@ function saveWorkspaceTerminalBindings(summary: CanvasTerminalTabBinding[]) {
 
 function previewAutoOpenTerminalOptions(bindings: CanvasTerminalTabBinding[]): PreviewAutoOpenTerminalOption[] {
   return bindings
-    .filter(binding => Boolean(binding.cwd) && isPathInsideWorkspace(binding.cwd, systemInfo.value?.workspace_root))
+    .filter(binding => Boolean(binding.cwd) && (systemInfo.value?.allow_outside_root || isPathInsideWorkspace(binding.cwd, systemInfo.value?.workspace_root)))
     .map(binding => ({
       tabId: binding.tabId,
       title: binding.title,
@@ -829,7 +830,7 @@ function maybeAutoOpenFromTerminalBindings(bindings: CanvasTerminalTabBinding[])
 
 async function maybeAutoOpenFromTerminalPath(path: string) {
   if (!path || path === lastAutoOpenDirectory) return
-  if (!isPathInsideWorkspace(path, systemInfo.value?.workspace_root)) return
+  if (!systemInfo.value?.allow_outside_root && !isPathInsideWorkspace(path, systemInfo.value?.workspace_root)) return
   lastAutoOpenDirectory = path
   const requestId = ++autoOpenRequestSerial
   const previewSerial = previewRequestSerial

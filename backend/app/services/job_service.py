@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from backend.app.core.config import Settings
 from backend.app.core.errors import AppError
-from backend.app.core.security import WorkspaceSecurity, validate_script_name
+from backend.app.core.security import OUTSIDE_ROOT_HINT, WorkspaceSecurity, validate_script_name
 from backend.app.models.job import SubmitJobRequest, SubmitJobResponse
 from backend.app.providers.scheduler.base import SchedulerProvider
 
@@ -11,7 +11,10 @@ class JobService:
     def __init__(self, settings: Settings, provider: SchedulerProvider) -> None:
         self.settings = settings
         self.provider = provider
-        self.security = WorkspaceSecurity(settings.workspace.root)
+        self.security = WorkspaceSecurity(
+            settings.workspace.root,
+            allow_outside_root=settings.workspace.allow_outside_root,
+        )
 
     def submit(self, payload: SubmitJobRequest) -> SubmitJobResponse:
         if payload.scheduler.lower() != self.provider.scheduler_name:
@@ -28,7 +31,7 @@ class JobService:
 
         script_path = (workdir / script).resolve(strict=False)
         if not self.security.is_allowed(script_path):
-            raise AppError("FORBIDDEN_PATH", f"Script is outside workspace root: {script}", 403)
+            raise AppError("FORBIDDEN_PATH", f"Script is outside workspace root: {script}. {OUTSIDE_ROOT_HINT}", 403)
         if not script_path.exists() or not script_path.is_file():
             raise AppError("SCRIPT_NOT_FOUND", f"Script not found: {script_path}", 404)
 

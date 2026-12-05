@@ -12,6 +12,7 @@ server:
 
 workspace:
   root: ~/ # Expands to the home directory of the user running the backend
+  allow_outside_root: false # Set to true to allow accessing paths outside workspace.root
   allow_delete: true
   max_upload_size_mb: 1000
   max_read_size_mb: 200

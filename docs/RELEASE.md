@@ -46,9 +46,8 @@ release/
 │   ├── constraints-oldlinux.txt
 │   └── pyproject.toml
 ├── chemssh-<version>.tar.gz
-├── chemssh-<version>.tar.gz.sha256
 ├── chemssh-<version>.zip
-└── chemssh-<version>.zip.sha256
+└── latest.json
 ```
 
 发行包要点：
@@ -74,7 +73,7 @@ release/
 - [ ] 后端测试通过
 - [ ] README 或其他随包文档已更新
 - [ ] `create-release-archive.sh` 执行成功
-- [ ] `.tar.gz`、`.zip` 及对应 `.sha256` 文件已生成
+- [ ] `.tar.gz`、`.zip` 与 `latest.json` 已生成
 
 ## 本地验证发行包
 

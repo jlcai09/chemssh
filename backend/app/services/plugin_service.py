@@ -51,7 +51,10 @@ class PluginService:
         self.app = app
         self.project_root = Path(__file__).resolve().parents[3]
         self.plugin_dirs = self._plugin_dirs()
-        self.security = WorkspaceSecurity(settings.workspace.root)
+        self.security = WorkspaceSecurity(
+            settings.workspace.root,
+            allow_outside_root=settings.workspace.allow_outside_root,
+        )
         self.logger = logging.getLogger("chemssh.plugins")
         self._manifests: dict[str, dict[str, Any]] = {}
         self._plugin_roots: dict[str, Path] = {}

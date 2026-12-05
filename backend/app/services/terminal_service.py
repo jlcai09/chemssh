@@ -387,7 +387,10 @@ class TerminalManager:
             if self._alive_count(client_id) >= settings.terminal.max_sessions:
                 raise AppError("TERMINAL_LIMIT_REACHED", "Terminal session limit reached", 429)
 
-            security = WorkspaceSecurity(settings.workspace.root)
+            security = WorkspaceSecurity(
+                settings.workspace.root,
+                allow_outside_root=settings.workspace.allow_outside_root,
+            )
             safe_cwd = security.resolve_path(cwd)
             if not safe_cwd.exists() or not safe_cwd.is_dir():
                 raise AppError("NOT_A_DIRECTORY", f"Terminal cwd is not a directory: {safe_cwd}", 400)

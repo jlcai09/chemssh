@@ -229,8 +229,13 @@ class LocalPtyTerminalProvider(TerminalProvider):
         transfer_executable = _transfer_bundle_executable()
         if transfer_executable is not None:
             env["CHEMSSH_TRANSFER_EXECUTABLE"] = transfer_executable
-        env.setdefault("TERM", "xterm-256color")
-        env.setdefault("COLORTERM", "truecolor")
+        # The frontend is xterm.js. A service started from systemd/nohup/an IDE
+        # may inherit TERM=dumb or empty, which makes fish (and others) disable
+        # autosuggestions, colors and completion pager, so override those.
+        if env.get("TERM", "").strip().lower() in {"", "dumb", "unknown"}:
+            env["TERM"] = "xterm-256color"
+        if not env.get("COLORTERM"):
+            env["COLORTERM"] = "truecolor"
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env.setdefault("PYTHONUTF8", "1")
         shell_name = Path(self._shell).name.lower()

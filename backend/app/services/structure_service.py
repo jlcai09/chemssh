@@ -288,7 +288,10 @@ def _profile_set(profile: dict[str, Any] | None, key: str, value: Any) -> None:
 class StructureService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.security = WorkspaceSecurity(settings.workspace.root)
+        self.security = WorkspaceSecurity(
+            settings.workspace.root,
+            allow_outside_root=settings.workspace.allow_outside_root,
+        )
 
     def preview(
         self,

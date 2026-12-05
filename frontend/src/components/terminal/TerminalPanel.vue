@@ -373,6 +373,7 @@ const TERMINAL_RECOVERY_MIN_INTERVAL_MS = 5000
 const props = defineProps<{
   initialCwd?: string | null
   workspaceRoot?: string | null
+  allowOutsideRoot?: boolean
   currentFileManagerPath?: string | null
   fileManagers?: CanvasFileManagerBindingTarget[]
   initialBindings?: CanvasTerminalTabBinding[]
@@ -1347,12 +1348,14 @@ function fileManagerPathForTab(tab: TerminalTab) {
 }
 
 function usableWorkspacePath(path: string | null | undefined) {
+  if (props.allowOutsideRoot) return path || props.workspaceRoot || ''
   if (!props.workspaceRoot) return path ?? ''
   return workspacePathOrRoot(path, props.workspaceRoot)
 }
 
 function isUsableWorkspacePath(path: string | null | undefined) {
   if (!path) return false
+  if (props.allowOutsideRoot) return true
   return props.workspaceRoot ? isPathInsideWorkspace(path, props.workspaceRoot) : true
 }
 

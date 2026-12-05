@@ -17,19 +17,6 @@ fi
 OUTPUT_DIR=${1:-"release"}
 RELEASE_NAME="chemssh-${VERSION}"
 
-checksum() {
-    local file=$1
-
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$file" > "${file}.sha256"
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$file" > "${file}.sha256"
-    else
-        echo "Error: sha256sum or shasum is required to generate checksums"
-        exit 1
-    fi
-}
-
 copy_if_exists() {
     local source=$1
     local target=$2
@@ -122,15 +109,7 @@ tar -czf "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz" -C "$OUTPUT_DIR_ABS" "$RELEA
 )
 
 echo ""
-echo "Step 5: Generating checksums..."
-(
-    cd "$OUTPUT_DIR_ABS"
-    checksum "${RELEASE_NAME}.tar.gz"
-    checksum "${RELEASE_NAME}.zip"
-)
-
-echo ""
-echo "Step 6: Writing latest.json (used by chemssh-launcher one-click install/update)..."
+echo "Step 5: Writing latest.json (used by chemssh-launcher one-click install/update)..."
 PYTHON_BIN=""
 for candidate in python3 python; do
     if command -v "$candidate" >/dev/null 2>&1 && "$candidate" --version >/dev/null 2>&1; then
@@ -151,10 +130,7 @@ echo "Files:"
 echo "  ${OUTPUT_DIR}/${RELEASE_NAME}/"
 echo "  ${OUTPUT_DIR}/${RELEASE_NAME}.tar.gz"
 echo "  ${OUTPUT_DIR}/${RELEASE_NAME}.zip"
-echo ""
-echo "Checksums:"
-cat "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz.sha256"
-cat "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.zip.sha256"
+echo "  ${OUTPUT_DIR}/latest.json"
 echo ""
 echo "Package size:"
 du -h "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz"
@@ -165,7 +141,5 @@ echo ""
 echo "Upload command:"
 echo "  gh release create v${VERSION} \\"
 echo "    ${OUTPUT_DIR}/${RELEASE_NAME}.tar.gz \\"
-echo "    ${OUTPUT_DIR}/${RELEASE_NAME}.tar.gz.sha256 \\"
 echo "    ${OUTPUT_DIR}/${RELEASE_NAME}.zip \\"
-echo "    ${OUTPUT_DIR}/${RELEASE_NAME}.zip.sha256 \\"
 echo "    ${OUTPUT_DIR}/latest.json"

@@ -9,14 +9,16 @@ from .errors import AppError
 SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 WINDOWS_ABSOLUTE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])")
+OUTSIDE_ROOT_HINT = "To allow access outside workspace root, set workspace.allow_outside_root: true in config.yaml."
 
 
 class WorkspaceSecurity:
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, *, allow_outside_root: bool = False) -> None:
         raw_root = str(root)
         self.root_platform = _absolute_path_platform(raw_root)
         self.root = Path(raw_root).expanduser().resolve()
         self.root_platform = self.root_platform or _absolute_path_platform(str(self.root))
+        self.allow_outside_root = allow_outside_root
 
     def resolve_path(self, raw_path: str | Path | None = None) -> Path:
         if raw_path is None or str(raw_path).strip() == "":
@@ -37,12 +39,14 @@ class WorkspaceSecurity:
         if not self.is_allowed(resolved):
             raise AppError(
                 "FORBIDDEN_PATH",
-                f"Path is outside workspace root: {raw_path}",
+                f"Path is outside workspace root: {raw_path}. {OUTSIDE_ROOT_HINT}",
                 status_code=403,
             )
         return resolved
 
     def is_allowed(self, path: Path) -> bool:
+        if self.allow_outside_root:
+            return True
         try:
             path.resolve(strict=False).relative_to(self.root)
             return True
@@ -65,7 +69,7 @@ class WorkspaceSecurity:
         safe_name = self.validate_child_name(name, field=field)
         child = (base / safe_name).resolve(strict=False)
         if not self.is_allowed(child):
-            raise AppError("FORBIDDEN_PATH", f"Path is outside workspace root: {name}", 403)
+            raise AppError("FORBIDDEN_PATH", f"Path is outside workspace root: {name}. {OUTSIDE_ROOT_HINT}", 403)
         return child
 
 

@@ -19,6 +19,7 @@ class ServerConfig(BaseModel):
 
 class WorkspaceConfig(BaseModel):
     root: Path = Field(default_factory=Path.cwd)
+    allow_outside_root: bool = False
     allow_delete: bool = True
     max_upload_size_mb: int = 500
     max_read_size_mb: int = 5
