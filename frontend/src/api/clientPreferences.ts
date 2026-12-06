@@ -23,7 +23,8 @@ export function getClientPreferences() {
 }
 
 export function configureClientPreferencesScope(scope: WorkspaceScope) {
-  if (getCurrentWorkspaceScope().key === scope.key) return
+  const current = getCurrentWorkspaceScope()
+  if (current.key === scope.key && current.allowOutsideRoot === scope.allowOutsideRoot) return
   if (saveTimer) window.clearTimeout(saveTimer)
   saveTimer = undefined
   loadPromise = null
@@ -153,6 +154,6 @@ function writeLocalPreferences(value: ClientPreferences) {
 
 function normalizeScopedPreferences(value: Partial<ClientPreferences> | Record<string, unknown> | null | undefined): ClientPreferences {
   const normalized = normalizeClientPreferences(value)
-  const workspaceRoot = getCurrentWorkspaceScope().workspaceRoot
-  return workspaceRoot ? sanitizeClientPreferencesForWorkspace(normalized, workspaceRoot) : normalized
+  const { workspaceRoot, allowOutsideRoot } = getCurrentWorkspaceScope()
+  return workspaceRoot ? sanitizeClientPreferencesForWorkspace(normalized, workspaceRoot, allowOutsideRoot) : normalized
 }

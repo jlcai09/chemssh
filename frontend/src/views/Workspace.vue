@@ -664,7 +664,7 @@ const directoryHistoryEntries = computed(() => directoryHistory.value.map(path =
   label: directoryHistoryLabel(path)
 })))
 
-const terminalInitialPath = computed(() => workspacePathOrRoot(currentPath.value, systemInfo.value?.workspace_root))
+const terminalInitialPath = computed(() => workspacePathOrRoot(currentPath.value, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root))
 
 const defaultDirectory = computed(() => systemInfo.value?.workspace_root ?? '')
 
@@ -740,11 +740,11 @@ const workspaceTerminalBindings = computed<CanvasTerminalTabBinding[]>(() => {
       active: binding.active === true
     }]
   })
-  return sanitizeTerminalTabs(normalized, workspaceRoot) ?? []
+  return sanitizeTerminalTabs(normalized, workspaceRoot, systemInfo.value?.allow_outside_root) ?? []
 })
 
 function saveWorkspaceTerminalBindings(summary: CanvasTerminalTabBinding[]) {
-  const tabs = sanitizeTerminalTabs(summary, systemInfo.value?.workspace_root ?? '') ?? []
+  const tabs = sanitizeTerminalTabs(summary, systemInfo.value?.workspace_root ?? '', systemInfo.value?.allow_outside_root) ?? []
   previewAutoOpenTerminals.value = previewAutoOpenTerminalOptions(summary)
   void saveClientPreferencesPatch({
     version: 1,
@@ -1187,7 +1187,7 @@ async function openDirectoryFromTerminal(path: string) {
 }
 
 async function refreshFileManagerFromTerminal(_managerId: string | null, path: string) {
-  const targetPath = workspacePathOrRoot(path || currentPath.value, systemInfo.value?.workspace_root)
+  const targetPath = workspacePathOrRoot(path || currentPath.value, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root)
   if (!targetPath) return
   await loadDirectory(targetPath, { refresh: true })
 }
@@ -2023,7 +2023,7 @@ async function initializeWorkspace() {
   applyWorkspacePreferences()
   await loadClientPreferencesState()
   applyWorkspacePreferences()
-  const initialPath = workspacePathOrRoot(getClientPreferences().workspace?.currentPath, systemInfo.value?.workspace_root)
+  const initialPath = workspacePathOrRoot(getClientPreferences().workspace?.currentPath, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root)
   await loadDirectory(initialPath)
   if (!mounted) return
   workspacePreferencesReady.value = true

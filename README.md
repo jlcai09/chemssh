@@ -27,7 +27,7 @@ source .venv/bin/activate  # Windows: .\.venv\Scripts\Activate.ps1
 python -m pip install -U pip
 python -m pip install -e ".[dev]"
 
-# That's it! No Node.js or npm needed.
+# That's it! No Node.js or pnpm needed.
 ```
 
 Optional: to enable FlashTraj (`.ftraj/`) trajectory preview, install with the `flashtraj` extra (`pip install -e ".[flashtraj]"` or `".[dev,flashtraj]"`).
@@ -61,8 +61,8 @@ python -m venv .venv
 python -m pip install -U pip
 python -m pip install -e ".[dev]"
 
-npm.cmd --prefix frontend install
-npm.cmd --prefix frontend run build
+pnpm.cmd --dir frontend install
+pnpm.cmd --dir frontend run build
 ```
 
 Linux:
@@ -73,8 +73,8 @@ source .venv/bin/activate
 python -m pip install -U pip
 python -m pip install -e ".[dev]"
 
-npm --prefix frontend install
-npm --prefix frontend run build
+pnpm --dir frontend install
+pnpm --dir frontend run build
 ```
 
 On old Linux distributions, add `-c constraints-oldlinux.txt` to the pip install step as described above.
@@ -204,10 +204,10 @@ Development mode usually runs backend and frontend separately:
 
 ```bash
 uvicorn backend.app.main:app --host 127.0.0.1 --port 8888 --reload
-npm.cmd --prefix frontend run dev
+pnpm.cmd --dir frontend run dev
 ```
 
-On Linux or macOS, use `npm` instead of `npm.cmd`. The Vite dev server runs on `127.0.0.1:5173` and proxies `/api` to `127.0.0.1:8888`.
+On Linux or macOS, use `pnpm` instead of `pnpm.cmd`. The Vite dev server runs on `127.0.0.1:5173` and proxies `/api` to `127.0.0.1:8888`.
 
 ## SSH Port Forwarding
 
@@ -387,9 +387,9 @@ Useful commands:
 
 ```bash
 python -m pytest
-npm.cmd --prefix frontend run build
-npm.cmd --prefix frontend run dev
-npm.cmd --prefix frontend run preview
+pnpm.cmd --dir frontend run build
+pnpm.cmd --dir frontend run dev
+pnpm.cmd --dir frontend run preview
 ```
 
 Focused backend examples:
@@ -402,9 +402,9 @@ python -m pytest tests/test_terminal.py tests/test_terminal_transfer.py
 The root `package.json` also exposes:
 
 ```bash
-npm run frontend:build
-npm run frontend:dev
-npm run frontend:preview
+pnpm run frontend:build
+pnpm run frontend:dev
+pnpm run frontend:preview
 ```
 
 ## Security And Limits

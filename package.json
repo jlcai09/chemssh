@@ -2,8 +2,8 @@
   "name": "chemssh-root",
   "private": true,
   "scripts": {
-    "frontend:dev": "npm --prefix frontend run dev",
-    "frontend:build": "npm --prefix frontend run build",
-    "frontend:preview": "npm --prefix frontend run preview"
+    "frontend:dev": "pnpm --dir frontend run dev",
+    "frontend:build": "pnpm --dir frontend run build",
+    "frontend:preview": "pnpm --dir frontend run preview"
   }
 }

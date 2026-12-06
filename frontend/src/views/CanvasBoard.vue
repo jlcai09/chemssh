@@ -166,6 +166,7 @@
               v-else-if="windowState.type === 'terminal'"
               :layout-version="terminalLayoutVersion"
               :workspace-root="systemInfo?.workspace_root"
+              :allow-outside-root="systemInfo?.allow_outside_root"
               :file-managers="fileManagerTargets"
               :initial-bindings="terminalBindingSummary(windowState)"
               @bound-cwd-change="(managerId, path) => updateBoundFileManagerPath(managerId, path)"
@@ -772,7 +773,7 @@ function pluginPayloadString(windowState: CanvasWindowState, key: string) {
 
 function fileManagerPath(windowState: CanvasWindowState) {
   const path = windowState.payload?.path
-  if (typeof path === 'string') return workspacePathOrRoot(path, systemInfo.value?.workspace_root)
+  if (typeof path === 'string') return workspacePathOrRoot(path, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root)
   return systemInfo.value?.workspace_root ?? ''
 }
 
@@ -1151,7 +1152,7 @@ function normalizeBoardState(value: CanvasBoardState | null | undefined): Canvas
     activeBoardId: boards.some(board => board.id === value.activeBoardId) ? value.activeBoardId : boards[0].id,
     boards
   }
-  return sanitizeCanvasBoardStateForWorkspace(normalized, systemInfo.value?.workspace_root ?? '')
+  return sanitizeCanvasBoardStateForWorkspace(normalized, systemInfo.value?.workspace_root ?? '', systemInfo.value?.allow_outside_root)
 }
 
 function normalizeWindowState(windowState: CanvasWindowState): CanvasWindowState {

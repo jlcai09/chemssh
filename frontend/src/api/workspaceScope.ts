@@ -9,12 +9,14 @@ import type {
 export type WorkspaceScope = {
   key: string
   workspaceRoot: string
+  allowOutsideRoot: boolean
   label: string
 }
 
 const DEFAULT_SCOPE: WorkspaceScope = {
   key: 'default',
   workspaceRoot: '',
+  allowOutsideRoot: false,
   label: 'default'
 }
 
@@ -30,6 +32,7 @@ export function createWorkspaceScope(systemInfo: SystemInfo): WorkspaceScope {
   return {
     key: `scope_${hashScopeLabel(label)}`,
     workspaceRoot,
+    allowOutsideRoot: Boolean(systemInfo.allow_outside_root),
     label
   }
 }
@@ -70,24 +73,46 @@ export function isPathInsideWorkspace(path: string | null | undefined, workspace
   return target === root || target.startsWith(`${root}/`)
 }
 
-export function workspacePathOrRoot(path: string | null | undefined, workspaceRoot: string | null | undefined) {
-  return isPathInsideWorkspace(path, workspaceRoot) ? String(path) : (workspaceRoot ?? '')
+export function isPathAllowedInWorkspace(
+  path: string | null | undefined,
+  workspaceRoot: string | null | undefined,
+  allowOutsideRoot = false
+) {
+  if (!path) return false
+  if (!allowOutsideRoot) return isPathInsideWorkspace(path, workspaceRoot)
+  const targetPlatform = pathPlatform(path)
+  if (targetPlatform === 'unknown') return false
+  if (!workspaceRoot) return true
+  const rootPlatform = pathPlatform(workspaceRoot)
+  return rootPlatform !== 'unknown' && rootPlatform === targetPlatform
 }
 
-export function sanitizeClientPreferencesForWorkspace(preferences: ClientPreferences, workspaceRoot: string): ClientPreferences {
+export function workspacePathOrRoot(
+  path: string | null | undefined,
+  workspaceRoot: string | null | undefined,
+  allowOutsideRoot = false
+) {
+  return isPathAllowedInWorkspace(path, workspaceRoot, allowOutsideRoot) ? String(path) : (workspaceRoot ?? '')
+}
+
+export function sanitizeClientPreferencesForWorkspace(
+  preferences: ClientPreferences,
+  workspaceRoot: string,
+  allowOutsideRoot = false
+): ClientPreferences {
   const workspace = preferences.workspace
   return {
     ...preferences,
     terminal: preferences.terminal
       ? {
           ...preferences.terminal,
-          tabs: sanitizeTerminalTabs(preferences.terminal.tabs, workspaceRoot)
+          tabs: sanitizeTerminalTabs(preferences.terminal.tabs, workspaceRoot, allowOutsideRoot)
         }
       : undefined,
     workspace: workspace
       ? {
           ...workspace,
-          currentPath: workspacePathOrRoot(workspace.currentPath, workspaceRoot)
+          currentPath: workspacePathOrRoot(workspace.currentPath, workspaceRoot, allowOutsideRoot)
         }
       : workspace,
     logs: {
@@ -98,24 +123,29 @@ export function sanitizeClientPreferencesForWorkspace(preferences: ClientPrefere
   }
 }
 
-export function sanitizeCanvasBoardStateForWorkspace(state: CanvasBoardState, workspaceRoot: string): CanvasBoardState {
+export function sanitizeCanvasBoardStateForWorkspace(
+  state: CanvasBoardState,
+  workspaceRoot: string,
+  allowOutsideRoot = false
+): CanvasBoardState {
   if (!workspaceRoot) return state
   return {
     ...state,
     boards: state.boards.map(board => ({
       ...board,
-      windows: board.windows.map(windowState => sanitizeCanvasWindowState(windowState, workspaceRoot))
+      windows: board.windows.map(windowState => sanitizeCanvasWindowState(windowState, workspaceRoot, allowOutsideRoot))
     }))
   }
 }
 
 export function sanitizeTerminalTabs(
   tabs: CanvasTerminalTabBinding[] | undefined,
-  workspaceRoot: string
+  workspaceRoot: string,
+  allowOutsideRoot = false
 ): CanvasTerminalTabBinding[] | undefined {
   if (!Array.isArray(tabs)) return undefined
   const sanitized = tabs.flatMap(tab => {
-    if (!tab.cwd || !isPathInsideWorkspace(tab.cwd, workspaceRoot)) return []
+    if (!tab.cwd || !isPathAllowedInWorkspace(tab.cwd, workspaceRoot, allowOutsideRoot)) return []
     return [tab]
   })
   const activeIndex = sanitized.findIndex(tab => tab.active)
@@ -125,20 +155,25 @@ export function sanitizeTerminalTabs(
   return sanitized
 }
 
-function sanitizeCanvasWindowState(windowState: CanvasWindowState, workspaceRoot: string): CanvasWindowState {
+function sanitizeCanvasWindowState(
+  windowState: CanvasWindowState,
+  workspaceRoot: string,
+  allowOutsideRoot = false
+): CanvasWindowState {
   const payload = { ...(windowState.payload ?? {}) }
   if (windowState.type === 'file-manager') {
-    payload.path = workspacePathOrRoot(payloadString(payload.path), workspaceRoot)
-    payload.selectedPaths = payloadStringArray(payload.selectedPaths).filter(path => isPathInsideWorkspace(path, workspaceRoot))
+    payload.path = workspacePathOrRoot(payloadString(payload.path), workspaceRoot, allowOutsideRoot)
+    payload.selectedPaths = payloadStringArray(payload.selectedPaths).filter(path => isPathAllowedInWorkspace(path, workspaceRoot, allowOutsideRoot))
     const selectedLogPath = payloadString(payload.selectedLogPath)
-    payload.selectedLogPath = isPathInsideWorkspace(selectedLogPath, workspaceRoot) ? selectedLogPath : null
+    payload.selectedLogPath = isPathAllowedInWorkspace(selectedLogPath, workspaceRoot, allowOutsideRoot) ? selectedLogPath : null
   } else if (windowState.type === 'tail' || windowState.type === 'preview') {
     const path = payloadString(payload.path)
-    payload.path = isPathInsideWorkspace(path, workspaceRoot) ? path : ''
+    payload.path = isPathAllowedInWorkspace(path, workspaceRoot, allowOutsideRoot) ? path : ''
   } else if (windowState.type === 'terminal') {
     payload.tabBindings = sanitizeTerminalTabs(
       Array.isArray(payload.tabBindings) ? payload.tabBindings as CanvasTerminalTabBinding[] : undefined,
-      workspaceRoot
+      workspaceRoot,
+      allowOutsideRoot
     ) ?? []
   }
   return { ...windowState, payload }

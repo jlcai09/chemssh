@@ -47,6 +47,7 @@ Run a narrower test file when the change is focused. Use the full test suite for
 
 ## Frontend
 
+- Package manager: pnpm only. Never use npm/yarn or commit `package-lock.json`; install with `pnpm install --frozen-lockfile` and keep `frontend/pnpm-lock.yaml` and `frontend/pnpm-workspace.yaml` (`allowBuilds: esbuild: true`) committed. Use `pnpm --dir frontend run <script>` from the repo root.
 - Framework: Vue 3 with `<script setup lang="ts">`.
 - UI library: Element Plus.
 - Main workspace: `frontend/src/views/Workspace.vue`.
@@ -73,12 +74,12 @@ After modifying frontend code, you usually do not need to start the backend/serv
 
 ```powershell
 cd frontend
-npm.cmd run build
+pnpm.cmd run build
 ```
 
 Give frontend builds a generous timeout (at least 240 seconds) because `vue-tsc` + Vite can take over 100 seconds on this workspace; avoid retrying just because a shorter tool timeout expired after the build had effectively completed.
 
-If sandboxed `npm` fails on Windows, rerun the same command with approval outside the sandbox.
+If sandboxed `pnpm` fails on Windows, rerun the same command with approval outside the sandbox.
 
 ## Window Interaction Conventions
 

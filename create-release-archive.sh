@@ -38,12 +38,12 @@ fi
 echo "Step 1: Building frontend..."
 (
     cd frontend
-    if [ -f package-lock.json ]; then
-        npm ci
-    else
-        npm install
+    if ! command -v pnpm >/dev/null 2>&1; then
+        echo "Error: pnpm was not found in PATH (install it from https://pnpm.io/installation)"
+        exit 1
     fi
-    npm run build
+    pnpm install --frozen-lockfile
+    pnpm run build
 )
 
 if [ ! -f "frontend/dist/index.html" ]; then

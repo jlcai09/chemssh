@@ -6,7 +6,7 @@
 
 - Git
 - Python 3.10+
-- Node.js（仅打包者需要，用于构建前端）
+- Node.js 与 pnpm（仅打包者需要，用于构建前端）
 - Windows 用户推荐使用 Git Bash（随 Git for Windows 安装）
 
 ## 更新版本号

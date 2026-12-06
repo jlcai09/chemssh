@@ -27,8 +27,8 @@ frontend/dist/index.html
 ```bash
 (
   cd frontend
-  npm install
-  npm run build
+  pnpm install
+  pnpm run build
 )
 ```
 

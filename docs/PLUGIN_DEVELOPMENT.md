@@ -629,7 +629,7 @@ Python 依赖模式：
     "frontend": {
       "mode": "build",
       "package": "frontend/package.json",
-      "build": "npm ci && npm run build",
+      "build": "pnpm install --frozen-lockfile && pnpm run build",
       "dist": "frontend/dist"
     }
   }

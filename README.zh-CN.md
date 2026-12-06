@@ -27,7 +27,7 @@ source .venv/bin/activate  # Windows: .\.venv\Scripts\Activate.ps1
 python -m pip install -U pip
 python -m pip install -e ".[dev]"
 
-# 就这样！不需要 Node.js 或 npm。
+# 就这样！不需要 Node.js 或 pnpm。
 ```
 
 可选：如需启用 FlashTraj（`.ftraj/`）极速轨迹预览，可附加 `flashtraj` 可选依赖（`pip install -e ".[flashtraj]"` 或 `".[dev,flashtraj]"`）。
@@ -61,8 +61,8 @@ python -m venv .venv
 python -m pip install -U pip
 python -m pip install -e ".[dev]"
 
-npm.cmd --prefix frontend install
-npm.cmd --prefix frontend run build
+pnpm.cmd --dir frontend install
+pnpm.cmd --dir frontend run build
 ```
 
 Linux:
@@ -73,8 +73,8 @@ source .venv/bin/activate
 python -m pip install -U pip
 python -m pip install -e ".[dev]"
 
-npm --prefix frontend install
-npm --prefix frontend run build
+pnpm --dir frontend install
+pnpm --dir frontend run build
 ```
 
 在旧版 Linux 上从源码安装时，同样需要在 pip 安装步骤追加 `-c constraints-oldlinux.txt`。
@@ -204,10 +204,10 @@ chemssh --config config.yaml --check-port
 
 ```bash
 uvicorn backend.app.main:app --host 127.0.0.1 --port 8888 --reload
-npm.cmd --prefix frontend run dev
+pnpm.cmd --dir frontend run dev
 ```
 
-Linux 或 macOS 上把 `npm.cmd` 换成 `npm`。Vite dev server 运行在 `127.0.0.1:5173`，并把 `/api` 代理到 `127.0.0.1:8888`。
+Linux 或 macOS 上把 `pnpm.cmd` 换成 `pnpm`。Vite dev server 运行在 `127.0.0.1:5173`，并把 `/api` 代理到 `127.0.0.1:8888`。
 
 ## SSH 端口转发
 
@@ -387,9 +387,9 @@ scope 基于浏览器 origin、用户名、主机名和 `workspace_root` 生成�
 
 ```bash
 python -m pytest
-npm.cmd --prefix frontend run build
-npm.cmd --prefix frontend run dev
-npm.cmd --prefix frontend run preview
+pnpm.cmd --dir frontend run build
+pnpm.cmd --dir frontend run dev
+pnpm.cmd --dir frontend run preview
 ```
 
 聚焦后端测试示例：
@@ -402,9 +402,9 @@ python -m pytest tests/test_terminal.py tests/test_terminal_transfer.py
 根目录 `package.json` 还提供：
 
 ```bash
-npm run frontend:build
-npm run frontend:dev
-npm run frontend:preview
+pnpm run frontend:build
+pnpm run frontend:dev
+pnpm run frontend:preview
 ```
 
 ## 安全与限制

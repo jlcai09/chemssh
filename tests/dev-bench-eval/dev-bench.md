@@ -42,7 +42,7 @@ cd D:\Git\chemssh
 
 # Step 2 — Vite（另一个窗口）
 cd D:\Git\chemssh\frontend
-npm.cmd run dev
+pnpm.cmd run dev
 
 # Step 3 — 同步诊断页到 Vite 入口
 Copy-Item -Force idea\tmp\dev-bench.html frontend\public\_dev\dev-bench.html
@@ -346,7 +346,7 @@ curl.exe -m 60 ... | Out-String -Stream | Select-Object -First 20
 - [ ] 后端 `uvicorn` 启动完看到 `Application startup complete.`
 - [ ] `curl http://127.0.0.1:8888/api/system/info` 返回 JSON 200
 - [ ] `curl "http://127.0.0.1:8888/api/structures/ase/frames.stream?path=movie.xyz&chunk=32&force=true" -o /tmp/sse.txt` 输出文件 > 1 MB
-- [ ] `npm run dev` 启动 Vite，看到 `VITE v6.4.2 ready` 与 `Local: http://127.0.0.1:5173/`
+- [ ] `pnpm run dev` 启动 Vite，看到 `VITE v6.4.2 ready` 与 `Local: http://127.0.0.1:5173/`
 - [ ] 浏览器 `http://127.0.0.1:5173/_dev/dev-bench.html` 不再 ECONNREFUSED
 - [ ] E2E Run 输出 `[ready] resolve ~1.5 ms · scan ~0.3 ms · total_frames 20000` — 不再 RESOLVE_FAILED
 - [ ] 几秒后看到 `wall 4.x s · backend 4.x s · frontend <200 ms`
