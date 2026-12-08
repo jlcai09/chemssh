@@ -1,5 +1,8 @@
 from argparse import Namespace
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 from pathlib import Path
+import threading
 
 import pytest
 
@@ -142,3 +145,47 @@ def test_cli_check_port_rejects_unusable_port(tmp_path: Path, monkeypatch, capsy
 
     assert exit_code == 1
     assert "not a reusable ChemSSH server" in capsys.readouterr().err
+
+
+def test_probe_existing_server_ignores_http_proxy(tmp_path: Path, monkeypatch) -> None:
+    payload = json.dumps({
+        "app": "chemssh",
+        "project_version": "0.2.0",
+        "workspace_root": str(tmp_path),
+    }).encode("utf-8")
+
+    class IdentityHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/api/system/identity":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:
+            return None
+
+    server = HTTPServer(("127.0.0.1", 0), IdentityHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("NO_PROXY", "")
+
+    try:
+        result = cli._probe_existing_server("127.0.0.1", port, timeout=2.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    assert result.occupied is True
+    assert result.chemssh is not None
+    assert result.chemssh.workspace_root == str(tmp_path)

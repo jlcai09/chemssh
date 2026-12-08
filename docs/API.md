@@ -58,7 +58,7 @@ security:
 
 ### `GET /api/system/info`
 
-返回当前运行环境、项目版本、调度器类型和工作区根目录。
+返回当前运行环境、项目版本、调度器类型和工作区根目录。当 `scheduler.type` 配置为 `auto`（默认）时，后端会探测本机命令（优先 `slurm`：`squeue`/`sbatch`，其次 `pbs`：`qstat`/`qsub`，均不存在时回退 `slurm`），`scheduler` 字段返回解析后的实际调度器名称（`slurm` 或 `pbs`）。
 
 ```json
 {
@@ -74,6 +74,22 @@ security:
 ```
 
 前端类型与封装：`frontend/src/api/system.ts`。
+
+### `GET /api/system/health`
+
+返回轻量存活状态，供前端周期性心跳检测与断线恢复探测使用。
+
+```json
+{
+  "status": "ok"
+}
+```
+
+约定：
+
+- 不需要 Token 认证（`TokenAuthMiddleware` 放行 `GET/HEAD /api/system/health`），避免后台探活触发认证弹窗。
+- 不刷新空闲退出计时器（`IdleShutdownMiddleware` 忽略 `/api/system/health`），避免打开的空闲标签页阻止 `server.idle_shutdown_seconds` 自动关闭。
+- 前端封装：`frontend/src/api/backendHealth.ts`（`probeBackendHealth`、`startBackendHealthMonitor`、`isBackendOffline`）与 `frontend/src/api/http.ts`（`BACKEND_OFFLINE_CODE`、`isBackendOfflineError`）。网络断开或反代返回非 ChemSSH JSON 的 `502/503/504` 时，前端自动切换到“ChemSSH 服务已停止，请重新启动”提示横幅并暂停后台自动刷新报错刷屏；后端重启后自动探测恢复。
 
 ### `GET /api/system/identity`
 
@@ -1301,6 +1317,19 @@ X-ChemSSH-Client-Id: client_xxx
 ```
 
 终端标签页绑定到文件管理窗口后，默认进入跟随目录模式；切到双向同步时，终端 `cwd` 变化会回写对应的文件管理窗口，而不是全局工作台文件管理器。Terminal 设置中的“同步时命令后刷新文件”开启时，`follow` 标签页命令完成后刷新当前绑定文件管理器目录，`bidirectional` 标签页命令完成后按终端最新 cwd 更新并刷新绑定文件管理器；画板通过递增对应 `file-manager` 的 `refreshToken` 触发刷新。画板会用窗口标题徽标和关系线展示文件管理器、Tail、Terminal 标签页之间的绑定关系。Terminal 的大窗口按钮会把整个 TerminalPanel teleport 到 `body` 后全视口覆盖，避免被画板 transform 限制；多标签页切换、拖拽排序和标签级绑定保持不变。
+
+工作台多终端与文件管理器伴生上下文约定（`Workspace.vue` + `useWorkspaceFilePanes.ts` + `TerminalPanel.vue` `workspaceMode`）：
+
+- 工作台中的 `TerminalPanel` 开启 `workspaceMode`：每个终端标签页拥有独立的伴生文件上下文（`FilePaneContext`，独立维护路径、后退历史、目录缓存、选中项、滚动位置和 `linked` 状态），切终端标签时左侧伴生视图即时切换并恢复选中与滚动位置，操作左侧目录仅同步当前激活且处于联动状态的终端（终端处于 altScreen 如 `vim`/`top` 时不强行发送 `sync_cwd`），不会影响后台终端。
+- 左侧文件栏顶部提供轻量文件标签栏：首项为当前终端伴生标签，可通过固定按钮、`+` 按钮、目录右键或终端标签右键打开独立固定文件标签（持久化到 `preferences.workspace.pinnedFileTabs` / `activeFileTabId`，终端伴生状态持久化到 `preferences.terminal.tabs[].filePanePath` / `filePaneLinked` / `customTitle`）。
+- 路径栏默认为可点击分段面包屑（点击空白/编辑图标或非输入态按 `Ctrl+L` 切换路径输入），右侧提供两态联动开关（已联动 / 独立浏览）及一键对齐按钮（回到终端目录 / 终端切到此目录）。
+- 支持跨标签文件拖拽：文件拖到其他文件标签上松手直接移动到目标目录；文件拖到非激活终端标签上悬停 350ms 自动切换标签，直接松手向该终端插入绝对路径。工作台支持 `Alt+1`–`Alt+9` 切换终端标签。
+- 工作台与画板交互扩展：
+  - 预览区支持多文件标签（保留各文本标签未保存草稿、关闭前二次确认、3D 复用单 WebGL 上下文）、标题展示相对父目录路径、双击正文进入编辑态、以及一键「定位到文件管理器」和「发送到画板」。
+  - Tail 面板（`LogViewer.vue`）支持锁定当前日志文件（不再跟随文件选择）、自动追底（上滚自动暂停并显示回底按钮）与关键词行过滤。
+  - 文件工具栏支持目录内即时筛选（非输入态按 `/` 聚焦）与工作区常用目录收藏（`preferences.workspace.favoritePaths`，在工作台路径栏和画板工具栏共享）。
+  - 队列面板（`QueueStatus.vue`）在工作台模式下提供右键直达「在新终端打开目录」「在独立文件标签打开」「在 Tail 锁定作业日志」，右侧队列标签显示运行/排队计数徽章并在活跃作业结束时给出一键提示。
+  - 工作台与无边画板支持「发送到画板」（文件管理器右键或预览顶栏触发，经 `App.vue` 切至画板并打开/复用对应窗口）。
 
 ### `POST /api/client-cache/heartbeat`
 

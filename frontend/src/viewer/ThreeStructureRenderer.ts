@@ -332,6 +332,7 @@ export class ThreeStructureRenderer {
 
   dispose() {
     for (const mesh of this.atomMeshes) this.disposeObject(mesh)
+    this.disposeObject(this.atomPointCloud)
     for (const mesh of this.selectionMeshes) this.disposeObject(mesh)
     this.disposeObject(this.selectionPointCloud)
     this.disposeObject(this.bondMesh)

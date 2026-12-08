@@ -46,6 +46,8 @@ class TokenAuthMiddleware:
         if scope["type"] == "http" and scope.get("method") == "OPTIONS":
             return False
         path = str(scope.get("path") or "")
+        if scope["type"] == "http" and scope.get("method") in {"GET", "HEAD"} and path == f"{self.api_prefix}/system/health":
+            return False
         return path == self.api_prefix or path.startswith(f"{self.api_prefix}/")
 
     def _valid_token(self, scope: Scope) -> tuple[bool, str | None]:

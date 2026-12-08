@@ -12,20 +12,43 @@
         v-for="tab in tabs"
         :key="tab.localId"
         class="terminal-tab"
-        :class="{ 'is-active': tab.localId === activeTabId, 'is-connected': tab.connected }"
+        :class="{
+          'is-active': tab.localId === activeTabId,
+          'is-connected': tab.connected,
+          'is-file-drop-target': dragHoverTabId === tab.localId
+        }"
         role="tab"
         tabindex="0"
         draggable="true"
         :aria-selected="tab.localId === activeTabId"
         :title="tab.cwd || tab.sessionId || ''"
         @click="activateTab(tab.localId)"
+        @auxclick.middle.prevent="closeTab(tab.localId)"
+        @contextmenu.prevent="openTabContextMenu(tab, $event)"
         @keydown.enter.prevent="activateTab(tab.localId)"
         @keydown.space.prevent="activateTab(tab.localId)"
         @dragstart="handleTabDragStart(tab.localId, $event)"
-        @dragover="handleTabDragOver($event)"
+        @dragover="handleTabDragOver(tab.localId, $event)"
+        @dragleave="handleTabDragLeave(tab.localId)"
         @drop="handleTabDrop(tab.localId, $event)"
       >
-        <span class="terminal-tab-label">{{ tabTitle(tab) }}</span>
+        <input
+          v-if="renamingTabId === tab.localId"
+          ref="renameInputRef"
+          v-model="renameDraft"
+          class="terminal-tab-rename-input"
+          type="text"
+          spellcheck="false"
+          @click.stop
+          @keydown.stop.enter.prevent="commitTabRename(tab)"
+          @keydown.stop.esc.prevent="cancelTabRename"
+          @blur="commitTabRename(tab)"
+        />
+        <span
+          v-else
+          class="terminal-tab-label"
+          @dblclick.stop="props.workspaceMode && startTabRename(tab)"
+        >{{ tabTitle(tab) }}</span>
         <span
           v-if="boundFileManagerLabel(tab)"
           class="terminal-tab-binding-label"
@@ -35,7 +58,7 @@
         </span>
         <span class="terminal-tab-actions" @click.stop>
           <el-dropdown
-            v-if="fileManagerOptions.length > 0"
+            v-if="!props.workspaceMode && fileManagerOptions.length > 0"
             trigger="click"
             placement="bottom"
             @command="handleTabBindCommand(tab, $event)"
@@ -64,7 +87,14 @@
               </el-dropdown-menu>
             </template>
           </el-dropdown>
-          <el-tooltip :content="syncModeLabel(tab.syncMode)" placement="top" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+          <el-tooltip
+            v-if="!props.workspaceMode"
+            :content="syncModeLabel(tab.syncMode)"
+            placement="top"
+            popper-class="chemssh-passive-tooltip"
+            :enterable="false"
+            :show-after="500"
+          >
             <button
               class="terminal-tab-icon terminal-tab-sync"
               :class="`is-${tab.syncMode}`"
@@ -262,12 +292,50 @@
         </div>
       </div>
     </Teleport>
+    <Teleport to="body">
+      <div
+        v-if="tabContextMenu.visible && tabContextMenu.tabId"
+        class="file-context-menu terminal-tab-context-menu"
+        :style="{ left: `${tabContextMenu.x}px`, top: `${tabContextMenu.y}px` }"
+        role="menu"
+        @click.stop
+        @contextmenu.prevent
+      >
+        <button class="context-menu-item" type="button" role="menuitem" @click="duplicateContextTab">
+          <el-icon><CopyDocument /></el-icon>
+          <span>{{ t('terminal.duplicateTab') }}</span>
+          <span />
+        </button>
+        <button class="context-menu-item" type="button" role="menuitem" @click="renameContextTab">
+          <el-icon><EditPen /></el-icon>
+          <span>{{ t('terminal.renameTab') }}</span>
+          <span />
+        </button>
+        <button
+          v-if="props.workspaceMode"
+          class="context-menu-item"
+          type="button"
+          role="menuitem"
+          @click="openContextTabInFileTab"
+        >
+          <el-icon><FolderOpened /></el-icon>
+          <span>{{ t('terminal.openDirInFileTab') }}</span>
+          <span />
+        </button>
+        <span class="context-menu-separator" role="separator" />
+        <button class="context-menu-item is-danger" type="button" role="menuitem" @click="closeContextTab">
+          <el-icon><Close /></el-icon>
+          <span>{{ t('terminal.close') }}</span>
+          <span />
+        </button>
+      </div>
+    </Teleport>
   </Teleport>
 </template>
 
 <script setup lang="ts">
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Ref } from 'vue'
-import { ArrowDown, Close, FullScreen, Link, MoreFilled, Plus, Search as SearchIcon, Setting } from '@element-plus/icons-vue'
+import { ArrowDown, Close, CopyDocument, EditPen, FolderOpened, FullScreen, Link, MoreFilled, Plus, Search as SearchIcon, Setting } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { BrowserClipboardProvider, ClipboardAddon, type ClipboardSelectionType } from '@xterm/addon-clipboard'
 import { FitAddon } from '@xterm/addon-fit'
@@ -285,6 +353,7 @@ import { formatFileDragTerminalInput, hasChemSSHFileDrag, readChemSSHFileDrag } 
 import { isPathInsideWorkspace, workspacePathOrRoot } from '../../api/workspaceScope'
 import { t } from '../../i18n'
 import { apiErrorMessage } from '../../api/apiMessages'
+import { isBackendOffline } from '../../api/backendHealth'
 import { ensureQueueJobsSnapshot, queueJobsSnapshot, queueSchedulerSnapshot, refreshQueueJobs } from '../../stores/queueJobs'
 import { runQueueAction, type QueueJobAction } from '../../api/queue'
 import type { CanvasFileManagerBindingTarget, CanvasTerminalTabBinding } from '../../types/canvasBoard'
@@ -321,6 +390,7 @@ type SearchMatch = {
 type TerminalTab = {
   localId: string
   sessionId: string | null
+  customTitle: string
   cwd: string
   syncMode: TerminalSyncMode
   connected: boolean
@@ -380,6 +450,7 @@ const props = defineProps<{
   layoutVersion?: number
   transferUploadHandler?: (path: string, files: File[]) => Promise<void>
   deferInit?: boolean
+  workspaceMode?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -387,6 +458,10 @@ const emit = defineEmits<{
   'bound-cwd-change': [managerId: string, path: string]
   'refresh-file-manager': [managerId: string | null, path: string]
   'binding-summary-change': [summary: CanvasTerminalTabBinding[]]
+  'tab-cwd-change': [tabId: string, path: string]
+  'tab-command-done': [tabId: string, path: string]
+  'active-tab-change': [tabId: string | null, cwd: string]
+  'open-file-tab': [path: string]
 }>()
 
 const tabs = ref<TerminalTab[]>([])
@@ -394,6 +469,17 @@ const activeTabId = ref<string | null>(null)
 const tabsRef = ref<HTMLElement | null>(null)
 const tabsOverflowing = ref(false)
 const terminalPanelRef = ref<HTMLElement | null>(null)
+const renamingTabId = ref<string | null>(null)
+const renameDraft = ref('')
+const renameInputRef = ref<HTMLInputElement[] | HTMLInputElement | null>(null)
+const dragHoverTabId = ref<string | null>(null)
+let dragHoverTimer: number | undefined
+const tabContextMenu = ref<{ visible: boolean; x: number; y: number; tabId: string | null }>({
+  visible: false,
+  x: 0,
+  y: 0,
+  tabId: null
+})
 
 const {
   TERMINAL_FONT_SIZE_MIN,
@@ -517,6 +603,8 @@ const { handleTransferRequest } = useTerminalTransfer()
 onMounted(async () => {
   window.addEventListener('resize', handleLayoutChange)
   window.addEventListener('chemssh:terminal-fit', handleLayoutChange)
+  window.addEventListener('click', closeTabContextMenu)
+  window.addEventListener('keydown', handleTabContextKeydown)
 
   // 查找搜索面板应该传送到的容器
   detectSearchPanelContainer()
@@ -532,16 +620,21 @@ onMounted(async () => {
   }
   measureTabsOverflow()
   queueSnapshotTimer = window.setInterval(() => {
+    if (isBackendOffline.value) return
     if (activeTab.value?.cwd) void ensureQueueJobsSnapshot()
   }, QUEUE_SNAPSHOT_REFRESH_MS)
 })
 
 onBeforeUnmount(() => {
   stopSearchPanelDrag()
+  clearDragHoverTimer()
+  closeTabContextMenu()
   if (queueSnapshotTimer) window.clearInterval(queueSnapshotTimer)
   queueSnapshotTimer = undefined
   window.removeEventListener('resize', handleLayoutChange)
   window.removeEventListener('chemssh:terminal-fit', handleLayoutChange)
+  window.removeEventListener('click', closeTabContextMenu)
+  window.removeEventListener('keydown', handleTabContextKeydown)
   tabsResizeObserver?.disconnect()
   tabsResizeObserver = null
   for (const tab of [...tabs.value]) {
@@ -554,7 +647,7 @@ onBeforeUnmount(() => {
 watch(
   () => props.currentFileManagerPath,
   path => {
-    if (!path) return
+    if (props.workspaceMode || !path) return
     for (const tab of tabs.value) {
       if (!tab.boundFileManagerId && isTabFollowingFileManager(tab) && tab.cwd !== path) sendTabSyncCwd(tab, path)
     }
@@ -569,7 +662,7 @@ watch(
 )
 
 watch(preferredCwd, cwd => {
-  if (!cwd || tabs.value.length > 0) return
+  if (props.deferInit || !cwd || tabs.value.length > 0) return
   void ensureInitialTab(cwd)
 })
 
@@ -593,6 +686,7 @@ watch(
 watch(activeTabId, () => {
   requestActiveTabFit()
   syncSearchWithActiveTab()
+  emit('active-tab-change', activeTab.value?.localId ?? null, activeTab.value?.cwd ?? '')
   emitTerminalBindingSummary()
 })
 
@@ -645,13 +739,26 @@ watch(
   }
 )
 
-function createEmptyTab(cwd?: string): TerminalTab {
+function allocateTabId(preferredId?: string) {
+  if (preferredId && !tabs.value.some(tab => tab.localId === preferredId)) {
+    const match = /^terminal_tab_(\d+)$/.exec(preferredId)
+    if (match) tabSerial = Math.max(tabSerial, Number(match[1]))
+    return preferredId
+  }
   tabSerial += 1
+  while (tabs.value.some(tab => tab.localId === `terminal_tab_${tabSerial}`)) {
+    tabSerial += 1
+  }
+  return `terminal_tab_${tabSerial}`
+}
+
+function createEmptyTab(cwd?: string, preferredId?: string): TerminalTab {
   return {
-    localId: `terminal_tab_${tabSerial}`,
+    localId: allocateTabId(preferredId),
     sessionId: null,
-    cwd: usableWorkspacePath(cwd ?? preferredCwd.value),
-    syncMode: 'off',
+    customTitle: '',
+    cwd: usableWorkspacePath(cwd ?? (props.workspaceMode ? (activeTab.value?.cwd || preferredCwd.value) : preferredCwd.value)),
+    syncMode: props.workspaceMode ? 'bidirectional' : 'off',
     connected: false,
     interactiveReady: false,
     awaitingVisibleShellOutput: false,
@@ -713,10 +820,11 @@ function normalizeInitialBindings() {
 }
 
 async function createTab(cwd?: string, binding?: CanvasTerminalTabBinding) {
-  const tab = reactive(createEmptyTab(cwd))
+  const tab = reactive(createEmptyTab(cwd, binding?.tabId))
   if (binding) {
     tab.syncMode = binding.syncMode
     tab.boundFileManagerId = binding.boundFileManagerId
+    if (typeof binding.customTitle === 'string') tab.customTitle = binding.customTitle.trim()
     if (binding.cwd) tab.cwd = usableWorkspacePath(binding.cwd)
   }
   tabs.value.push(tab)
@@ -888,34 +996,71 @@ function handleTerminalClipboardKey(term: Terminal, event: KeyboardEvent): boole
   return true
 }
 
+function clearDragHoverTimer() {
+  if (dragHoverTimer) window.clearTimeout(dragHoverTimer)
+  dragHoverTimer = undefined
+  dragHoverTabId.value = null
+}
+
 function handleTabDragStart(tabId: string, event: DragEvent) {
   if (!event.dataTransfer) return
   event.dataTransfer.effectAllowed = 'move'
   event.dataTransfer.setData(TERMINAL_TAB_DRAG_MIME, tabId)
 }
 
-function handleTabDragOver(event: DragEvent) {
+function handleTabDragOver(targetTabId: string, event: DragEvent) {
   const types = Array.from(event.dataTransfer?.types ?? [])
-  if (!types.includes(TERMINAL_TAB_DRAG_MIME)) return
+  if (types.includes(TERMINAL_TAB_DRAG_MIME)) {
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    return
+  }
+  if (!hasChemSSHFileDrag(event)) return
   event.preventDefault()
-  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+  if (dragHoverTabId.value !== targetTabId) {
+    clearDragHoverTimer()
+    dragHoverTabId.value = targetTabId
+    if (targetTabId !== activeTabId.value) {
+      dragHoverTimer = window.setTimeout(() => {
+        if (dragHoverTabId.value === targetTabId) activateTab(targetTabId)
+      }, 350)
+    }
+  }
+}
+
+function handleTabDragLeave(targetTabId: string) {
+  if (dragHoverTabId.value === targetTabId) clearDragHoverTimer()
 }
 
 function handleTabDrop(targetTabId: string, event: DragEvent) {
+  clearDragHoverTimer()
   const sourceTabId = event.dataTransfer?.getData(TERMINAL_TAB_DRAG_MIME)
-  if (!sourceTabId || sourceTabId === targetTabId) return
+  if (sourceTabId) {
+    if (sourceTabId === targetTabId) return
+    event.preventDefault()
+    const fromIndex = tabs.value.findIndex(tab => tab.localId === sourceTabId)
+    const toIndex = tabs.value.findIndex(tab => tab.localId === targetTabId)
+    if (fromIndex < 0 || toIndex < 0) return
+    const next = [...tabs.value]
+    const [moved] = next.splice(fromIndex, 1)
+    next.splice(toIndex, 0, moved)
+    tabs.value = next
+    emitTerminalBindingSummary()
+    void nextTick(() => {
+      measureTabsOverflow()
+      requestActiveTabFit()
+    })
+    return
+  }
+  const payload = readChemSSHFileDrag(event.dataTransfer)
+  if (!payload || payload.paths.length === 0) return
   event.preventDefault()
-  const fromIndex = tabs.value.findIndex(tab => tab.localId === sourceTabId)
-  const toIndex = tabs.value.findIndex(tab => tab.localId === targetTabId)
-  if (fromIndex < 0 || toIndex < 0) return
-  const next = [...tabs.value]
-  const [moved] = next.splice(fromIndex, 1)
-  next.splice(toIndex, 0, moved)
-  tabs.value = next
-  void nextTick(() => {
-    measureTabsOverflow()
-    requestActiveTabFit()
-  })
+  const targetTab = tabs.value.find(tab => tab.localId === targetTabId)
+  if (!targetTab) return
+  activateTab(targetTab.localId)
+  sendTabSocketMessage(targetTab, { type: 'input', data: formatFileDragTerminalInput(payload.paths) })
+  targetTab.terminal?.focus()
 }
 
 function setTerminalHost(tabId: string, el: unknown) {
@@ -1387,6 +1532,7 @@ function emitTerminalBindingSummary() {
   emit('binding-summary-change', tabs.value.map(tab => ({
     tabId: tab.localId,
     title: tabTitle(tab),
+    ...(tab.customTitle ? { customTitle: tab.customTitle } : {}),
     cwd: tab.cwd,
     syncMode: tab.syncMode,
     boundFileManagerId: tab.boundFileManagerId,
@@ -1402,6 +1548,10 @@ function applyTabCwd(tab: TerminalTab, path: string) {
   if (!path) return
   tab.cwd = path
   emitTerminalBindingSummary()
+  if (props.workspaceMode) {
+    if (isUsableWorkspacePath(path)) emit('tab-cwd-change', tab.localId, path)
+    return
+  }
   if (tab.syncMode !== 'bidirectional') return
   if (path === fileManagerPathForTab(tab)) return
   emitTabCwdChange(tab, path)
@@ -1409,7 +1559,13 @@ function applyTabCwd(tab: TerminalTab, path: string) {
 }
 
 function handleTabCommandDone(tab: TerminalTab, path: string) {
-  if (!refreshFileManagerAfterCommand.value || !isTabFollowingFileManager(tab)) return
+  if (!refreshFileManagerAfterCommand.value) return
+  if (props.workspaceMode) {
+    const refreshPath = usableWorkspacePath(path || tab.cwd)
+    if (isUsableWorkspacePath(refreshPath)) emit('tab-command-done', tab.localId, refreshPath)
+    return
+  }
+  if (!isTabFollowingFileManager(tab)) return
   const managerPath = fileManagerPathForTab(tab)
   const refreshPath = tab.syncMode === 'bidirectional'
     ? usableWorkspacePath(path || tab.cwd || managerPath)
@@ -1726,8 +1882,116 @@ function fitTabTerminal(tab: TerminalTab) {
 }
 
 function tabTitle(tab: TerminalTab) {
+  if (tab.customTitle) return tab.customTitle
   return pathBaseName(tab.cwd) || tab.sessionId || `Term ${tabs.value.findIndex(item => item.localId === tab.localId) + 1}`
 }
+
+function startTabRename(tab: TerminalTab) {
+  renamingTabId.value = tab.localId
+  renameDraft.value = tab.customTitle || tabTitle(tab)
+  void nextTick(() => {
+    const raw = renameInputRef.value
+    const input = Array.isArray(raw) ? raw[0] : raw
+    input?.focus()
+    input?.select()
+  })
+}
+
+function commitTabRename(tab: TerminalTab) {
+  if (renamingTabId.value !== tab.localId) return
+  const trimmed = renameDraft.value.trim()
+  const autoTitle = pathBaseName(tab.cwd)
+  tab.customTitle = trimmed && trimmed !== autoTitle ? trimmed : ''
+  renamingTabId.value = null
+  renameDraft.value = ''
+  emitTerminalBindingSummary()
+}
+
+function cancelTabRename() {
+  renamingTabId.value = null
+  renameDraft.value = ''
+}
+
+function openTabContextMenu(tab: TerminalTab, event: MouseEvent) {
+  const menuWidth = 196
+  const menuHeight = 160
+  const x = Math.min(Math.max(8, event.clientX), Math.max(8, window.innerWidth - menuWidth - 8))
+  const y = Math.min(Math.max(8, event.clientY), Math.max(8, window.innerHeight - menuHeight - 8))
+  tabContextMenu.value = { visible: true, x, y, tabId: tab.localId }
+}
+
+function closeTabContextMenu() {
+  if (!tabContextMenu.value.visible) return
+  tabContextMenu.value = { visible: false, x: 0, y: 0, tabId: null }
+}
+
+function handleTabContextKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') closeTabContextMenu()
+}
+
+function duplicateContextTab() {
+  const tabId = tabContextMenu.value.tabId
+  closeTabContextMenu()
+  if (tabId) void duplicateTab(tabId)
+}
+
+function renameContextTab() {
+  const tabId = tabContextMenu.value.tabId
+  closeTabContextMenu()
+  const tab = tabs.value.find(item => item.localId === tabId)
+  if (tab) startTabRename(tab)
+}
+
+function openContextTabInFileTab() {
+  const tabId = tabContextMenu.value.tabId
+  closeTabContextMenu()
+  const tab = tabs.value.find(item => item.localId === tabId)
+  if (tab?.cwd) emit('open-file-tab', tab.cwd)
+}
+
+function closeContextTab() {
+  const tabId = tabContextMenu.value.tabId
+  closeTabContextMenu()
+  if (tabId) void closeTab(tabId)
+}
+
+async function duplicateTab(tabId: string) {
+  const tab = tabs.value.find(item => item.localId === tabId)
+  await createTab(tab?.cwd || preferredCwd.value)
+}
+
+function syncTabCwd(tabId: string, path: string): boolean {
+  const tab = tabs.value.find(item => item.localId === tabId)
+  if (!tab || !isUsableWorkspacePath(path)) return false
+  if (tab.historyState.altScreen) return false
+  if (normalizeDirectoryPath(tab.cwd) === normalizeDirectoryPath(path)) return true
+  sendTabSyncCwd(tab, path)
+  return true
+}
+
+function activateTabByIndex(index: number) {
+  const target = tabs.value[index]
+  if (!target) return
+  activateTab(target.localId)
+  target.terminal?.focus()
+}
+
+function getTabCwd(tabId: string) {
+  return tabs.value.find(item => item.localId === tabId)?.cwd ?? ''
+}
+
+function isTabInAltScreen(tabId: string) {
+  return tabs.value.find(item => item.localId === tabId)?.historyState.altScreen === true
+}
+
+defineExpose({
+  syncTabCwd,
+  activateTabByIndex,
+  duplicateTab,
+  getTabCwd,
+  isTabInAltScreen,
+  createTab
+})
 
 function pathBaseName(path: string) {
   const normalized = path.trim().replace(/[\\/]+$/, '')

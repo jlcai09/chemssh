@@ -124,6 +124,14 @@ async def _terminal_reader(
                     await _send_bytes(websocket, send_lock, data.encode("utf-8"))
                 else:
                     await _send_json(websocket, send_lock, {"type": "output", "data": data})
+        while True:
+            data = await asyncio.to_thread(session.read, 16384)
+            if not data:
+                break
+            if binary_mode:
+                await _send_bytes(websocket, send_lock, data.encode("utf-8"))
+            else:
+                await _send_json(websocket, send_lock, {"type": "output", "data": data})
         await _send_json(websocket, send_lock, {"type": "exit", "code": session.provider.exit_code()})
     except asyncio.CancelledError:
         raise

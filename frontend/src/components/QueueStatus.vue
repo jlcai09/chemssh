@@ -60,7 +60,7 @@
                 :controls="false"
               />
             </label>
-            <el-button size="small" text @click="refresh">{{ t('queue.refreshNow') }}</el-button>
+            <el-button size="small" text @click="refresh()">{{ t('queue.refreshNow') }}</el-button>
           </div>
         </el-popover>
         <el-popover trigger="click" placement="bottom-end" :width="260" popper-class="queue-settings-popper">
@@ -121,6 +121,21 @@
         @click.stop
         @contextmenu.prevent
       >
+        <template v-if="singleContextJob?.workdir">
+          <button class="context-menu-item" type="button" role="menuitem" @click="openContextWorkdir">
+            <span>{{ t('queue.openWorkdir') }}</span>
+          </button>
+          <button v-if="props.workspaceActions" class="context-menu-item" type="button" role="menuitem" @click="openContextWorkdirTerminal">
+            <span>{{ t('queue.openInNewTerminal') }}</span>
+          </button>
+          <button v-if="props.workspaceActions" class="context-menu-item" type="button" role="menuitem" @click="openContextWorkdirFileTab">
+            <span>{{ t('queue.openInNewFileTab') }}</span>
+          </button>
+          <button v-if="props.workspaceActions" class="context-menu-item" type="button" role="menuitem" @click="tailContextJobLog">
+            <span>{{ t('queue.tailJobLog') }}</span>
+          </button>
+          <span class="context-menu-separator" role="separator" />
+        </template>
         <button class="context-menu-item" type="button" role="menuitem" @click="confirmQueueAction('hold')">
           <span>{{ actionLabels.hold }}</span>
         </button>
@@ -150,6 +165,8 @@ import {
   type QueueVaspStat
 } from '../api/queue'
 import { apiErrorMessage, localizeBackendMessage } from '../api/apiMessages'
+import { isBackendOffline } from '../api/backendHealth'
+import { isBackendOfflineError } from '../api/http'
 import { getClientPreferences, saveClientPreferencesPatch } from '../api/clientPreferences'
 import { publishQueueJobs } from '../stores/queueJobs'
 import { t } from '../i18n'
@@ -160,16 +177,21 @@ const props = withDefaults(
     compact?: boolean
     initialInterval?: number
     workspaceRoot?: string | null
+    workspaceActions?: boolean
   }>(),
   {
     compact: false,
     initialInterval: 60,
-    workspaceRoot: null
+    workspaceRoot: null,
+    workspaceActions: false
   }
 )
 
 const emit = defineEmits<{
   'open-workdir': [path: string, job: QueueItem]
+  'open-workdir-terminal': [path: string, job: QueueItem]
+  'open-workdir-file-tab': [path: string, job: QueueItem]
+  'tail-job-log': [job: QueueItem]
 }>()
 
 type QueueContextMenuState = {
@@ -251,7 +273,7 @@ const filteredJobs = computed(() => {
   })
 })
 
-async function refresh() {
+async function refresh(options: { background?: boolean } = {}) {
   loading.value = true
   try {
     response.value = await listQueue({ currentUserOnly: currentUserFilterEnabled.value })
@@ -259,6 +281,7 @@ async function refresh() {
     syncSelectionWithVisibleJobs()
     if (queueMode.value === 'vasp') void loadVaspStats()
   } catch (error) {
+    if (options.background && isBackendOfflineError(error)) return
     ElMessage.error(apiErrorMessage(error, 'queue.refreshFailed'))
   } finally {
     loading.value = false
@@ -350,16 +373,43 @@ function syncSelectionWithVisibleJobs() {
     null
 }
 
+const singleContextJob = computed(() => (contextMenu.value.jobs.length === 1 ? contextMenu.value.jobs[0] : null))
+
 function openQueueContextMenu(job: QueueItem, event: MouseEvent) {
   event.stopPropagation()
   const selectedIds = new Set(selectedJobs.value.map(item => item.job_id))
   const targets = selectedIds.has(job.job_id) ? selectedJobs.value : [job]
+  const menuHeight = targets.length === 1 && targets[0]?.workdir && props.workspaceActions ? 260 : 160
   contextMenu.value = {
     visible: true,
-    x: clamp(event.clientX, 8, window.innerWidth - 190 - 8),
-    y: clamp(event.clientY, 8, window.innerHeight - 126 - 8),
+    x: clamp(event.clientX, 8, window.innerWidth - 210 - 8),
+    y: clamp(event.clientY, 8, window.innerHeight - menuHeight - 8),
     jobs: targets
   }
+}
+
+function openContextWorkdir() {
+  const job = singleContextJob.value
+  closeContextMenu()
+  if (job?.workdir) emit('open-workdir', job.workdir, job)
+}
+
+function openContextWorkdirTerminal() {
+  const job = singleContextJob.value
+  closeContextMenu()
+  if (job?.workdir) emit('open-workdir-terminal', job.workdir, job)
+}
+
+function openContextWorkdirFileTab() {
+  const job = singleContextJob.value
+  closeContextMenu()
+  if (job?.workdir) emit('open-workdir-file-tab', job.workdir, job)
+}
+
+function tailContextJobLog() {
+  const job = singleContextJob.value
+  closeContextMenu()
+  if (job) emit('tail-job-log', job)
 }
 
 function closeContextMenu() {
@@ -434,7 +484,10 @@ function openJobWorkdir(job: QueueItem) {
 function schedule() {
   if (timer) window.clearInterval(timer)
   if (!autoRefresh.value) return
-  timer = window.setInterval(refresh, refreshSeconds.value * 1000)
+  timer = window.setInterval(() => {
+    if (isBackendOffline.value) return
+    void refresh({ background: true })
+  }, refreshSeconds.value * 1000)
 }
 
 onMounted(() => {

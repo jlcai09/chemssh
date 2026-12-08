@@ -7,6 +7,7 @@ from fastapi import Depends, Header
 
 from backend.app.core.config import Settings, get_settings
 from backend.app.core.errors import AppError
+from backend.app.providers.scheduler import resolve_scheduler_type
 from backend.app.providers.scheduler.base import SchedulerProvider
 from backend.app.providers.scheduler.pbs import PbsProvider
 from backend.app.providers.scheduler.slurm import SlurmProvider
@@ -74,7 +75,7 @@ def get_client_cache_service(settings: Settings = Depends(get_settings_dependenc
 
 
 def get_scheduler_provider(settings: Settings = Depends(get_settings_dependency)) -> SchedulerProvider:
-    if settings.scheduler.type == "pbs":
+    if resolve_scheduler_type(settings.scheduler.type) == "pbs":
         return PbsProvider()
     return SlurmProvider()
 

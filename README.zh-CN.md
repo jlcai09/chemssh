@@ -106,7 +106,7 @@ workspace:
 server:
   host: 127.0.0.1              # 监听地址；保持 127.0.0.1 仅本机/SSH 隧道可访问，暴露到公网前请改用可信地址并启用 token
   port: 8888                   # HTTP 与 WebSocket 服务端口
-  idle_shutdown_seconds: 10800 # 无活动 3 小时后自动关闭服务；0 表示永不自动关闭
+  idle_shutdown_seconds: 21600 # 无活动 6 小时后自动关闭服务；0 表示永不自动关闭
 
 workspace:
   root: ~/                     # 工作区根目录；~ 展开为后端运行用户的 home。所有文件读写/上传/下载/预览/终端/作业提交都被限制在此目录内（可用 CHEMSSH_WORKSPACE 或 --workspace-root 覆盖）
@@ -115,8 +115,7 @@ workspace:
   max_read_size_mb: 5          # 预览/读取时允许加载的最大文件体积（MB），超过需用户确认
 
 scheduler:
-  type: slurm                  # 作业调度系统类型：slurm 或 pbs
-  refresh_interval: 10         # 队列状态轮询刷新间隔（秒）
+  type: auto                   # 作业调度系统类型：auto（自动探测 slurm/pbs，并优先 slurm）、slurm 或 pbs
 
 viewer:
   max_file_size_mb: 50         # 可在结构预览器中打开的文件大小上限（MB）

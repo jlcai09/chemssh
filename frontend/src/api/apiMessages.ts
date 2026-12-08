@@ -66,6 +66,7 @@ const MESSAGE_PATTERNS: MessagePattern[] = [
 ]
 
 const ERROR_CODE_KEYS: Partial<Record<string, MessageKey>> = {
+  BACKEND_OFFLINE: 'service.stoppedMessage',
   SQUEUE_TIMEOUT: 'api.commandTimedOut',
   QSTAT_TIMEOUT: 'api.commandTimedOut'
 }

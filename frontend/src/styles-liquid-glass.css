@@ -125,9 +125,9 @@
   --space-6: 24px;
 
   /* 动效（统一引用，消除散落魔法值） */
-  --dur-fast: var(--transition-fast);
-  --dur-base: var(--transition-base);
-  --dur-slow: var(--transition-slow);
+  --dur-fast: 0.12s;
+  --dur-base: 0.16s;
+  --dur-slow: 0.22s;
   --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
   --ease-emphasized: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
@@ -1039,11 +1039,22 @@ button {
   overflow: hidden;
 }
 
+.context-menu-item.has-submenu {
+  overflow: visible;
+}
+
+.context-menu-item.has-submenu:hover,
+.context-menu-item.has-submenu:focus-within {
+  z-index: 2;
+}
+
 .el-dropdown-menu__item::before,
 .context-menu-item::before {
   content: '';
   position: absolute;
   inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
   background: linear-gradient(90deg,
     rgba(23, 107, 135, 0.08) 0%,
     rgba(22, 138, 69, 0.06) 100%);
@@ -1176,7 +1187,7 @@ button {
               0 1px 3px rgba(15, 23, 42, 0.04),
               inset 0 1px 0 rgba(255, 255, 255, 0.95),
               inset 0 -1px 0 rgba(15, 23, 42, 0.03) !important;
-  transition: all var(--transition-base);
+  transition: border-color var(--transition-fast), background-color var(--transition-fast), box-shadow var(--transition-fast);
 }
 
 .el-input__wrapper:hover,
@@ -1193,13 +1204,10 @@ button {
 .el-input__wrapper.is-focus,
 .el-textarea__inner:focus,
 .el-select__wrapper.is-focused {
-  background: rgba(255, 255, 255, 0.9) !important;
+  background: rgba(255, 255, 255, 0.94) !important;
   border-color: var(--accent) !important;
-  border-width: 2px !important;
-  box-shadow: 0 4px 16px rgba(23, 107, 135, 0.2),
-              0 2px 6px rgba(23, 107, 135, 0.12),
-              inset 0 1px 0 rgba(255, 255, 255, 1),
-              var(--ring) !important;
+  box-shadow: inset 0 0 0 0.5px var(--accent),
+              0 0 0 2px rgba(23, 107, 135, 0.16) !important;
 }
 
 /* ── Liquid Glass: el-input-group append/prepend ── */

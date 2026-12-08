@@ -126,12 +126,23 @@ class IdleShutdownManager:
 
 
 class IdleShutdownMiddleware:
-    def __init__(self, app: ASGIApp, *, manager: IdleShutdownManager) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        manager: IdleShutdownManager,
+        ignored_paths: tuple[str, ...] = ("/api/system/health",),
+    ) -> None:
         self.app = app
         self.manager = manager
+        self.ignored_paths = frozenset(ignored_paths)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] not in {"http", "websocket"} or not self.manager.enabled:
+        if (
+            scope["type"] not in {"http", "websocket"}
+            or not self.manager.enabled
+            or str(scope.get("path") or "") in self.ignored_paths
+        ):
             await self.app(scope, receive, send)
             return
 

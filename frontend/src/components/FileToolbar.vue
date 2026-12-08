@@ -49,6 +49,25 @@
       />
     </el-tooltip>
 
+    <div v-if="filterEnabled" class="toolbar-filter-wrap" :class="{ 'is-open': filterOpen || Boolean(filterQuery) }">
+      <el-tooltip v-if="!filterOpen && !filterQuery" :content="t('toolbar.filterFiles')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+        <el-button :icon="Search" circle @click="openFilter" />
+      </el-tooltip>
+      <el-input
+        v-else
+        ref="filterInputRef"
+        :model-value="filterQuery"
+        class="toolbar-filter-input"
+        size="small"
+        clearable
+        :prefix-icon="Search"
+        :placeholder="t('toolbar.filterPlaceholder')"
+        @update:model-value="(value: string | number) => emit('update:filterQuery', String(value ?? ''))"
+        @keydown.esc.stop.prevent="clearAndCloseFilter"
+        @blur="handleFilterBlur"
+      />
+    </div>
+
     <div class="toolbar-spacer" />
 
     <div class="toolbar-menu">
@@ -89,8 +108,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { Back, CaretBottom, Delete, DocumentAdd, Download, Edit, FolderAdd, FolderOpened, Hide, Plus, Refresh, Upload, View } from '@element-plus/icons-vue'
+import { computed, nextTick, ref } from 'vue'
+import { Back, CaretBottom, Delete, DocumentAdd, Download, Edit, FolderAdd, FolderOpened, Hide, Plus, Refresh, Search, Upload, View } from '@element-plus/icons-vue'
 import type { FileItem } from '../api/files'
 import { t } from '../i18n'
 
@@ -105,11 +124,15 @@ const props = withDefaults(
     canGoBack: boolean
     historyEntries?: DirectoryHistoryEntry[]
     showHiddenFiles?: boolean
+    filterQuery?: string
+    filterEnabled?: boolean
   }>(),
   {
     selectedItems: () => [],
     historyEntries: () => [],
-    showHiddenFiles: false
+    showHiddenFiles: false,
+    filterQuery: '',
+    filterEnabled: false
   }
 )
 
@@ -124,11 +147,37 @@ const emit = defineEmits<{
   rename: []
   delete: []
   'update:showHiddenFiles': [value: boolean]
+  'update:filterQuery': [value: string]
 }>()
 
 const fileInput = ref<HTMLInputElement | null>(null)
 const folderInput = ref<HTMLInputElement | null>(null)
+const filterInputRef = ref<{ focus: () => void; select: () => void } | null>(null)
+const filterOpen = ref(false)
 const selectedCount = computed(() => props.selectedItems.length)
+
+function openFilter() {
+  filterOpen.value = true
+  void nextTick(() => {
+    filterInputRef.value?.focus()
+    filterInputRef.value?.select()
+  })
+}
+
+function clearAndCloseFilter() {
+  emit('update:filterQuery', '')
+  filterOpen.value = false
+}
+
+function handleFilterBlur() {
+  if (!props.filterQuery.trim()) {
+    filterOpen.value = false
+  }
+}
+
+defineExpose({
+  focusFilter: openFilter
+})
 
 function pickFile() {
   fileInput.value?.click()

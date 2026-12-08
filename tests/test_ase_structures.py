@@ -37,7 +37,6 @@ def _find_outcar_fixture(name: str) -> Path | None:
 def make_client(
     root: Path,
     *,
-    max_points_json: int = 200_000,
     max_file_size_mb: int = 50,
     max_atoms: int = 200_000,
     debug: bool = False,
@@ -45,7 +44,7 @@ def make_client(
     settings = Settings(
         server=ServerConfig(debug=debug),
         workspace=WorkspaceConfig(root=root),
-        viewer=ViewerConfig(max_file_size_mb=max_file_size_mb, ase=AseViewerConfig(max_points_json=max_points_json, max_atoms=max_atoms)),
+        viewer=ViewerConfig(max_file_size_mb=max_file_size_mb, ase=AseViewerConfig(max_atoms=max_atoms)),
     )
     return TestClient(create_app(settings))
 
@@ -67,10 +66,10 @@ def _write_selective_poscar(path: Path) -> None:
     )
 
 
-def make_compressed_client(root: Path, *, max_points_json: int = 1) -> TestClient:
+def make_compressed_client(root: Path) -> TestClient:
     settings = Settings(
         workspace=WorkspaceConfig(root=root),
-        viewer=ViewerConfig(ase=AseViewerConfig(max_points_json=max_points_json)),
+        viewer=ViewerConfig(ase=AseViewerConfig()),
         compression=CompressionConfig(brotli=BrotliConfig(enabled=True, level=1)),
     )
     return TestClient(create_app(settings))
@@ -1598,7 +1597,7 @@ def test_ase_generic_preview_reuses_loaded_frames_for_frame_reads(tmp_path: Path
 
 
 def test_brotli_compresses_ase_json_and_binary_but_not_zip(tmp_path: Path) -> None:
-    client = make_compressed_client(tmp_path, max_points_json=200_000)
+    client = make_compressed_client(tmp_path)
     sample = tmp_path / "movie.xyz"
     sample.write_text(
         "1\nframe 0\nH 0 0 0\n"

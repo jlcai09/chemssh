@@ -31,10 +31,19 @@ export interface CanvasFileManagerBindingTarget {
 export interface CanvasTerminalTabBinding {
   tabId: string
   title: string
+  customTitle?: string
   cwd: string
   syncMode: 'off' | 'follow' | 'bidirectional'
   boundFileManagerId: string | null
   active: boolean
+  filePanePath?: string
+  filePaneLinked?: boolean
+}
+
+export interface WorkspaceFileTabPreference {
+  id: string
+  path: string
+  title?: string
 }
 
 export type PreviewAutoOpenSource = 'file-manager' | 'active-terminal' | 'terminal'
@@ -90,6 +99,9 @@ export interface ClientPreferences {
     currentPath?: string
     showHiddenFiles?: boolean
     activeWorkPanelId?: string
+    pinnedFileTabs?: WorkspaceFileTabPreference[]
+    activeFileTabId?: string | null
+    favoritePaths?: string[]
   }
   preview?: {
     autoOpen?: PreviewAutoOpenPreferences

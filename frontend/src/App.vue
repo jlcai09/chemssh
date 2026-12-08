@@ -1,34 +1,52 @@
 <template>
   <el-config-provider :locale="elementLocale">
     <div class="app-shell">
-      <header class="topbar">
-        <div class="brand-block">
-          <img class="brand-mark" :src="chemsshIcon" alt="ChemSSH" />
-          <div>
-            <h1>{{ appTitle }}</h1>
-            <p>{{ subtitle }}</p>
+      <div class="app-chrome">
+        <header class="topbar">
+          <div class="brand-block">
+            <img class="brand-mark" :src="chemsshIcon" alt="ChemSSH" />
+            <div>
+              <h1>{{ appTitle }}</h1>
+              <p :class="{ 'is-offline': isBackendOffline }">{{ subtitle }}</p>
+            </div>
+          </div>
+          <div class="topbar-actions">
+            <div class="language-toggle" :aria-label="t('language.switch')" role="group">
+              <button
+                type="button"
+                :class="{ 'is-active': locale === 'zh' }"
+                @click="setLocale('zh')"
+              >
+                {{ t('language.zh') }}
+              </button>
+              <button
+                type="button"
+                :class="{ 'is-active': locale === 'en' }"
+                @click="setLocale('en')"
+              >
+                EN
+              </button>
+            </div>
+            <el-segmented v-model="activeView" :options="navOptions" />
+          </div>
+        </header>
+
+        <div v-if="isBackendOffline" class="service-offline-banner" role="alert" aria-live="assertive">
+          <div class="service-offline-copy">
+            <span class="service-offline-dot" aria-hidden="true" />
+            <strong>{{ t('service.stoppedMessage') }}</strong>
+            <span class="service-offline-hint">{{ t('service.stoppedHint') }}</span>
+          </div>
+          <div class="service-offline-actions">
+            <el-button size="small" type="danger" plain :loading="checkingBackendHealth" @click="recheckBackend">
+              {{ checkingBackendHealth ? t('service.checking') : t('service.recheck') }}
+            </el-button>
+            <el-button size="small" @click="reloadPage">
+              {{ t('service.reload') }}
+            </el-button>
           </div>
         </div>
-        <div class="topbar-actions">
-          <div class="language-toggle" :aria-label="t('language.switch')" role="group">
-            <button
-              type="button"
-              :class="{ 'is-active': locale === 'zh' }"
-              @click="setLocale('zh')"
-            >
-              {{ t('language.zh') }}
-            </button>
-            <button
-              type="button"
-              :class="{ 'is-active': locale === 'en' }"
-              @click="setLocale('en')"
-            >
-              EN
-            </button>
-          </div>
-          <el-segmented v-model="activeView" :options="navOptions" />
-        </div>
-      </header>
+      </div>
 
       <main class="app-main">
         <component
@@ -37,12 +55,14 @@
           :key="asyncViewReloadKeys.workspace"
           v-show="activeView === 'workspace'"
           :open-path-request="workspacePathRequest"
+          @send-to-canvas="openInCanvas"
         />
         <component
           :is="CanvasBoardView"
           v-if="mountedViews.board"
           :key="asyncViewReloadKeys.board"
           v-show="activeView === 'board'"
+          :open-request="canvasOpenRequest"
           @open-workdir="openWorkspacePath"
         />
         <component
@@ -63,6 +83,14 @@ import { ElMessage } from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import en from 'element-plus/es/locale/lang/en'
 import { getSystemInfo } from './api/system'
+import { isBackendOfflineError } from './api/http'
+import {
+  checkingBackendHealth,
+  isBackendOffline,
+  probeBackendHealth,
+  startBackendHealthMonitor,
+  stopBackendHealthMonitor
+} from './api/backendHealth'
 import { loadLauncherBridgeCapabilities, pollLauncherOpenSyncEvents, type LauncherBridgeSyncEvent } from './api/launcherBridge'
 import { initializeClientSession } from './api/clientSession'
 import {
@@ -163,6 +191,14 @@ const asyncViewReloadKeys = ref<Record<ActiveView, number>>({
 })
 const workspacePathRequest = ref<{ path: string; id: number } | null>(null)
 let workspacePathRequestId = 0
+const canvasOpenRequest = ref<{
+  id: number
+  kind: 'file-manager' | 'preview'
+  path: string
+  previewType?: string | null
+  format?: string | null
+} | null>(null)
+let canvasOpenRequestId = 0
 
 const WorkspaceView = computed(() => {
   asyncViewReloadKeys.value.workspace
@@ -208,11 +244,12 @@ const appTitle = computed(() => {
 })
 
 const subtitle = computed(() => {
+  if (isBackendOffline.value) return t('service.stoppedBadge')
   if (!systemInfo.value) return t('app.connecting')
   return `${systemInfo.value.username}@${systemInfo.value.hostname} · ${systemInfo.value.scheduler}`
 })
 
-onMounted(async () => {
+async function initializeApp() {
   try {
     const info = await getSystemInfo()
     configureClientPreferencesScope(createWorkspaceScope(info))
@@ -222,11 +259,36 @@ onMounted(async () => {
     preferencesStore.syncFromClientPreferences()
     await startLauncherSyncPolling()
   } catch (error) {
+    if (isBackendOfflineError(error)) return
     ElMessage.error(error instanceof Error ? error.message : t('app.systemInfoLoadFailed'))
   }
+}
+
+async function recheckBackend() {
+  const alive = await probeBackendHealth({ showChecking: true })
+  if (!alive) {
+    ElMessage.warning(t('service.stillStopped'))
+  }
+}
+
+function reloadPage() {
+  window.location.reload()
+}
+
+onMounted(async () => {
+  startBackendHealthMonitor({
+    onRecovered: () => {
+      ElMessage.success(t('service.reconnected'))
+      if (!systemInfo.value) {
+        void initializeApp()
+      }
+    }
+  })
+  await initializeApp()
 })
 
 onBeforeUnmount(() => {
+  stopBackendHealthMonitor()
   stopLauncherSyncTimer()
   if (launcherVisibilityHandler) {
     document.removeEventListener('visibilitychange', launcherVisibilityHandler)
@@ -308,6 +370,18 @@ function handleLauncherSyncEvents(events: LauncherBridgeSyncEvent[]) {
 function openWorkspacePath(path: string) {
   workspacePathRequest.value = { path, id: (workspacePathRequestId += 1) }
   activeView.value = 'workspace'
+}
+
+function openInCanvas(payload: {
+  kind: 'file-manager' | 'preview'
+  path: string
+  previewType?: string | null
+  format?: string | null
+}) {
+  if (!payload.path) return
+  canvasOpenRequest.value = { ...payload, id: (canvasOpenRequestId += 1) }
+  mountedViews.value.board = true
+  activeView.value = 'board'
 }
 
 watch(

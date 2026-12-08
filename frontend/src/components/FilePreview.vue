@@ -1,5 +1,35 @@
 <template>
   <div class="file-preview">
+    <div class="preview-chrome">
+    <div v-if="previewTabs.length > 0" class="preview-tabbar" role="tablist" :aria-label="t('preview.tabsLabel')">
+      <div
+        v-for="tab in previewTabs"
+        :key="tab.id"
+        class="preview-tab"
+        :class="{ 'is-active': tab.id === activeTabId, 'is-dirty': tab.dirty }"
+        role="tab"
+        tabindex="0"
+        :aria-selected="tab.id === activeTabId"
+        :title="tab.path"
+        @click="$emit('select-tab', tab.id)"
+        @auxclick.middle.prevent="$emit('close-tab', tab.id)"
+        @keydown.enter.prevent="$emit('select-tab', tab.id)"
+        @keydown.space.prevent="$emit('select-tab', tab.id)"
+      >
+        <span v-if="tab.dirty" class="preview-tab-dirty-dot" :title="t('preview.statusUnsaved')" />
+        <span class="preview-tab-name">{{ tab.name }}</span>
+        <span v-if="tab.parentHint" class="preview-tab-parent">{{ tab.parentHint }}</span>
+        <button
+          class="preview-tab-close"
+          type="button"
+          :aria-label="t('preview.closeTab')"
+          @click.stop="$emit('close-tab', tab.id)"
+        >
+          <el-icon><Close /></el-icon>
+        </button>
+      </div>
+    </div>
+
     <div class="preview-header" :class="{ 'has-mode-switch': Boolean(structureCandidate && displayPath) }">
       <el-segmented
         v-if="structureCandidate && displayPath"
@@ -8,22 +38,31 @@
         size="small"
         @update:model-value="handleModeChange"
       />
-      <div class="preview-title">
+      <div class="preview-title" :title="displayPath || displayName">
         <span class="eyebrow">{{ previewTypeLabel }}</span>
-        <strong>{{ displayName }}</strong>
+        <div class="preview-title-line">
+          <strong>{{ displayName }}</strong>
+          <span v-if="parentPathHint" class="preview-parent-hint">{{ parentPathHint }}</span>
+        </div>
         <span v-if="structureError" class="preview-error">{{ structureError }}</span>
       </div>
       <div class="preview-actions">
+        <el-tooltip v-if="displayPath && showLocateAction" :content="t('preview.locateInFiles')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+          <el-button :icon="FolderOpened" circle size="small" @click="$emit('locate-file', displayPath)" />
+        </el-tooltip>
+        <el-tooltip v-if="displayPath && showSendToCanvas" :content="t('canvas.sendToCanvas')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+          <el-button :icon="Grid" circle size="small" @click="$emit('send-to-canvas', displayPath)" />
+        </el-tooltip>
         <el-tooltip v-if="canEditText" :content="t('toolbar.refresh')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
           <el-button :icon="Refresh" circle size="small" @click="refreshText" />
         </el-tooltip>
-        <el-tooltip v-if="canEditText" :content="t('preview.edit')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+        <el-tooltip v-if="canEditText" :content="editingEnabled ? t('preview.readonly') : t('preview.edit')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
           <el-button
             :icon="EditPen"
             circle
             size="small"
             :type="editingEnabled ? 'success' : 'default'"
-            @click="enableEditing"
+            @click="toggleEditing"
           />
         </el-tooltip>
         <el-tooltip v-if="canEditText" :content="saveTooltip" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
@@ -49,6 +88,7 @@
         </el-tooltip>
       </div>
     </div>
+    </div>
 
     <div v-if="loading && !showStructurePane && !showTextPane" class="preview-loading">
       <el-skeleton :rows="7" animated />
@@ -71,6 +111,7 @@
         v-if="textPaneMounted"
         v-show="showTextPane"
         :class="[shouldTeleportToPopout ? 'preview-popout-pane' : 'preview-pane', 'text-editor-wrap']"
+        @dblclick="handleTextWrapDblClick"
       >
         <MonacoTextEditor
           v-model="draft"
@@ -79,7 +120,13 @@
           :readonly="!editingEnabled"
           @save="handleSaveClick"
         />
-        <div class="editor-status-badge" :class="editorStatusClass" aria-live="polite">
+        <div
+          class="editor-status-badge"
+          :class="editorStatusClass"
+          :title="!editingEnabled ? t('preview.dblClickToEdit') : undefined"
+          aria-live="polite"
+          @click="!editingEnabled && enableEditing()"
+        >
           {{ editorStatusLabel }}
         </div>
       </div>
@@ -183,7 +230,7 @@
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, defineComponent, h, ref, shallowRef, watch } from 'vue'
-import { EditPen, FullScreen, Loading, Refresh, ScaleToOriginal, WarningFilled } from '@element-plus/icons-vue'
+import { Close, EditPen, FolderOpened, FullScreen, Grid, Loading, Refresh, ScaleToOriginal, WarningFilled } from '@element-plus/icons-vue'
 import type { FileReadResponse } from '../api/files'
 import { t } from '../i18n'
 import type { AsePreviewResponse } from '../types/structure'
@@ -195,6 +242,15 @@ const MonacoTextEditor = defineAsyncComponent(() => import('./MonacoTextEditor.v
 type PreviewMode = 'structure' | 'text'
 type SaveState = 'readonly' | 'saved' | 'unsaved'
 
+export type PreviewTabItem = {
+  id: string
+  path: string
+  name: string
+  parentHint: string
+  dirty: boolean
+  mode: PreviewMode
+}
+
 const props = defineProps<{
   file?: FileReadResponse | null
   aseStructure?: AsePreviewResponse | null
@@ -204,6 +260,13 @@ const props = defineProps<{
   structureError?: string | null
   autoOpenSettings?: PreviewAutoOpenSettings | null
   autoOpenTerminals?: PreviewAutoOpenTerminalOption[]
+  workspaceRoot?: string | null
+  tabs?: PreviewTabItem[]
+  activeTabId?: string | null
+  initialDraft?: string | null
+  initialEditing?: boolean
+  showLocateAction?: boolean
+  showSendToCanvas?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -211,6 +274,11 @@ const emit = defineEmits<{
   save: [content: string]
   'update:mode': [mode: PreviewMode]
   'update:auto-open-settings': [settings: PreviewAutoOpenSettings]
+  'select-tab': [tabId: string]
+  'close-tab': [tabId: string]
+  'draft-change': [draft: string, dirty: boolean, editing: boolean]
+  'locate-file': [path: string]
+  'send-to-canvas': [path: string]
 }>()
 
 const SaveIcon = defineComponent({
@@ -238,22 +306,39 @@ const popoutOpen = ref(false)
 const popoutPaneContainer = ref<HTMLElement | null>(null)
 const shouldTeleportToPopout = ref(false)
 
+const previewTabs = computed(() => props.tabs ?? [])
+let syncingExternalFile = false
+
 watch(
-  () => props.file,
-  file => {
+  () => [props.file, props.initialDraft, props.initialEditing] as const,
+  ([file, initialDraft, initialEditing]) => {
+    syncingExternalFile = true
     const nextPath = file?.path ?? null
     const pathChanged = nextPath !== currentFilePath.value
     currentFilePath.value = nextPath
-    draft.value = file?.content ?? ''
-    if (pathChanged) editingEnabled.value = false
+    draft.value = typeof initialDraft === 'string' ? initialDraft : (file?.content ?? '')
+    if (pathChanged) {
+      editingEnabled.value = Boolean(initialEditing)
+    } else if (typeof initialEditing === 'boolean' && initialEditing) {
+      editingEnabled.value = true
+    }
+    syncingExternalFile = false
   },
   { immediate: true }
 )
 
 watch(
+  [draft, editingEnabled],
+  ([nextDraft, nextEditing]) => {
+    if (syncingExternalFile || !props.file) return
+    emit('draft-change', nextDraft, nextDraft !== props.file.content, nextEditing)
+  }
+)
+
+watch(
   () => props.mode,
   () => {
-    editingEnabled.value = false
+    if (props.mode !== 'text') editingEnabled.value = false
   }
 )
 
@@ -368,6 +453,21 @@ const displayPath = computed(() => {
   return props.file?.path ?? props.aseStructure?.path ?? ''
 })
 
+const parentPathHint = computed(() => {
+  const full = displayPath.value.trim()
+  if (!full) return ''
+  const sep = full.includes('\\') && !full.startsWith('/') ? '\\' : '/'
+  const idx = full.lastIndexOf(sep)
+  if (idx <= 0) return ''
+  const parent = full.slice(0, idx)
+  const root = (props.workspaceRoot ?? '').trim().replace(/[\\/]+$/, '')
+  if (root && parent === root) return '~'
+  if (root && parent.startsWith(`${root}${sep}`)) {
+    return `~${parent.slice(root.length)}`
+  }
+  return parent
+})
+
 function isOutcarPath(path: string) {
   const name = path.split(/[\\/]/).pop()?.toUpperCase() ?? ''
   return name.includes('OUTCAR')
@@ -375,6 +475,17 @@ function isOutcarPath(path: string) {
 
 function enableEditing() {
   editingEnabled.value = true
+}
+
+function toggleEditing() {
+  if (editingEnabled.value && dirty.value) return
+  editingEnabled.value = !editingEnabled.value
+}
+
+function handleTextWrapDblClick() {
+  if (!editingEnabled.value && canEditText.value) {
+    enableEditing()
+  }
 }
 
 function refreshText() {

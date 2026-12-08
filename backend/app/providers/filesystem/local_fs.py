@@ -25,6 +25,10 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def _is_real_dir(path: Path) -> bool:
+    return not path.is_symlink() and path.is_dir()
+
+
 class LocalFileSystemProvider(FileSystemProvider):
     def list_dir(self, path: Path) -> DirectoryListing:
         if not path.exists():
@@ -231,9 +235,9 @@ class LocalFileSystemProvider(FileSystemProvider):
         return f"Cannot delete path: {path}. Reason: {reason_label}"
 
     def rename_path(self, old_path: Path, new_path: Path) -> None:
-        if not old_path.exists():
+        if not os.path.lexists(old_path):
             raise AppError("PATH_NOT_FOUND", f"Path not found: {old_path}", 404)
-        if new_path.exists():
+        if os.path.lexists(new_path):
             raise AppError("PATH_EXISTS", f"Target already exists: {new_path}", 409)
         if not new_path.parent.exists():
             raise AppError("DIRECTORY_NOT_FOUND", f"Parent directory not found: {new_path.parent}", 404)
@@ -251,7 +255,7 @@ class LocalFileSystemProvider(FileSystemProvider):
             raise AppError("NOT_A_DIRECTORY", f"移动失败：目标不是文件夹：{target_directory}", 400)
 
         for path in paths:
-            if not path.exists():
+            if not os.path.lexists(path):
                 raise AppError("PATH_NOT_FOUND", f"移动失败：源路径不存在：{path}", 404)
 
         mv = shutil.which("mv")
@@ -275,9 +279,9 @@ class LocalFileSystemProvider(FileSystemProvider):
             raise AppError("MOVE_FAILED", self._move_error_message(paths, target_directory, self._os_error_reason(exc)), 500) from exc
 
     def move_path_to(self, path: Path, destination: Path, *, overwrite: bool = False) -> None:
-        if not path.exists():
+        if not os.path.lexists(path):
             raise AppError("PATH_NOT_FOUND", f"移动失败：源路径不存在：{path}", 404)
-        if destination.exists():
+        if os.path.lexists(destination):
             if not overwrite:
                 raise AppError("PATH_EXISTS", f"移动失败：目标位置已存在同名项目：{destination}", 409)
             self._merge_or_replace_path(path, destination)
@@ -288,8 +292,8 @@ class LocalFileSystemProvider(FileSystemProvider):
         self._native_mv(path, destination, force=False)
 
     def _merge_or_replace_path(self, source: Path, destination: Path) -> None:
-        if source.is_dir():
-            if not destination.is_dir():
+        if _is_real_dir(source):
+            if not _is_real_dir(destination):
                 raise AppError("MOVE_TYPE_CONFLICT", f"移动失败：不能用文件夹覆盖同名文件：{destination}", 409)
             try:
                 children = sorted(source.iterdir(), key=lambda item: item.name.lower())
@@ -305,7 +309,7 @@ class LocalFileSystemProvider(FileSystemProvider):
                 raise AppError("MOVE_FAILED", self._move_error_message([source], destination, self._os_error_reason(exc)), 500) from exc
             return
 
-        if destination.is_dir():
+        if _is_real_dir(destination):
             raise AppError("MOVE_TYPE_CONFLICT", f"移动失败：不能用文件覆盖同名文件夹：{destination}", 409)
         self._native_mv(source, destination, force=True)
 
@@ -395,7 +399,7 @@ class LocalFileSystemProvider(FileSystemProvider):
         return str(exc) or "文件系统返回未知错误"
 
     def make_directory(self, path: Path) -> None:
-        if path.exists():
+        if os.path.lexists(path):
             raise AppError("PATH_EXISTS", f"Path already exists: {path}", 409)
         try:
             path.mkdir(parents=False)

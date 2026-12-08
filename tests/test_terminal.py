@@ -77,7 +77,6 @@ def test_terminal_config_defaults() -> None:
     assert settings.terminal.max_sessions == 4
     assert settings.terminal.default_rows == 30
     assert settings.terminal.default_cols == 120
-    assert settings.terminal.idle_timeout_seconds == 3600
     assert settings.terminal.allow_sync_cwd is True
 
 
@@ -105,22 +104,28 @@ def test_terminal_env_drops_inherited_python_activation_state(tmp_path: Path) ->
     env = _clean_inherited_terminal_env(
         {
             "PATH": os.pathsep.join([str(venv / "bin"), str(conda / "bin"), str(normal_bin)]),
+            "PS1": "(.venv) (base) \\u@\\h:\\w\\$ ",
             "VIRTUAL_ENV": str(venv),
             "VIRTUAL_ENV_PROMPT": "(.venv)",
+            "VIRTUAL_ENV_DISABLE_PROMPT": "1",
             "CONDA_PREFIX": str(conda),
             "CONDA_DEFAULT_ENV": "base",
             "CONDA_SHLVL": "1",
+            "CONDA_CHANGEPS1": "false",
             "PYTHONHOME": str(tmp_path / "python-home"),
             "SHELL": "/bin/bash",
         }
     )
 
     assert env["PATH"] == str(normal_bin)
+    assert "PS1" not in env
     assert "VIRTUAL_ENV" not in env
     assert "VIRTUAL_ENV_PROMPT" not in env
+    assert "VIRTUAL_ENV_DISABLE_PROMPT" not in env
     assert "CONDA_PREFIX" not in env
     assert "CONDA_DEFAULT_ENV" not in env
     assert "CONDA_SHLVL" not in env
+    assert "CONDA_CHANGEPS1" not in env
     assert "PYTHONHOME" not in env
     assert env["SHELL"] == "/bin/bash"
 
@@ -895,3 +900,49 @@ def test_local_pty_start_skips_rcfile_for_non_bash_shell(
     assert argv[0] == "/bin/zsh"
     assert "-l" in argv
     assert "--rcfile" not in argv
+
+
+def test_sz_escape_flag_does_not_eat_filename(tmp_path: Path) -> None:
+    target = tmp_path / "file.txt"
+    target.write_text("hello\n", encoding="utf-8")
+    now = utc_now()
+    session = TerminalSession(
+        session_id="term_sz_escape",
+        client_id=CLIENT_A,
+        provider=FakeTerminalProvider(),
+        cwd=str(tmp_path),
+        created_at=now,
+        last_active_at=now,
+        security=WorkspaceSecurity(tmp_path),
+        allow_sync_cwd=True,
+    )
+
+    assert session._resolve_transfer_download_paths(["sz", "-e", "file.txt"], tmp_path) == [str(target)]
+    assert session._resolve_transfer_download_paths(["sz", "--escape", "file.txt"], tmp_path) == [str(target)]
+
+
+def test_local_pty_read_decodes_split_utf8_and_drains_after_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        provider = LocalPtyTerminalProvider()
+        alive = True
+        provider._pty = SimpleNamespace(fd=read_fd, isalive=lambda: alive)
+
+        # Split 3-byte UTF-8 character "中" (e4 b8 ad) across two os.read() calls.
+        os.write(write_fd, b"\xe4\xb8")
+        assert provider._read_pty(4096) == ""
+        os.write(write_fd, b"\xad")
+        assert provider._read_pty(4096) == "中"
+
+        # Process exits with unread bytes still buffered on the PTY fd.
+        os.write(write_fd, "完成\n".encode("utf-8"))
+        os.close(write_fd)
+        write_fd = -1
+        alive = False
+
+        assert provider._read_pty(4096) == "完成\n"
+        assert provider._read_pty(4096) == ""
+    finally:
+        if write_fd >= 0:
+            os.close(write_fd)
+        os.close(read_fd)

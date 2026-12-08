@@ -1,4 +1,5 @@
 import { cachedRequest, dedupeRequest } from './requestCache'
+import { markBackendOnline, reportBackendUnreachable } from './backendHealth'
 import { ElMessageBox } from 'element-plus'
 import { t } from '../i18n'
 
@@ -6,6 +7,8 @@ export const API_BASE = import.meta.env.VITE_API_BASE ?? ''
 const ENV_AUTH_TOKEN = import.meta.env.VITE_CHEMSSH_TOKEN ?? ''
 const TOKEN_STORAGE_KEY = 'chemssh.token.v1'
 const AUTH_REQUIRED_CODE = 'AUTH_REQUIRED'
+export const BACKEND_OFFLINE_CODE = 'BACKEND_OFFLINE'
+const GATEWAY_UNAVAILABLE_STATUSES = new Set([502, 503, 504])
 
 declare global {
   interface Window {
@@ -113,6 +116,22 @@ export function isAuthRequiredError(error: unknown): error is ApiError {
   return error instanceof ApiError && (error.code === AUTH_REQUIRED_CODE || error.status === 401)
 }
 
+export function isBackendOfflineError(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.code === BACKEND_OFFLINE_CODE
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    (typeof DOMException !== 'undefined' && error instanceof DOMException && error.name === 'AbortError') ||
+    (error instanceof Error && error.name === 'AbortError')
+  )
+}
+
+function createBackendOfflineError(status?: number): ApiError {
+  reportBackendUnreachable()
+  return new ApiError(BACKEND_OFFLINE_CODE, t('service.stoppedMessage'), status)
+}
+
 export async function promptForAuthToken(message?: string): Promise<string> {
   if (!pendingAuthPrompt) {
     pendingAuthPrompt = ElMessageBox.prompt(message || t('auth.message'), t('auth.title'), {
@@ -158,12 +177,19 @@ export async function fetchWithAuthRetry(
   let replaceAuth = false
 
   for (;;) {
-    const response = await fetch(input, {
-      ...rest,
-      credentials: credentials ?? 'include',
-      headers: makeHeaders(replaceAuth)
-    })
+    let response: Response
+    try {
+      response = await fetch(input, {
+        ...rest,
+        credentials: credentials ?? 'include',
+        headers: makeHeaders(replaceAuth)
+      })
+    } catch (error) {
+      if (isAbortError(error) || rest.signal?.aborted) throw error
+      throw createBackendOfflineError()
+    }
     if (!(await isAuthChallenge(response))) return response
+    markBackendOnline()
     setAuthToken(null)
     await promptForAuthToken()
     replaceAuth = true
@@ -178,12 +204,27 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
     headers: options.headers
   }, replaceAuth => requestHeaders(options, replaceAuth))
   const text = await response.text()
-  const data = text ? JSON.parse(text) : null
+  let data: any = null
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      data = null
+    }
+  }
 
   if (!response.ok) {
     const error = data?.error
-    throw new ApiError(error?.code ?? 'HTTP_ERROR', error?.message ?? response.statusText, response.status)
+    const hasBackendError = Boolean(error && (typeof error === 'string' || typeof error.code === 'string'))
+    if (GATEWAY_UNAVAILABLE_STATUSES.has(response.status) && !hasBackendError) {
+      throw createBackendOfflineError(response.status)
+    }
+    markBackendOnline()
+    const code = typeof error === 'string' ? 'HTTP_ERROR' : (error?.code ?? 'HTTP_ERROR')
+    const message = typeof error === 'string' ? (error || response.statusText) : (error?.message ?? response.statusText)
+    throw new ApiError(code, message, response.status)
   }
+  markBackendOnline()
   return data as T
 }
 
@@ -213,17 +254,25 @@ export async function requestBlob(path: string, options: RequestInit = {}) {
     const text = await response.text()
     let message = response.statusText
     let code = 'HTTP_ERROR'
+    let hasBackendError = false
     if (text) {
       try {
         const data = JSON.parse(text)
-        code = data?.error?.code ?? code
-        message = data?.error?.message ?? message
+        const error = data?.error
+        hasBackendError = Boolean(error && (typeof error === 'string' || typeof error.code === 'string'))
+        code = typeof error === 'string' ? code : (error?.code ?? code)
+        message = typeof error === 'string' ? (error || message) : (error?.message ?? message)
       } catch {
         message = text
       }
     }
+    if (GATEWAY_UNAVAILABLE_STATUSES.has(response.status) && !hasBackendError) {
+      throw createBackendOfflineError(response.status)
+    }
+    markBackendOnline()
     throw new ApiError(code, message, response.status)
   }
+  markBackendOnline()
 
   const disposition = response.headers.get('content-disposition') ?? ''
   const filenameMatch = disposition.match(/filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/)

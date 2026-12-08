@@ -58,18 +58,6 @@ export function clearCache(key?: string): void {
 }
 
 /**
- * Clear expired cache entries
- */
-export function clearExpiredCache(ttl: number = DEFAULT_CACHE_TTL): void {
-  const now = Date.now()
-  for (const [key, entry] of requestCache.entries()) {
-    if (now - entry.timestamp > ttl) {
-      requestCache.delete(key)
-    }
-  }
-}
-
-/**
  * Deduplicate concurrent requests
  * If the same request is already pending, return the existing promise
  */
@@ -113,36 +101,5 @@ export function debounce<T extends (...args: any[]) => any>(
       fn.apply(this, args)
       timeoutId = null
     }, delay)
-  }
-}
-
-/**
- * Throttle helper
- * Limits function calls to once per specified interval
- */
-export function throttle<T extends (...args: any[]) => any>(
-  fn: T,
-  interval: number
-): (...args: Parameters<T>) => void {
-  let lastCall = 0
-  let timeoutId: ReturnType<typeof setTimeout> | null = null
-
-  return function (this: any, ...args: Parameters<T>) {
-    const now = Date.now()
-
-    if (now - lastCall >= interval) {
-      lastCall = now
-      fn.apply(this, args)
-    } else {
-      if (timeoutId !== null) {
-        clearTimeout(timeoutId)
-      }
-
-      timeoutId = setTimeout(() => {
-        lastCall = Date.now()
-        fn.apply(this, args)
-        timeoutId = null
-      }, interval - (now - lastCall))
-    }
   }
 }

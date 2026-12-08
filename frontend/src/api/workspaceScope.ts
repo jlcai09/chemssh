@@ -112,7 +112,26 @@ export function sanitizeClientPreferencesForWorkspace(
     workspace: workspace
       ? {
           ...workspace,
-          currentPath: workspacePathOrRoot(workspace.currentPath, workspaceRoot, allowOutsideRoot)
+          currentPath: workspacePathOrRoot(workspace.currentPath, workspaceRoot, allowOutsideRoot),
+          pinnedFileTabs: Array.isArray(workspace.pinnedFileTabs)
+            ? workspace.pinnedFileTabs.filter(
+                tab =>
+                  tab &&
+                  typeof tab.id === 'string' &&
+                  tab.id.trim().length > 0 &&
+                  typeof tab.path === 'string' &&
+                  isPathAllowedInWorkspace(tab.path, workspaceRoot, allowOutsideRoot)
+              )
+            : undefined,
+          favoritePaths: Array.isArray(workspace.favoritePaths)
+            ? Array.from(
+                new Set(
+                  workspace.favoritePaths.filter(
+                    path => typeof path === 'string' && isPathAllowedInWorkspace(path, workspaceRoot, allowOutsideRoot)
+                  )
+                )
+              )
+            : undefined
         }
       : workspace,
     logs: {
@@ -146,7 +165,14 @@ export function sanitizeTerminalTabs(
   if (!Array.isArray(tabs)) return undefined
   const sanitized = tabs.flatMap(tab => {
     if (!tab.cwd || !isPathAllowedInWorkspace(tab.cwd, workspaceRoot, allowOutsideRoot)) return []
-    return [tab]
+    const filePanePath =
+      typeof tab.filePanePath === 'string' && isPathAllowedInWorkspace(tab.filePanePath, workspaceRoot, allowOutsideRoot)
+        ? tab.filePanePath
+        : undefined
+    return [{
+      ...tab,
+      ...(filePanePath ? { filePanePath } : { filePanePath: undefined })
+    }]
   })
   const activeIndex = sanitized.findIndex(tab => tab.active)
   if (sanitized.length > 0 && activeIndex < 0) {

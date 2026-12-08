@@ -106,7 +106,7 @@ Common options:
 server:
   host: 127.0.0.1              # Bind address; keep 127.0.0.1 for local/SSH-tunnel-only access. Use a trusted address and enable token before exposing publicly
   port: 8888                   # HTTP and WebSocket service port
-  idle_shutdown_seconds: 10800 # Auto-shutdown after 3 hours of inactivity; 0 disables auto-shutdown
+  idle_shutdown_seconds: 21600 # Auto-shutdown after 6 hours of inactivity; 0 disables auto-shutdown
 
 workspace:
   root: ~/                     # Workspace root; ~ expands to the backend user's home. All file reads/writes/uploads/downloads/previews/terminal/job submissions are confined here (override via CHEMSSH_WORKSPACE or --workspace-root)
@@ -115,8 +115,7 @@ workspace:
   max_read_size_mb: 5          # Maximum file size loaded for preview/read (MB); larger files require confirmation
 
 scheduler:
-  type: slurm                  # Job scheduler type: slurm or pbs
-  refresh_interval: 10         # Queue status polling interval (seconds)
+  type: auto                   # Job scheduler type: auto (detect slurm/pbs, prefers slurm), slurm, or pbs
 
 viewer:
   max_file_size_mb: 50         # Maximum file size that can be opened in the structure previewer (MB)

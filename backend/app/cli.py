@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 # Delay import of heavy modules (uvicorn, fastapi, create_app) until actually needed
 # This significantly speeds up --check-port and reuse-existing scenarios
@@ -119,8 +119,9 @@ def _probe_existing_server(host: str, port: int, *, token: str | None = None, ti
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = Request(identity_url, headers=headers)
+    opener = build_opener(ProxyHandler({}))
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         return PortProbeResult(occupied=True, detail=f"HTTP {exc.code} from {identity_url}")

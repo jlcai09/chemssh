@@ -1215,25 +1215,21 @@ export class ChemSSHStructureViewer {
 
     this.renderer.render()
 
+    const overlay = this.overlayContext
+    overlay.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
+    overlay.clearRect(0, 0, this.width, this.height)
+
     const showLabels = this.labelsVisible()
     const hasHover = this.hoveredAtom !== null
     const hasSelection = this.selectedAtomOrder.length > 0
     const hasSelectionBox = Boolean(this.selectionStart && this.selectionEnd)
-    const needsOverlay = showLabels || hasHover || hasSelection || hasSelectionBox
 
-    if (!needsOverlay) {
-      if (this.overlayHasContent) {
-        const overlay = this.overlayContext
-        overlay.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
-        overlay.clearRect(0, 0, this.width, this.height)
-        this.overlayHasContent = false
-      }
+    if (!showLabels && !hasHover && !hasSelection && !hasSelectionBox) {
+      this.drawAxes(overlay)
+      this.overlayHasContent = true
       return
     }
 
-    const overlay = this.overlayContext
-    overlay.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
-    overlay.clearRect(0, 0, this.width, this.height)
     const atoms = showLabels ? this.projectLabelAtoms() : []
     const hoveredAtom = hasHover && this.hoveredAtom !== null ? this.projectAtom(this.hoveredAtom) : null
     const selectedAtoms = this.selectedAtomOrder.length <= 4

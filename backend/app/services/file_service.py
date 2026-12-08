@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import uuid
@@ -83,15 +84,15 @@ class FileService:
     def delete_path(self, raw_path: str) -> FileOperationResponse:
         if not self.settings.workspace.allow_delete:
             raise AppError("DELETE_DISABLED", "Delete is disabled by configuration", 403)
-        path = self.security.resolve_path(raw_path)
+        path = self.security.resolve_path(raw_path, follow_final_symlink=False)
         if path == self.security.root:
             raise AppError("DELETE_WORKSPACE_ROOT", "Cannot delete workspace root", 400)
         self.provider.delete_path(path)
         return FileOperationResponse(path=str(path), message="Path deleted")
 
     def rename_path(self, raw_old_path: str, raw_new_path: str) -> FileOperationResponse:
-        old_path = self.security.resolve_path(raw_old_path)
-        new_path = self.security.resolve_path(raw_new_path)
+        old_path = self.security.resolve_path(raw_old_path, follow_final_symlink=False)
+        new_path = self.security.resolve_path(raw_new_path, follow_final_symlink=False)
         if old_path == self.security.root:
             raise AppError("RENAME_WORKSPACE_ROOT", "Cannot rename workspace root", 400)
         self.provider.rename_path(old_path, new_path)
@@ -118,32 +119,33 @@ class FileService:
         seen_paths: set[Path] = set()
         destination_names: set[str] = set()
         for item in raw_items:
-            path = self.security.resolve_path(item.path)
-            if not path.exists():
+            path = self.security.resolve_path(item.path, follow_final_symlink=False)
+            if not os.path.lexists(path):
                 raise AppError("PATH_NOT_FOUND", f"移动失败：源路径不存在：{path}", 404)
             if path == self.security.root:
                 raise AppError("MOVE_WORKSPACE_ROOT", f"移动失败：不能移动工作区根目录：{path}", 400)
             if path in seen_paths:
                 continue
+            is_source_dir = not path.is_symlink() and path.is_dir()
             if path == target_directory:
                 raise AppError("MOVE_INTO_SELF", f"移动失败：不能把文件夹移动到它自身：{path}", 400)
-            if path.is_dir() and self._path_contains(path, target_directory):
+            if is_source_dir and self._path_contains(path, target_directory):
                 raise AppError("MOVE_INTO_SELF", f"移动失败：不能把文件夹移动到它的子文件夹中。源路径：{path}；目标文件夹：{target_directory}", 400)
 
             target_name = self.security.validate_child_name(item.target_name or path.name, field="target name")
-            destination = (target_directory / target_name).resolve(strict=False)
-            if not self.security.is_allowed(destination):
-                raise AppError("FORBIDDEN_PATH", f"移动失败：目标路径超出了工作区范围：{destination}", 403)
+            destination = self.security.resolve_path(target_directory / target_name, follow_final_symlink=False)
             if path == destination:
                 raise AppError("MOVE_SAME_PATH", f"移动失败：源位置和目标位置相同：{path}", 400)
-            if path.is_dir() and self._path_contains(path, destination):
+            if is_source_dir and self._path_contains(path, destination):
                 raise AppError("MOVE_INTO_SELF", f"移动失败：不能把文件夹移动到它自身或它的子文件夹中。源路径：{path}；目标路径：{destination}", 400)
             if target_name in destination_names:
                 raise AppError("PATH_EXISTS", f"移动失败：多个源项目会移动成同一个目标名称：{target_name}", 409)
-            if destination.exists() and not item.overwrite:
+            dest_exists = os.path.lexists(destination)
+            if dest_exists and not item.overwrite:
                 raise AppError("PATH_EXISTS", f"移动失败：目标位置已存在同名项目：{destination}", 409)
-            overwrite = item.overwrite and destination.exists()
-            if overwrite and path.is_dir() != destination.is_dir():
+            overwrite = item.overwrite and dest_exists
+            is_dest_dir = not destination.is_symlink() and destination.is_dir()
+            if overwrite and is_source_dir != is_dest_dir:
                 raise AppError("MOVE_TYPE_CONFLICT", f"移动失败：同名项目类型不同，不能覆盖：{destination}", 409)
 
             destination_names.add(target_name)

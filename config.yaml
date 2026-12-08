@@ -1,7 +1,7 @@
 server:
   host: 127.0.0.1
   port: 8888
-  idle_shutdown_seconds: 10800 # 3 hours; 0 means never
+  idle_shutdown_seconds: 21600 # 6 hours; 0 means never
 
   # CORS origins - configure this for production deployment
   # Development default: ["http://127.0.0.1:5173", "http://localhost:5173"]
@@ -18,11 +18,9 @@ workspace:
   max_read_size_mb: 200
 
 scheduler:
-  type: slurm
-  refresh_interval: 10
+  type: auto # auto, slurm, or pbs; auto prefers slurm if both exist
 
 viewer:
-  default_style: stick
   max_file_size_mb: 200
   ase:
     enabled: true
@@ -30,9 +28,7 @@ viewer:
     json_round_digits: 6
     max_atoms: 200000
     max_frames: 500000
-    max_points_json: 200000
     binary_chunk_frames: 32
-    cache_ttl_minutes: 30
 
 security:
   # Enable token authentication
@@ -53,7 +49,6 @@ terminal:
   max_sessions: 10
   default_rows: 30
   default_cols: 120
-  idle_timeout_seconds: 3600
   allow_sync_cwd: true
 
 compression:

@@ -309,7 +309,7 @@ class TerminalSession:
             if skip_next:
                 skip_next = False
                 continue
-            if arg in {"-e", "--escape", "-i", "--input-command"}:
+            if arg in {"-i", "--input-command"}:
                 skip_next = True
                 continue
             if arg.startswith("-"):

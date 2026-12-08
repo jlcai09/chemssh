@@ -20,7 +20,12 @@ class WorkspaceSecurity:
         self.root_platform = self.root_platform or _absolute_path_platform(str(self.root))
         self.allow_outside_root = allow_outside_root
 
-    def resolve_path(self, raw_path: str | Path | None = None) -> Path:
+    def resolve_path(
+        self,
+        raw_path: str | Path | None = None,
+        *,
+        follow_final_symlink: bool = True,
+    ) -> Path:
         if raw_path is None or str(raw_path).strip() == "":
             return self.root
 
@@ -35,8 +40,11 @@ class WorkspaceSecurity:
 
         path = Path(raw_value).expanduser()
         candidate = path if path.is_absolute() else self.root / path
-        resolved = candidate.resolve(strict=False)
-        if not self.is_allowed(resolved):
+        if follow_final_symlink or _must_follow_final_component(raw_value, candidate):
+            resolved = candidate.resolve(strict=False)
+        else:
+            resolved = candidate.parent.resolve(strict=False) / candidate.name
+        if not self._is_within_root(resolved):
             raise AppError(
                 "FORBIDDEN_PATH",
                 f"Path is outside workspace root: {raw_path}. {OUTSIDE_ROOT_HINT}",
@@ -44,14 +52,19 @@ class WorkspaceSecurity:
             )
         return resolved
 
-    def is_allowed(self, path: Path) -> bool:
+    def _is_within_root(self, path: Path) -> bool:
         if self.allow_outside_root:
             return True
         try:
-            path.resolve(strict=False).relative_to(self.root)
+            path.relative_to(self.root)
             return True
         except ValueError:
             return False
+
+    def is_allowed(self, path: Path) -> bool:
+        if self.allow_outside_root:
+            return True
+        return self._is_within_root(path.resolve(strict=False))
 
     def validate_child_name(self, name: str, *, field: str = "name") -> str:
         if not name or Path(name).name != name:
@@ -97,3 +110,10 @@ def _absolute_path_platform(value: str) -> str | None:
     if value.startswith("/"):
         return "posix"
     return None
+
+
+def _must_follow_final_component(raw_value: str, candidate: Path) -> bool:
+    trimmed = raw_value.rstrip("/\\")
+    if not trimmed or trimmed in (".", "..") or trimmed.endswith(("/.", "\\.", "/..", "\\..")):
+        return True
+    return candidate.name in ("", ".", "..")

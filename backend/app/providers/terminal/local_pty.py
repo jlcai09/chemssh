@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import json
 import locale
 import os
@@ -32,6 +33,7 @@ class LocalPtyTerminalProvider(TerminalProvider):
         self._line_buffer = ""
         self._in_escape_sequence = False
         self._pipe_encoding = locale.getpreferredencoding(False) or "utf-8"
+        self._pty_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._transfer_shim_dir: Path | None = None
         self.vim_compatibility = True
         self.launcher_proxy_env: dict[str, str] = {}
@@ -59,6 +61,7 @@ class LocalPtyTerminalProvider(TerminalProvider):
             init_path = self._chemssh_cwd_init_path()
             spawn_args = [self._shell, "--rcfile", str(init_path), "-i"]
 
+        self._pty_decoder.reset()
         self._pty = PtyProcessUnicode.spawn(
             spawn_args,
             cwd=cwd,
@@ -306,18 +309,24 @@ class LocalPtyTerminalProvider(TerminalProvider):
         ]
 
     def _read_pty(self, size: int) -> str:
-        if self._pty is None or not self.is_alive():
+        if self._pty is None:
             return ""
 
-        ready, _, _ = select.select([self._pty.fd], [], [], 0.1)
+        alive = self.is_alive()
+        try:
+            ready, _, _ = select.select([self._pty.fd], [], [], 0.1 if alive else 0.0)
+        except (OSError, ValueError):
+            return self._pty_decoder.decode(b"", final=True)
         if not ready:
-            return ""
+            return "" if alive else self._pty_decoder.decode(b"", final=True)
 
         try:
             data = os.read(self._pty.fd, size)
         except OSError:
-            return ""
-        return data.decode("utf-8", errors="replace")
+            return self._pty_decoder.decode(b"", final=True)
+        if not data:
+            return self._pty_decoder.decode(b"", final=True)
+        return self._pty_decoder.decode(data)
 
     def _start_winpty(self, cwd: str, rows: int, cols: int) -> None:
         from winpty import PtyProcess
@@ -619,7 +628,14 @@ def _clean_inherited_terminal_env(source: dict[str, str]) -> dict[str, str]:
     env_prefixes = _active_python_env_prefixes(env)
     for key in list(env):
         upper_key = key.upper()
-        if upper_key in {"VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT", "__PYVENV_LAUNCHER__", "PYTHONHOME"}:
+        if upper_key in {
+            "PS1",
+            "VIRTUAL_ENV",
+            "VIRTUAL_ENV_PROMPT",
+            "VIRTUAL_ENV_DISABLE_PROMPT",
+            "__PYVENV_LAUNCHER__",
+            "PYTHONHOME",
+        }:
             env.pop(key, None)
         elif upper_key.startswith("CONDA_") or upper_key in {"_CE_CONDA", "_CE_M", "_CONDA_ROOT", "_CONDA_EXE"}:
             env.pop(key, None)

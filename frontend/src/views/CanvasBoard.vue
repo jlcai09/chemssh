@@ -40,6 +40,24 @@
           {{ saveStatusLabel }}
         </div>
         <div class="canvas-toolbar-actions">
+          <el-dropdown
+            v-if="favoritePaths.length > 0"
+            trigger="click"
+            @visible-change="(visible: boolean) => visible && refreshFavorites()"
+            @command="handleOpenFavoriteWindow"
+          >
+            <el-button :icon="Star" size="small">{{ t('favorites.title') }}</el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="fav in favoritePaths" :key="fav" :command="fav">
+                  <span class="favorite-dropdown-entry" :title="fav">
+                    <strong>{{ fileManagerDirectoryName(fav) || fav }}</strong>
+                    <small>{{ fav }}</small>
+                  </span>
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
           <el-dropdown trigger="click" @command="handleCreateWindowCommand">
             <el-button :icon="Plus" size="small" type="primary">{{ t('canvas.newWindow') }}</el-button>
             <template #dropdown>
@@ -214,12 +232,11 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Aim, Delete, EditPen, Link, Minus, Plus } from '@element-plus/icons-vue'
+import { Aim, Delete, EditPen, Link, Minus, Plus, Star } from '@element-plus/icons-vue'
 import { heartbeatClientCache, loadClientCache, saveCanvasBoards } from '../api/clientCache'
 import {
   configureClientPreferencesScope,
   getClientPreferences,
-  normalizeClientPreferences,
   saveClientPreferencesPatch,
   setClientPreferencesState
 } from '../api/clientPreferences'
@@ -253,13 +270,24 @@ import {
   type CanvasFileManagerBindingTarget,
   type CanvasTerminalTabBinding,
   type CanvasWindowState,
-  type CanvasWindowType,
-  type ClientPreferences
+  type CanvasWindowType
 } from '../types/canvasBoard'
 import type { FileItem, PreviewType } from '../api/files'
 import type { FilePreviewProvider } from '../api/filePreviewProviders'
 import { useCanvasViewport } from '../composables/useCanvasViewport'
 import { useSystemStore } from '../stores/system'
+
+type CanvasOpenRequest = {
+  id: number
+  kind: 'file-manager' | 'preview'
+  path: string
+  previewType?: string | null
+  format?: string | null
+}
+
+const props = defineProps<{
+  openRequest?: CanvasOpenRequest | null
+}>()
 
 defineEmits<{
   'open-workdir': [path: string]
@@ -278,7 +306,9 @@ const BINDING_COLORS = ['#176b87', '#168a45', '#b54708', '#7a4fb4', '#c11574', '
 
 const surfaceRef = ref<HTMLElement | null>(null)
 const boardState = ref<CanvasBoardState>(createDefaultBoardState())
-const preferences = ref<ClientPreferences>({ version: 1, logs: { tailLines: 20 } })
+const defaultTailLines = ref(20)
+const favoritePaths = ref<string[]>([])
+let handledOpenRequestId = 0
 const activeWindowId = ref<string | null>(null)
 const saveStatus = ref<SaveStatus>('saved')
 const terminalLayoutVersion = ref(0)
@@ -449,35 +479,97 @@ watch(
   { deep: true }
 )
 
-watch(
-  preferences,
-  () => {
-    if (!hydrated) return
-    void saveClientPreferencesPatch(preferences.value).catch(() => undefined)
-  }
-)
-
 async function hydrate() {
   const localBoards = readLocalBoards()
-  const localPreferences = getClientPreferences()
   if (localBoards) boardState.value = localBoards
-  if (localPreferences) preferences.value = localPreferences
+  defaultTailLines.value = getClientPreferences().logs?.tailLines ?? 20
 
   try {
     const cache = await loadClientCache()
     boardState.value = normalizeBoardState(cache.boards)
     setClientPreferencesState(cache.preferences)
-    preferences.value = normalizeClientPreferences(getClientPreferences())
+    defaultTailLines.value = getClientPreferences().logs?.tailLines ?? 20
     lastSavedSignature = boardPersistenceSignature(boardState.value)
     saveLocalBoards()
     saveStatus.value = 'saved'
   } catch {
     boardState.value = normalizeBoardState(boardState.value)
-    preferences.value = normalizeClientPreferences(preferences.value)
   } finally {
     hydrated = true
+    refreshFavorites()
+    if (props.openRequest && props.openRequest.id !== handledOpenRequestId) {
+      applyOpenRequest(props.openRequest)
+    }
   }
 }
+
+function refreshFavorites() {
+  const saved = getClientPreferences().workspace?.favoritePaths
+  favoritePaths.value = Array.isArray(saved) ? [...saved] : []
+}
+
+function openFileManagerWindowAt(path: string) {
+  const board = activeBoard.value
+  if (!board || !path) return
+  const existing = board.windows.find(
+    win => win.type === 'file-manager' && String(win.payload?.path ?? '') === path
+  )
+  if (existing) {
+    existing.minimized = false
+    activateWindow(existing.id)
+    return
+  }
+  createWindow('file-manager')
+  const created = board.windows[board.windows.length - 1]
+  if (created && created.type === 'file-manager') {
+    updateFileManagerPath(created.id, path)
+  }
+}
+
+function handleOpenFavoriteWindow(command: string | number | boolean) {
+  const path = String(command ?? '').trim()
+  if (path) openFileManagerWindowAt(path)
+}
+
+function applyOpenRequest(request: CanvasOpenRequest) {
+  const board = activeBoard.value
+  if (!board || !request.path) return
+  handledOpenRequestId = request.id
+  if (request.kind === 'file-manager') {
+    openFileManagerWindowAt(request.path)
+    return
+  }
+  const existing = board.windows.find(
+    win => win.type === 'preview' && String(win.payload?.path ?? '') === request.path
+  )
+  if (existing) {
+    existing.minimized = false
+    activateWindow(existing.id)
+    return
+  }
+  createWindow('preview')
+  const created = board.windows[board.windows.length - 1]
+  if (created && created.type === 'preview') {
+    created.title = request.path.split(/[\\/]/).pop() || t('canvas.window.preview')
+    created.payload = {
+      ...(created.payload ?? {}),
+      path: request.path,
+      ...(request.previewType ? { previewType: request.previewType } : {}),
+      ...(request.format ? { format: request.format } : {})
+    }
+    board.updatedAt = new Date().toISOString()
+  }
+}
+
+watch(
+  () => props.openRequest?.id,
+  () => {
+    refreshFavorites()
+    if (hydrated && props.openRequest && props.openRequest.id !== handledOpenRequestId) {
+      applyOpenRequest(props.openRequest)
+    }
+  }
+)
 
 function createBoard() {
   const now = new Date().toISOString()
@@ -497,7 +589,9 @@ function createBoard() {
 
 function activateBoard(boardId: string) {
   boardState.value.activeBoardId = boardId
-  preferences.value = { ...(preferences.value ?? {}), canvas: { ...(preferences.value.canvas ?? {}), lastBoardId: boardId } }
+  if (hydrated) {
+    void saveClientPreferencesPatch({ version: 1, canvas: { lastBoardId: boardId } }).catch(() => undefined)
+  }
   activeWindowId.value = null
   terminalLayoutVersion.value += 1
 }
@@ -872,7 +966,10 @@ function updateTailLines(windowId: string, lines: number) {
   updateWindow(windowId, windowState => {
     windowState.payload = { ...(windowState.payload ?? {}), lines }
   })
-  preferences.value = { ...(preferences.value ?? {}), logs: { ...(preferences.value.logs ?? {}), tailLines: lines } }
+  defaultTailLines.value = lines
+  if (hydrated) {
+    void saveClientPreferencesPatch({ version: 1, logs: { tailLines: lines } }).catch(() => undefined)
+  }
 }
 
 function boundFileManagerId(windowState: CanvasWindowState) {
@@ -1053,7 +1150,7 @@ function tailPath(windowState: CanvasWindowState) {
 function tailLines(windowState: CanvasWindowState) {
   const lines = windowState.payload?.lines
   if (typeof lines === 'number') return lines
-  return preferences.value.logs?.tailLines ?? 20
+  return defaultTailLines.value
 }
 
 function updateWindow(windowId: string, updater: (windowState: CanvasWindowState) => void) {
@@ -1108,7 +1205,12 @@ async function persistBoardState() {
   try {
     saveLocalBoards()
     await saveCanvasBoards(boardState.value)
-    await saveClientPreferencesPatch(preferences.value, { immediate: true })
+    if (boardState.value.activeBoardId) {
+      await saveClientPreferencesPatch(
+        { version: 1, canvas: { lastBoardId: boardState.value.activeBoardId } },
+        { immediate: true }
+      )
+    }
     lastSavedSignature = signature
     saveStatus.value = 'saved'
   } catch (error) {
@@ -1186,7 +1288,7 @@ function defaultPayload(type: CanvasWindowType, board?: CanvasBoard) {
       bindingColor: BINDING_COLORS[(number - 1) % BINDING_COLORS.length]
     }
   }
-  if (type === 'tail') return { path: '', lines: preferences.value.logs?.tailLines ?? 20 }
+  if (type === 'tail') return { path: '', lines: getClientPreferences().logs?.tailLines ?? defaultTailLines.value }
   if (type === 'terminal') return { tabBindings: [] }
   return {}
 }

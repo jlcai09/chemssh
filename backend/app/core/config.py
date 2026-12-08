@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ServerConfig(BaseModel):
@@ -26,8 +26,15 @@ class WorkspaceConfig(BaseModel):
 
 
 class SchedulerConfig(BaseModel):
-    type: str = "slurm"
-    refresh_interval: int = 10
+    type: str = "auto"
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def validate_type(cls, value: Any) -> str:
+        normalized = str(value).strip().lower() if value is not None else "auto"
+        if normalized not in {"auto", "slurm", "pbs"}:
+            raise ValueError("scheduler.type must be one of: auto, slurm, pbs")
+        return normalized
 
 
 class AseViewerConfig(BaseModel):
@@ -40,15 +47,12 @@ class AseViewerConfig(BaseModel):
     flashtraj_cache_chunks: int = Field(default=4, ge=0, le=64)
     flashtraj_cache_max_mb: int = Field(default=32, ge=0, le=512)
     flashtraj_num_threads: int = Field(default=2, ge=0, le=16)
-    max_points_json: int = 200_000
     binary_chunk_frames: int = Field(default=32, ge=1, le=512)
     stream_chunk_frames: int = Field(default=256, ge=1, le=512)
     max_chunk_size_mb: int = Field(default=8, ge=1, le=64)
-    cache_ttl_minutes: int = 30
 
 
 class ViewerConfig(BaseModel):
-    default_style: str = "stick"
     max_file_size_mb: int = 50
     ase: AseViewerConfig = Field(default_factory=AseViewerConfig)
 
@@ -76,7 +80,6 @@ class TerminalConfig(BaseModel):
     max_sessions: int = 4
     default_rows: int = 30
     default_cols: int = 120
-    idle_timeout_seconds: int = Field(default=3600, ge=0)
     allow_sync_cwd: bool = True
 
 
@@ -137,7 +140,6 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 def _normalize_settings(settings: Settings) -> Settings:
     settings.workspace.root = settings.workspace.root.expanduser().resolve()
     settings.scheduler.type = settings.scheduler.type.lower().strip()
-    settings.viewer.default_style = settings.viewer.default_style.lower().strip()
     if settings.terminal.shell is not None:
         settings.terminal.shell = settings.terminal.shell.strip() or None
     if settings.client_cache.directory is not None:

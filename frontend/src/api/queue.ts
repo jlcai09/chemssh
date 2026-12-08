@@ -65,10 +65,6 @@ export function listQueue(options: { currentUserOnly?: boolean } = {}) {
   return request<QueueResponse>(`/api/queue/list${query}`)
 }
 
-export function cancelJob(jobId: string) {
-  return runQueueAction(jobId, 'cancel')
-}
-
 export function runQueueAction(jobId: string, action: QueueJobAction) {
   return request<QueueJobActionResponse>('/api/queue/action', {
     method: 'POST',

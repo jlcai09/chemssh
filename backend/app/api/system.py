@@ -12,9 +12,15 @@ from backend.app import __version__
 from backend.app.core.config import Settings
 from backend.app.dependencies import get_settings_dependency
 from backend.app.models.system import SystemIdentity, SystemInfo
+from backend.app.providers.scheduler import resolve_scheduler_type
 
 
 router = APIRouter(prefix="/system", tags=["system"])
+
+
+@router.get("/health")
+def system_health() -> dict[str, str]:
+    return {"status": "ok"}
 
 
 @router.get("/info", response_model=SystemInfo)
@@ -25,7 +31,7 @@ def system_info(settings: Settings = Depends(get_settings_dependency)) -> System
         cwd=str(Path.cwd()),
         project_version=__version__,
         python_version=platform.python_version() or sys.version.split()[0],
-        scheduler=settings.scheduler.type,
+        scheduler=resolve_scheduler_type(settings.scheduler.type),
         workspace_root=str(settings.workspace.root),
         allow_outside_root=settings.workspace.allow_outside_root,
         max_upload_size_mb=settings.workspace.max_upload_size_mb,
@@ -38,6 +44,6 @@ def system_identity(settings: Settings = Depends(get_settings_dependency)) -> Sy
         app="chemssh",
         project_version=__version__,
         pid=os.getpid(),
-        scheduler=settings.scheduler.type,
+        scheduler=resolve_scheduler_type(settings.scheduler.type),
         workspace_root=str(settings.workspace.root),
     )

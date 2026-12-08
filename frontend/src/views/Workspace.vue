@@ -10,30 +10,296 @@
     @drop="handleWorkspaceDrop"
   >
     <section ref="leftPaneRef" class="workspace-left">
-      <div class="path-bar">
+      <div class="file-pane-tabbar" role="tablist" :aria-label="t('filePane.tabsLabel')">
+        <button
+          class="file-pane-tab is-companion"
+          :class="{
+            'is-active': isCompanionActive,
+            'is-unlinked': !activeCompanionPane.linked,
+            'is-drop-target': dragOverFileTabId === COMPANION_TAB_ID
+          }"
+          type="button"
+          role="tab"
+          :aria-selected="isCompanionActive"
+          :title="companionTabTooltip"
+          @click="switchToFileTab(COMPANION_TAB_ID)"
+          @dragover="handleFileTabDragOver(COMPANION_TAB_ID, activeCompanionPane.path, $event)"
+          @dragleave="handleFileTabDragLeave(COMPANION_TAB_ID)"
+          @drop="handleFileTabDrop(COMPANION_TAB_ID, activeCompanionPane.path, $event)"
+        >
+          <el-icon class="file-pane-tab-icon">
+            <Link v-if="activeCompanionPane.linked" />
+            <Unlock v-else />
+          </el-icon>
+          <span class="file-pane-tab-label">{{ companionTabTitle }}</span>
+        </button>
+
+        <div
+          v-for="pane in pinnedPanes"
+          :key="pane.id"
+          class="file-pane-tab is-pinned"
+          :class="{
+            'is-active': !isCompanionActive && activeFileTabId === pane.id,
+            'is-drop-target': dragOverFileTabId === pane.id
+          }"
+          role="tab"
+          tabindex="0"
+          :aria-selected="!isCompanionActive && activeFileTabId === pane.id"
+          :title="pane.path"
+          @click="switchToFileTab(pane.id)"
+          @auxclick.middle.prevent="handleClosePinnedTab(pane.id)"
+          @keydown.enter.prevent="switchToFileTab(pane.id)"
+          @keydown.space.prevent="switchToFileTab(pane.id)"
+          @dragover="handleFileTabDragOver(pane.id, pane.path, $event)"
+          @dragleave="handleFileTabDragLeave(pane.id)"
+          @drop="handleFileTabDrop(pane.id, pane.path, $event)"
+        >
+          <el-icon class="file-pane-tab-icon">
+            <FolderOpened v-if="!isCompanionActive && activeFileTabId === pane.id" />
+            <Folder v-else />
+          </el-icon>
+          <span class="file-pane-tab-label">{{ pinnedTabTitle(pane) }}</span>
+          <button
+            class="file-pane-tab-close"
+            type="button"
+            :aria-label="t('filePane.closeTab')"
+            @click.stop="handleClosePinnedTab(pane.id)"
+          >
+            <el-icon><Close /></el-icon>
+          </button>
+        </div>
+
+        <div class="file-pane-tabbar-actions">
+          <el-tooltip
+            v-if="isCompanionActive && currentPath"
+            :content="t('filePane.pinCurrent')"
+            placement="bottom"
+            popper-class="chemssh-passive-tooltip"
+            :enterable="false"
+            :show-after="500"
+          >
+            <button
+              class="file-pane-tab-action"
+              type="button"
+              :aria-label="t('filePane.pinCurrent')"
+              @click="pinCurrentCompanionDirectory"
+            >
+              <el-icon><FolderAdd /></el-icon>
+            </button>
+          </el-tooltip>
+          <el-tooltip
+            :content="t('filePane.newTab')"
+            placement="bottom"
+            popper-class="chemssh-passive-tooltip"
+            :enterable="false"
+            :show-after="500"
+          >
+            <button
+              class="file-pane-tab-action"
+              type="button"
+              :aria-label="t('filePane.newTab')"
+              @click="createIndependentFileTab"
+            >
+              <el-icon><Plus /></el-icon>
+            </button>
+          </el-tooltip>
+        </div>
+      </div>
+
+      <div class="path-bar" :class="{ 'is-editing': editingPath }">
+        <el-popover
+          trigger="click"
+          placement="bottom-start"
+          :width="280"
+          popper-class="favorites-popper"
+        >
+          <template #reference>
+            <button
+              class="path-favorite-button"
+              :class="{ 'is-starred': isCurrentPathFavorited }"
+              type="button"
+              :title="isCurrentPathFavorited ? t('favorites.starred') : t('favorites.title')"
+              :aria-label="t('favorites.title')"
+            >
+              <el-icon>
+                <StarFilled v-if="isCurrentPathFavorited" />
+                <Star v-else />
+              </el-icon>
+            </button>
+          </template>
+          <div class="favorites-panel">
+            <div class="favorites-panel-header">
+              <strong>{{ t('favorites.title') }}</strong>
+              <el-button
+                v-if="currentPath"
+                size="small"
+                text
+                :type="isCurrentPathFavorited ? 'warning' : 'primary'"
+                @click="toggleFavoriteCurrentPath"
+              >
+                {{ isCurrentPathFavorited ? t('favorites.removeCurrent') : t('favorites.addCurrent') }}
+              </el-button>
+            </div>
+            <div v-if="favoritePaths.length === 0" class="favorites-empty">
+              {{ t('favorites.empty') }}
+            </div>
+            <div v-else class="favorites-list">
+              <div
+                v-for="fav in favoritePaths"
+                :key="fav"
+                class="favorites-item"
+                :class="{ 'is-current': normalizeComparablePath(fav) === normalizeComparablePath(currentPath) }"
+              >
+                <button class="favorites-item-main" type="button" :title="fav" @click="openDirectory(fav)">
+                  <span class="favorites-item-name">{{ pathLeafName(fav) || fav }}</span>
+                  <span class="favorites-item-path">{{ formatRelativePathHint(fav) }}</span>
+                </button>
+                <el-tooltip :content="t('context.openInNewFileTab')" placement="top" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+                  <button
+                    class="favorites-item-action"
+                    type="button"
+                    :aria-label="t('context.openInNewFileTab')"
+                    @click.stop="openFavoriteInFileTab(fav)"
+                  >
+                    <el-icon><FolderAdd /></el-icon>
+                  </button>
+                </el-tooltip>
+                <button
+                  class="favorites-item-action is-danger"
+                  type="button"
+                  :aria-label="t('favorites.remove')"
+                  @click.stop="removeFavoritePath(fav)"
+                >
+                  <el-icon><Close /></el-icon>
+                </button>
+              </div>
+            </div>
+          </div>
+        </el-popover>
+
         <el-input
+          v-if="editingPath"
+          ref="pathInputRef"
           v-model="pathInput"
           class="path-input"
           size="small"
           clearable
           spellcheck="false"
-          @keyup.enter="openPathFromInput"
+          @keyup.enter="submitPathEdit"
+          @keyup.esc="cancelPathEdit"
+          @blur="cancelPathEdit"
           @clear="openDirectory()"
         >
           <template #append>
             <el-tooltip :content="t('toolbar.go')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-              <el-button :icon="ArrowRight" @click="openPathFromInput" />
+              <el-button :icon="ArrowRight" @mousedown.prevent @click="submitPathEdit" />
             </el-tooltip>
           </template>
         </el-input>
+
+        <div
+          v-else
+          ref="breadcrumbRef"
+          class="path-breadcrumb"
+          :title="currentPath"
+          @click="startPathEdit"
+        >
+          <template v-for="(segment, index) in pathBreadcrumbs" :key="segment.path">
+            <span v-if="index > 0" class="path-breadcrumb-sep" aria-hidden="true">/</span>
+            <button
+              class="path-breadcrumb-segment"
+              :class="{ 'is-current': index === pathBreadcrumbs.length - 1 }"
+              type="button"
+              :title="segment.path"
+              @click.stop="openDirectory(segment.path)"
+            >
+              {{ segment.label }}
+            </button>
+          </template>
+          <span v-if="pathBreadcrumbs.length === 0" class="path-breadcrumb-placeholder">{{ currentPath || '~' }}</span>
+          <el-tooltip :content="t('filePane.editPath')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+            <button
+              class="path-breadcrumb-edit"
+              type="button"
+              :aria-label="t('filePane.editPath')"
+              @click.stop="startPathEdit"
+            >
+              <el-icon><EditPen /></el-icon>
+            </button>
+          </el-tooltip>
+        </div>
+
+        <div class="path-link-controls">
+          <el-tooltip
+            v-if="isCompanionActive"
+            :content="activeCompanionPane.linked ? t('filePane.linkedTooltip') : t('filePane.unlinkedTooltip')"
+            placement="bottom"
+            popper-class="chemssh-passive-tooltip"
+            :enterable="false"
+            :show-after="500"
+          >
+            <button
+              class="path-link-button"
+              :class="activeCompanionPane.linked ? 'is-linked' : 'is-unlinked'"
+              type="button"
+              :aria-pressed="activeCompanionPane.linked"
+              :aria-label="activeCompanionPane.linked ? t('filePane.linkedLabel') : t('filePane.unlinkedLabel')"
+              @click="toggleCompanionLink"
+            >
+              <el-icon>
+                <Link v-if="activeCompanionPane.linked" />
+                <Unlock v-else />
+              </el-icon>
+            </button>
+          </el-tooltip>
+
+          <el-tooltip
+            v-if="isCompanionActive && !activeCompanionPane.linked && canPullFromTerminal"
+            :content="t('filePane.pullFromTerminal')"
+            placement="bottom"
+            popper-class="chemssh-passive-tooltip"
+            :enterable="false"
+            :show-after="500"
+          >
+            <button
+              class="path-link-button"
+              type="button"
+              :aria-label="t('filePane.pullFromTerminal')"
+              @click="syncFilePaneToActiveTerminal"
+            >
+              <el-icon><Back /></el-icon>
+            </button>
+          </el-tooltip>
+
+          <el-tooltip
+            v-if="canPushToTerminal"
+            :content="t('filePane.pushToTerminal')"
+            placement="bottom"
+            popper-class="chemssh-passive-tooltip"
+            :enterable="false"
+            :show-after="500"
+          >
+            <button
+              class="path-link-button"
+              type="button"
+              :aria-label="t('filePane.pushToTerminal')"
+              @click="syncActiveTerminalToFilePane"
+            >
+              <el-icon><Right /></el-icon>
+            </button>
+          </el-tooltip>
+        </div>
       </div>
 
       <FileToolbar
+        ref="fileToolbarRef"
         :selected-items="selectedItems"
         :can-go-back="canGoBack"
         :history-entries="directoryHistoryEntries"
         :show-hidden-files="showHiddenFiles"
-        @refresh="loadDirectory(currentPath, { refresh: true })"
+        :filter-query="fileFilterQuery"
+        filter-enabled
+        @refresh="loadDirectory(currentPath, { refresh: true, syncTerminal: false })"
         @go-back="goBack"
         @history-select="openHistoryPath"
         @create-file="promptCreateFile"
@@ -43,10 +309,12 @@
         @rename="promptRename"
         @delete="confirmDelete"
         @update:show-hidden-files="setShowHiddenFiles"
+        @update:filter-query="value => (fileFilterQuery = value)"
       />
 
       <div class="file-table-shell">
         <FileTree
+          ref="fileTreeRef"
           :items="visibleItems"
           :parent-path="listing?.parent"
           :selected-items="selectedItems"
@@ -78,7 +346,9 @@
 
     <section ref="mainPaneRef" class="workspace-main">
       <TerminalPanel
+        ref="terminalPanelRef"
         class="workspace-terminal"
+        workspace-mode
         :initial-cwd="terminalInitialPath"
         :workspace-root="systemInfo?.workspace_root"
         :allow-outside-root="systemInfo?.allow_outside_root"
@@ -87,8 +357,10 @@
         :transfer-upload-handler="handleTerminalTransferUpload"
         :defer-init="!workspacePreferencesReady"
         :initial-bindings="workspaceTerminalBindings"
-        @cwd-change="openDirectoryFromTerminal"
-        @refresh-file-manager="refreshFileManagerFromTerminal"
+        @tab-cwd-change="handleTerminalTabCwdChange"
+        @tab-command-done="handleTerminalTabCommandDone"
+        @active-tab-change="handleActiveTerminalTabChange"
+        @open-file-tab="handleOpenFileTabFromTerminal"
         @binding-summary-change="saveWorkspaceTerminalBindings"
       />
     </section>
@@ -123,6 +395,7 @@
             @drop="onWorkPanelDrop(panel.id, $event)"
           >
             <span>{{ panelTitle(panel) }}</span>
+            <span v-if="panel.kind === 'queue' && queueTabBadge" class="side-panel-queue-badge">{{ queueTabBadge }}</span>
             <el-tooltip :content="t('panel.close')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
               <el-button
                 class="side-panel-close"
@@ -162,19 +435,35 @@
             :structure-error="previewError"
             :auto-open-settings="previewAutoOpenSettings"
             :auto-open-terminals="previewAutoOpenTerminals"
+            :workspace-root="systemInfo?.workspace_root"
+            :tabs="previewTabSummaries"
+            :active-tab-id="activePreviewTabId"
+            :initial-draft="activePreviewTab?.draft ?? null"
+            :initial-editing="activePreviewTab?.editingEnabled ?? false"
+            show-locate-action
+            show-send-to-canvas
             @update:mode="setPreviewMode"
             @update:auto-open-settings="updatePreviewAutoOpenSettings"
             @refresh="refreshPreview"
             @save="savePreview"
+            @select-tab="selectPreviewTab"
+            @close-tab="closePreviewTab"
+            @draft-change="handlePreviewDraftChange"
+            @locate-file="locatePreviewFile"
+            @send-to-canvas="sendPreviewPathToCanvas"
             @dragover="handlePreviewDragOver"
             @drop="handlePreviewDrop"
           />
           <QueueStatus
             v-if="activeWorkPanel?.kind === 'queue'"
             class="side-queue"
+            workspace-actions
             :initial-interval="60"
             :workspace-root="systemInfo?.workspace_root"
             @open-workdir="openQueueWorkdir"
+            @open-workdir-terminal="openQueueWorkdirTerminal"
+            @open-workdir-file-tab="openQueueWorkdirFileTab"
+            @tail-job-log="handleTailJobLog"
           />
           <iframe
             v-else-if="activeWorkPanel?.kind === 'plugin'"
@@ -199,6 +488,7 @@
       />
 
       <LogViewer
+        ref="logViewerRef"
         v-model:collapsed="logCollapsed"
         class="side-log"
         collapsible
@@ -296,6 +586,28 @@
         >
           <el-icon><FolderOpened /></el-icon>
           <span>{{ t('context.openAsFolder') }}</span>
+          <span />
+        </button>
+        <button
+          v-if="contextMenu.item && contextMenu.item.type === 'directory'"
+          class="context-menu-item"
+          type="button"
+          role="menuitem"
+          @click="openContextInNewFileTab"
+        >
+          <el-icon><FolderAdd /></el-icon>
+          <span>{{ t('context.openInNewFileTab') }}</span>
+          <span />
+        </button>
+        <button
+          v-if="contextMenu.item"
+          class="context-menu-item"
+          type="button"
+          role="menuitem"
+          @click="sendContextItemToCanvas"
+        >
+          <el-icon><Grid /></el-icon>
+          <span>{{ t('canvas.sendToCanvas') }}</span>
           <span />
         </button>
         <button
@@ -454,11 +766,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowRight,
+  Back,
   Close,
   CopyDocument,
   Delete,
@@ -466,11 +779,19 @@ import {
   DocumentCopy,
   EditPen,
   Files,
+  Folder,
+  FolderAdd,
   FolderOpened,
+  Grid,
+  Link,
   Plus,
   Promotion,
   Refresh,
+  Right,
   Select,
+  Star,
+  StarFilled,
+  Unlock,
   UploadFilled
 } from '@element-plus/icons-vue'
 import {
@@ -551,16 +872,26 @@ import {
 } from '../api/workspaceScope'
 import type { AsePreviewResponse, StructureSource } from '../types/structure'
 import type { CanvasTerminalTabBinding } from '../types/canvasBoard'
-import FilePreview from '../components/FilePreview.vue'
+import type { QueueItem } from '../api/queue'
+import FilePreview, { type PreviewTabItem } from '../components/FilePreview.vue'
 import FileToolbar from '../components/FileToolbar.vue'
 import FileTree from '../components/FileTree.vue'
 import LogViewer from '../components/LogViewer.vue'
 import QueueStatus from '../components/QueueStatus.vue'
 import TerminalPanel from '../components/terminal/TerminalPanel.vue'
 import { t } from '../i18n'
+import {
+  buildPathBreadcrumbs,
+  COMPANION_TAB_ID,
+  normalizeComparablePath,
+  pathLeafName,
+  useWorkspaceFilePanes,
+  type FilePaneContext
+} from '../composables/useWorkspaceFilePanes'
 import { useWorkspaceLayout } from '../composables/useWorkspaceLayout'
 import { useWorkspaceUpload } from '../composables/useWorkspaceUpload'
 import { fileClipboardItems, hasFileClipboard, setFileClipboard } from '../stores/fileClipboard'
+import { queueJobsSnapshot } from '../stores/queueJobs'
 import { useSystemStore } from '../stores/system'
 import { scheduleViewerWarmup } from '../viewer/loadViewer'
 
@@ -573,17 +904,133 @@ const props = defineProps<{
   openPathRequest?: OpenPathRequest | null
 }>()
 
+const emit = defineEmits<{
+  'send-to-canvas': [payload: {
+    kind: 'file-manager' | 'preview'
+    path: string
+    previewType?: string | null
+    format?: string | null
+  }]
+}>()
+
 const systemStore = useSystemStore()
 const { systemInfo: systemStoreInfo, syncEvents: systemStoreSyncEvents } = storeToRefs(systemStore)
 const systemInfo = computed(() => systemStoreInfo.value)
 const syncEvents = computed(() => systemStoreSyncEvents.value)
+const defaultDirectory = computed(() => systemInfo.value?.workspace_root ?? '')
 
-const listing = shallowRef<DirectoryListing | null>(null)
-const directoryLoadError = ref<{ path: string; message: string; code?: string } | null>(null)
-const currentPath = ref('')
+const {
+  companionPanes,
+  pinnedPanes,
+  activeTerminalTabId,
+  activeFileTabId,
+  activeCompanionPane,
+  activePane,
+  isCompanionActive,
+  currentPath,
+  listing,
+  directoryLoadError,
+  directoryHistory,
+  selectedItems,
+  selectedItem,
+  ensureCompanionPane,
+  nextPaneRequestSerial,
+  isCurrentPaneRequest,
+  syncActiveMirrorsFromPane,
+  captureActivePaneViewState,
+  setActiveSelection,
+  applyPaneListing,
+  applyPaneError,
+  markPathStale,
+  openPinnedTab,
+  closePinnedTab,
+  selectFileTab,
+  pruneCompanionPanes,
+  hydratePinnedTabs,
+  exportPinnedTabPreferences
+} = useWorkspaceFilePanes(defaultDirectory)
+
 const pathInput = ref('')
-const selectedItems = ref<FileItem[]>([])
-const selectedItem = ref<FileItem | null>(null)
+const editingPath = ref(false)
+const pathInputRef = ref<{ focus: () => void; select: () => void } | null>(null)
+const breadcrumbRef = ref<HTMLElement | null>(null)
+const fileToolbarRef = ref<{ focusFilter: () => void } | null>(null)
+const fileTreeRef = ref<{ getScrollTop: () => number; setScrollTop: (top: number) => void } | null>(null)
+const logViewerRef = ref<{ lockToPath: (path: string, options?: { autoRefresh?: boolean }) => void; unlock: () => void; refresh: () => Promise<void> } | null>(null)
+const fileFilterQuery = ref('')
+const favoritePaths = ref<string[]>([])
+const MAX_PREVIEW_TABS = 12
+
+type PreviewTabRecord = {
+  id: string
+  path: string
+  name: string
+  item: FileItem | null
+  file: FileReadResponse | null
+  aseStructure: AsePreviewResponse | null
+  mode: PreviewMode
+  draft: string | null
+  dirty: boolean
+  editingEnabled: boolean
+  previewError: string | null
+  structureSource: StructureSource
+}
+
+const previewTabs = ref<PreviewTabRecord[]>([])
+const activePreviewTabId = ref<string | null>(null)
+const activePreviewTab = computed(() =>
+  previewTabs.value.find(tab => tab.id === activePreviewTabId.value) ?? null
+)
+const previewTabSummaries = computed<PreviewTabItem[]>(() => {
+  const nameCounts = new Map<string, number>()
+  for (const tab of previewTabs.value) {
+    nameCounts.set(tab.name, (nameCounts.get(tab.name) ?? 0) + 1)
+  }
+  return previewTabs.value.map(tab => {
+    const duplicate = (nameCounts.get(tab.name) ?? 0) > 1
+    const parent = parentDirectoryPath(tab.path)
+    return {
+      id: tab.id,
+      path: tab.path,
+      name: tab.name,
+      parentHint: duplicate && parent ? pathLeafName(parent) : '',
+      dirty: tab.dirty,
+      mode: tab.mode
+    }
+  })
+})
+
+const queueTabBadge = computed(() => {
+  const jobs = queueJobsSnapshot.value
+  if (!jobs.length) return ''
+  let running = 0
+  let pending = 0
+  for (const job of jobs) {
+    const state = job.state.toUpperCase()
+    if (state.includes('RUN') || state === 'R') running += 1
+    else if (state.includes('PEND') || state === 'PD' || state === 'Q') pending += 1
+  }
+  const parts: string[] = []
+  if (running > 0) parts.push(`${running}R`)
+  if (pending > 0) parts.push(`${pending}P`)
+  return parts.join('·')
+})
+
+const isCurrentPathFavorited = computed(() => {
+  const cur = normalizeComparablePath(currentPath.value)
+  if (!cur) return false
+  return favoritePaths.value.some(path => normalizeComparablePath(path) === cur)
+})
+const terminalPanelRef = ref<{
+  syncTabCwd: (tabId: string, path: string) => boolean
+  activateTabByIndex: (index: number) => void
+  duplicateTab: (tabId: string) => Promise<void>
+  getTabCwd: (tabId: string) => string
+  isTabInAltScreen: (tabId: string) => boolean
+  createTab: (cwd?: string) => Promise<void>
+} | null>(null)
+const terminalTabBindingsSummary = ref<CanvasTerminalTabBinding[]>([])
+const dragOverFileTabId = ref<string | null>(null)
 const showHiddenFiles = ref(false)
 const workspaceTailLines = ref(20)
 const logCollapsed = ref(false)
@@ -600,7 +1047,6 @@ const loadingFiles = ref(false)
 const previewLoading = ref(false)
 const dragUploadDepth = ref(0)
 const externalDropTargetPath = ref<string | null>(null)
-const directoryHistory = ref<string[]>([])
 const forcedLargeTextPreviews = new Set<string>()
 const forcedLargeStructurePreviews = new Set<string>()
 
@@ -652,10 +1098,10 @@ let structurePreviewAbortController: AbortController | null = null
 let mounted = false
 let initialized = false
 const workspacePreferencesReady = ref(false)
+const workspacePreferencesVersion = ref(0)
 
 const CONTEXT_MENU_WIDTH = 190
 const CONTEXT_MENU_HEIGHT = 156
-const DIRECTORY_HISTORY_LIMIT = 20
 
 const dragUploadActive = computed(() => dragUploadDepth.value > 0)
 const canGoBack = computed(() => directoryHistory.value.length > 0)
@@ -665,8 +1111,38 @@ const directoryHistoryEntries = computed(() => directoryHistory.value.map(path =
 })))
 
 const terminalInitialPath = computed(() => workspacePathOrRoot(currentPath.value, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root))
-
-const defaultDirectory = computed(() => systemInfo.value?.workspace_root ?? '')
+const pathBreadcrumbs = computed(() => buildPathBreadcrumbs(currentPath.value, systemInfo.value?.workspace_root))
+const activeTerminalSummary = computed(() =>
+  terminalTabBindingsSummary.value.find(tab => tab.tabId === activeTerminalTabId.value) ??
+  terminalTabBindingsSummary.value.find(tab => tab.active) ??
+  null
+)
+const activeTerminalCwd = computed(() => activeTerminalSummary.value?.cwd ?? '')
+const companionTabTitle = computed(() => {
+  const activeTab = activeTerminalSummary.value
+  if (activeTab?.customTitle) return activeTab.customTitle
+  if (activeTab?.title) return activeTab.title
+  return pathLeafName(activeCompanionPane.value.path || currentPath.value) || t('filePane.companionTab')
+})
+const companionTabTooltip = computed(() => {
+  const path = activeCompanionPane.value.path || currentPath.value
+  const stateLabel = activeCompanionPane.value.linked ? t('filePane.linkedLabel') : t('filePane.unlinkedLabel')
+  return path ? `${companionTabTitle.value} (${stateLabel})\n${path}` : `${companionTabTitle.value} (${stateLabel})`
+})
+const canPullFromTerminal = computed(() => {
+  const termCwd = normalizeComparablePath(activeTerminalCwd.value)
+  const panePath = normalizeComparablePath(currentPath.value)
+  return Boolean(termCwd) && termCwd !== panePath
+})
+const canPushToTerminal = computed(() => {
+  const tabId = activeTerminalTabId.value
+  const panePath = normalizeComparablePath(currentPath.value)
+  if (!tabId || !panePath) return false
+  if (isCompanionActive.value && activeCompanionPane.value.linked) {
+    return normalizeComparablePath(activeTerminalCwd.value) !== panePath
+  }
+  return normalizeComparablePath(activeTerminalCwd.value) !== panePath
+})
 
 // The tree is empty whenever a directory fails to load, so replace the blank
 // pane with a warning and a one-click way back to the configured root.
@@ -721,9 +1197,10 @@ const {
   promptMoveConflict,
   promptCopyConflict,
   chooseUploadConflict
-} = useWorkspaceUpload(currentPath, () => loadDirectory(currentPath.value, { refresh: true }))
+} = useWorkspaceUpload(currentPath, () => loadDirectory(currentPath.value, { refresh: true, syncTerminal: false }))
 
 const workspaceTerminalBindings = computed<CanvasTerminalTabBinding[]>(() => {
+  void workspacePreferencesVersion.value
   const tabs = getClientPreferences().terminal?.tabs
   if (!Array.isArray(tabs)) return []
   const workspaceRoot = systemInfo.value?.workspace_root ?? ''
@@ -734,23 +1211,52 @@ const workspaceTerminalBindings = computed<CanvasTerminalTabBinding[]>(() => {
     return [{
       tabId: binding.tabId,
       title: typeof binding.title === 'string' ? binding.title : '',
+      ...(typeof binding.customTitle === 'string' && binding.customTitle.trim() ? { customTitle: binding.customTitle.trim() } : {}),
       cwd: typeof binding.cwd === 'string' ? binding.cwd : '',
       syncMode: binding.syncMode === 'follow' || binding.syncMode === 'bidirectional' ? binding.syncMode : 'off',
       boundFileManagerId: typeof binding.boundFileManagerId === 'string' ? binding.boundFileManagerId : null,
-      active: binding.active === true
+      active: binding.active === true,
+      ...(typeof binding.filePanePath === 'string' && binding.filePanePath ? { filePanePath: binding.filePanePath } : {}),
+      ...(typeof binding.filePaneLinked === 'boolean' ? { filePaneLinked: binding.filePaneLinked } : {})
     }]
   })
   return sanitizeTerminalTabs(normalized, workspaceRoot, systemInfo.value?.allow_outside_root) ?? []
 })
 
-function saveWorkspaceTerminalBindings(summary: CanvasTerminalTabBinding[]) {
-  const tabs = sanitizeTerminalTabs(summary, systemInfo.value?.workspace_root ?? '', systemInfo.value?.allow_outside_root) ?? []
-  previewAutoOpenTerminals.value = previewAutoOpenTerminalOptions(summary)
+function persistWorkspaceTerminalBindings(summary = terminalTabBindingsSummary.value) {
+  if (!workspacePreferencesReady.value || summary.length === 0) return
+  const enriched: CanvasTerminalTabBinding[] = summary.map(item => {
+    const pane = companionPanes.value[item.tabId]
+    return {
+      ...item,
+      ...(pane?.path ? { filePanePath: pane.path } : {}),
+      filePaneLinked: pane ? pane.linked : true
+    }
+  })
+  const tabs = sanitizeTerminalTabs(enriched, systemInfo.value?.workspace_root ?? '', systemInfo.value?.allow_outside_root) ?? []
   void saveClientPreferencesPatch({
     version: 1,
     terminal: { tabs }
   }).catch(() => undefined)
+}
+
+function saveWorkspaceTerminalBindings(summary: CanvasTerminalTabBinding[]) {
+  terminalTabBindingsSummary.value = summary
+  const savedMap = new Map(workspaceTerminalBindings.value.map(tab => [tab.tabId, tab]))
+  const aliveIds = new Set<string>()
+  for (const item of summary) {
+    aliveIds.add(item.tabId)
+    if (!companionPanes.value[item.tabId]) {
+      const saved = savedMap.get(item.tabId)
+      const initialPanePath = saved?.filePanePath || item.cwd || defaultDirectory.value
+      const initialLinked = saved?.filePaneLinked ?? true
+      ensureCompanionPane(item.tabId, initialPanePath, initialLinked)
+    }
+  }
+  pruneCompanionPanes(aliveIds)
+  previewAutoOpenTerminals.value = previewAutoOpenTerminalOptions(summary)
   maybeAutoOpenFromTerminalBindings(summary)
+  persistWorkspaceTerminalBindings(summary)
 }
 
 function previewAutoOpenTerminalOptions(bindings: CanvasTerminalTabBinding[]): PreviewAutoOpenTerminalOption[] {
@@ -849,16 +1355,26 @@ async function maybeAutoOpenFromTerminalPath(path: string) {
 }
 
 function applyWorkspacePreferences() {
+  workspacePreferencesVersion.value += 1
   workspaceTailLines.value = getClientPreferences().logs?.tailLines ?? 20
   logCollapsed.value = getClientPreferences().logs?.tailCollapsed === true
   previewAutoOpenSettings.value = normalizePreviewAutoOpenSettings(getClientPreferences().preview?.autoOpen)
   previewAutoOpenTerminals.value = previewAutoOpenTerminalOptions(workspaceTerminalBindings.value)
+  for (const tab of workspaceTerminalBindings.value) {
+    ensureCompanionPane(tab.tabId, tab.filePanePath || tab.cwd, tab.filePaneLinked ?? true)
+  }
+  const activeSavedTerminal = workspaceTerminalBindings.value.find(tab => tab.active) ?? workspaceTerminalBindings.value[0]
+  if (activeSavedTerminal && !activeTerminalTabId.value) {
+    activeTerminalTabId.value = activeSavedTerminal.tabId
+  }
   const workspace = getClientPreferences().workspace
   if (!workspace) return
   leftPaneWidth.value = typeof workspace.fileTreeWidth === 'number' ? workspace.fileTreeWidth : null
   sidePaneWidth.value = typeof workspace.sidePaneWidth === 'number' ? workspace.sidePaneWidth : null
   sideQueueHeight.value = typeof workspace.queueHeight === 'number' ? workspace.queueHeight : null
   showHiddenFiles.value = Boolean(workspace.showHiddenFiles)
+  favoritePaths.value = Array.isArray(workspace.favoritePaths) ? [...workspace.favoritePaths] : []
+  hydratePinnedTabs(workspace.pinnedFileTabs, workspace.activeFileTabId)
   if (workspace.activeWorkPanelId && workPanels.value.some(panel => panel.id === workspace.activeWorkPanelId)) {
     activeWorkPanelId.value = workspace.activeWorkPanelId
   }
@@ -878,7 +1394,10 @@ function saveWorkspacePreferences() {
       queueHeight: sideQueueHeight.value,
       currentPath: currentPath.value,
       showHiddenFiles: showHiddenFiles.value,
-      activeWorkPanelId: activeWorkPanelId.value
+      activeWorkPanelId: activeWorkPanelId.value,
+      pinnedFileTabs: exportPinnedTabPreferences(),
+      activeFileTabId: activeFileTabId.value === COMPANION_TAB_ID ? null : activeFileTabId.value,
+      favoritePaths: [...favoritePaths.value]
     }
   }).catch(() => undefined)
 }
@@ -888,7 +1407,14 @@ function setWorkspaceTailLines(lines: number) {
   saveWorkspacePreferences()
 }
 
-const visibleItems = computed(() => (listing.value?.items ?? []).filter(item => showHiddenFiles.value || !isHiddenItem(item)))
+const visibleItems = computed(() => {
+  const q = fileFilterQuery.value.trim().toLowerCase()
+  return (listing.value?.items ?? []).filter(item => {
+    if (!showHiddenFiles.value && isHiddenItem(item)) return false
+    if (q && !item.name.toLowerCase().includes(q)) return false
+    return true
+  })
+})
 const logPath = computed(() => selectedItems.value.find(item => item.type === 'file')?.path ?? null)
 const structurePreviewCandidate = computed(() => {
   if (previewCandidate.value) return isStructureCandidate(previewCandidate.value) || providerLightMatchExists(previewCandidate.value)
@@ -908,8 +1434,7 @@ const pluginPanelCommands = computed(() =>
 )
 
 function setSelection(items: FileItem[], primary: FileItem | null) {
-  selectedItems.value = items
-  selectedItem.value = primary ?? items[items.length - 1] ?? null
+  setActiveSelection(items, primary)
 }
 
 function isHiddenItem(item: FileItem) {
@@ -1139,31 +1664,101 @@ function handleSelectionChange(items: FileItem[], primary: FileItem | null) {
   setSelection(items, primary)
 }
 
-async function loadDirectory(path?: string | null, options: { recordHistory?: boolean; refresh?: boolean } = {}) {
-  const previousPath = currentPath.value
-  loadingFiles.value = true
+function scrollBreadcrumbToEnd() {
+  void nextTick(() => {
+    const el = breadcrumbRef.value
+    if (el) el.scrollLeft = el.scrollWidth
+  })
+}
+
+function pinnedTabTitle(pane: FilePaneContext) {
+  return pane.title || pathLeafName(pane.path) || t('filePane.pinnedTab')
+}
+
+function startPathEdit() {
+  pathInput.value = currentPath.value
+  editingPath.value = true
+  void nextTick(() => {
+    pathInputRef.value?.focus()
+    pathInputRef.value?.select()
+  })
+}
+
+async function submitPathEdit() {
+  if (!editingPath.value) return
+  editingPath.value = false
+  await openPathFromInput()
+}
+
+function cancelPathEdit() {
+  if (!editingPath.value) return
+  editingPath.value = false
+  pathInput.value = currentPath.value
+}
+
+async function loadDirectory(
+  path?: string | null,
+  options: {
+    recordHistory?: boolean
+    refresh?: boolean
+    syncTerminal?: boolean
+    silent?: boolean
+    preserveSelection?: boolean
+    targetPane?: FilePaneContext
+  } = {}
+) {
+  const pane = options.targetPane ?? activePane.value
+  const previousPath = pane.path
+  const serial = nextPaneRequestSerial(pane.id)
+  const isVisible = () => pane.id === activePane.value.id
+  if (isVisible() && !options.silent) loadingFiles.value = true
+
   try {
-    listing.value = await listFiles(path ?? undefined, { refresh: options.refresh })
-    directoryLoadError.value = null
-    currentPath.value = listing.value.path
-    pathInput.value = listing.value.path
-    if (options.recordHistory) recordDirectoryHistory(previousPath, currentPath.value)
+    const result = await listFiles(path ?? undefined, { refresh: options.refresh })
+    if (!isCurrentPaneRequest(pane.id, serial)) return
+    applyPaneListing(pane, result, options.recordHistory ? previousPath : undefined)
+    if (options.refresh) markPathStale(result.path, pane.id)
+    if (isVisible()) {
+      pathInput.value = result.path
+      if (options.preserveSelection) {
+        const previousSelected = new Set(pane.selectedPaths)
+        const restored = result.items.filter(item => previousSelected.has(item.path))
+        setSelection(restored, restored[restored.length - 1] ?? null)
+      } else {
+        setSelection([], null)
+        if (normalizeComparablePath(previousPath) !== normalizeComparablePath(result.path)) {
+          fileFilterQuery.value = ''
+          pane.scrollTop = 0
+          void nextTick(() => fileTreeRef.value?.setScrollTop(0))
+        }
+      }
+      scrollBreadcrumbToEnd()
+      maybeAutoOpenFromItems(result.path, result.items)
+    }
+    if (
+      options.syncTerminal !== false &&
+      pane.kind === 'companion' &&
+      pane.linked &&
+      pane.ownerTerminalTabId
+    ) {
+      terminalPanelRef.value?.syncTabCwd(pane.ownerTerminalTabId, result.path)
+    }
     saveWorkspacePreferences()
-    setSelection([], null)
-    maybeAutoOpenFromItems(currentPath.value, listing.value.items)
+    persistWorkspaceTerminalBindings()
   } catch (error) {
+    if (!isCurrentPaneRequest(pane.id, serial)) return
     const message = apiErrorMessage(error, 'message.directoryLoadFailed')
-    ElMessage.error(message)
-    listing.value = null
-    setSelection([], null)
-    directoryLoadError.value = {
+    if (!options.silent) ElMessage.error(message)
+    applyPaneError(pane, {
       path: (path ?? '').trim(),
       message,
       code: error instanceof ApiError ? error.code : undefined
-    }
-    if (path?.trim()) pathInput.value = path
+    })
+    if (isVisible() && path?.trim()) pathInput.value = path
   } finally {
-    loadingFiles.value = false
+    if (isVisible() && isCurrentPaneRequest(pane.id, serial)) {
+      loadingFiles.value = false
+    }
   }
 }
 
@@ -1181,15 +1776,274 @@ async function openQueueWorkdir(path: string) {
   await openDirectory(path)
 }
 
-async function openDirectoryFromTerminal(path: string) {
-  if (!path || path === currentPath.value) return
-  await openDirectory(path)
+function openQueueWorkdirTerminal(path: string) {
+  if (!path) return
+  void terminalPanelRef.value?.createTab(path)
 }
 
-async function refreshFileManagerFromTerminal(_managerId: string | null, path: string) {
-  const targetPath = workspacePathOrRoot(path || currentPath.value, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root)
+function openQueueWorkdirFileTab(path: string) {
+  if (!path) return
+  handleOpenFileTabFromTerminal(path)
+}
+
+async function handleTailJobLog(job: QueueItem) {
+  const workdir = (job.workdir ?? '').trim()
+  if (!workdir) return
+  try {
+    const dir = await listFiles(workdir, { refresh: true })
+    const files = dir.items.filter(item => item.type === 'file')
+    const jobId = job.job_id.trim()
+    const jobName = job.name.trim()
+    const preferredNames = [
+      `slurm-${jobId}.out`,
+      ...(jobName ? [`${jobName}.o${jobId}`, `${jobName}.out`] : []),
+      'OSZICAR',
+      'OUTCAR'
+    ]
+    let candidate = preferredNames
+      .map(name => files.find(file => file.name === name))
+      .find((file): file is FileItem => Boolean(file))
+    if (!candidate) {
+      const logLike = files
+        .filter(file => /\.(out|log|err)$/i.test(file.name))
+        .sort((left, right) => String(right.mtime ?? '').localeCompare(String(left.mtime ?? '')))
+      candidate = logLike[0]
+    }
+    if (!candidate) {
+      ElMessage.info(t('queue.jobLogNotFound'))
+      await openDirectory(workdir)
+      return
+    }
+    logCollapsed.value = false
+    logViewerRef.value?.lockToPath(candidate.path, { autoRefresh: true })
+    ElMessage.success(t('queue.jobLogLocked', { name: candidate.name }))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, 'message.directoryLoadFailed'))
+  }
+}
+
+function formatRelativePathHint(path: string) {
+  const root = normalizeComparablePath(systemInfo.value?.workspace_root)
+  const normalized = normalizeComparablePath(path)
+  if (!normalized) return ''
+  if (root && normalized === root) return '~'
+  if (root && normalized.startsWith(`${root}/`)) return `~${normalized.slice(root.length)}`
+  return normalized
+}
+
+function toggleFavoriteCurrentPath() {
+  const target = currentPath.value.trim()
+  if (!target) return
+  const normalized = normalizeComparablePath(target)
+  const exists = favoritePaths.value.some(path => normalizeComparablePath(path) === normalized)
+  if (exists) {
+    favoritePaths.value = favoritePaths.value.filter(path => normalizeComparablePath(path) !== normalized)
+    ElMessage.info(t('favorites.removed'))
+  } else {
+    favoritePaths.value = [target, ...favoritePaths.value]
+    ElMessage.success(t('favorites.added'))
+  }
+  saveWorkspacePreferences()
+}
+
+function removeFavoritePath(path: string) {
+  const normalized = normalizeComparablePath(path)
+  favoritePaths.value = favoritePaths.value.filter(item => normalizeComparablePath(item) !== normalized)
+  saveWorkspacePreferences()
+}
+
+function openFavoriteInFileTab(path: string) {
+  handleOpenFileTabFromTerminal(path)
+}
+
+async function activatePaneView(pane: FilePaneContext, expectedPath?: string) {
+  fileFilterQuery.value = ''
+  syncActiveMirrorsFromPane(pane)
+  pathInput.value = pane.path
+  editingPath.value = false
+  scrollBreadcrumbToEnd()
+  const targetScroll = pane.scrollTop
+  void nextTick(() => fileTreeRef.value?.setScrollTop(targetScroll))
+
+  const desiredPath = expectedPath || pane.path || defaultDirectory.value
+  const pathMismatch = Boolean(desiredPath) && normalizeComparablePath(pane.listing?.path) !== normalizeComparablePath(desiredPath)
+  if (!pane.listing || pathMismatch) {
+    await loadDirectory(desiredPath, {
+      recordHistory: false,
+      syncTerminal: false,
+      targetPane: pane
+    })
+    return
+  }
+  if (pane.stale) {
+    await loadDirectory(pane.path, {
+      refresh: true,
+      syncTerminal: false,
+      silent: true,
+      preserveSelection: true,
+      targetPane: pane
+    })
+  }
+}
+
+function switchToFileTab(id: string) {
+  const pane = selectFileTab(id, fileTreeRef.value?.getScrollTop())
+  saveWorkspacePreferences()
+  void activatePaneView(pane)
+}
+
+function pinCurrentCompanionDirectory() {
+  const targetPath = currentPath.value || defaultDirectory.value
   if (!targetPath) return
-  await loadDirectory(targetPath, { refresh: true })
+  captureActivePaneViewState(fileTreeRef.value?.getScrollTop())
+  const pane = openPinnedTab(targetPath, { activate: true })
+  saveWorkspacePreferences()
+  void activatePaneView(pane, targetPath)
+}
+
+function createIndependentFileTab() {
+  const targetPath = currentPath.value || defaultDirectory.value
+  captureActivePaneViewState(fileTreeRef.value?.getScrollTop())
+  const pane = openPinnedTab(targetPath, { activate: true, id: `pinned_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}` })
+  saveWorkspacePreferences()
+  void activatePaneView(pane, targetPath)
+}
+
+function handleOpenFileTabFromTerminal(path: string) {
+  const targetPath = workspacePathOrRoot(path, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root)
+  if (!targetPath) return
+  captureActivePaneViewState(fileTreeRef.value?.getScrollTop())
+  const pane = openPinnedTab(targetPath, { activate: true })
+  saveWorkspacePreferences()
+  void activatePaneView(pane, targetPath)
+}
+
+function handleClosePinnedTab(id: string) {
+  const switchedTo = closePinnedTab(id)
+  saveWorkspacePreferences()
+  if (switchedTo) {
+    void activatePaneView(switchedTo)
+  }
+}
+
+function toggleCompanionLink() {
+  const pane = activeCompanionPane.value
+  pane.linked = !pane.linked
+  persistWorkspaceTerminalBindings()
+  if (pane.linked) {
+    const termCwd = activeTerminalCwd.value
+    if (termCwd && normalizeComparablePath(termCwd) !== normalizeComparablePath(pane.path)) {
+      void loadDirectory(termCwd, { recordHistory: true, syncTerminal: false, targetPane: pane })
+    }
+  }
+}
+
+function syncFilePaneToActiveTerminal() {
+  const termCwd = activeTerminalCwd.value
+  if (!termCwd) return
+  void loadDirectory(termCwd, { recordHistory: true, syncTerminal: false, targetPane: activePane.value })
+}
+
+function syncActiveTerminalToFilePane() {
+  const tabId = activeTerminalTabId.value
+  const targetPath = currentPath.value
+  if (!tabId || !targetPath) return
+  if (terminalPanelRef.value?.isTabInAltScreen(tabId)) {
+    ElMessage.info(t('filePane.terminalBusyAltScreen'))
+    return
+  }
+  terminalPanelRef.value?.syncTabCwd(tabId, targetPath)
+}
+
+function handleActiveTerminalTabChange(tabId: string | null, cwd: string) {
+  captureActivePaneViewState(fileTreeRef.value?.getScrollTop())
+  activeTerminalTabId.value = tabId
+  if (!tabId) return
+  const saved = workspaceTerminalBindings.value.find(item => item.tabId === tabId)
+  const pane = ensureCompanionPane(
+    tabId,
+    saved?.filePanePath || cwd || defaultDirectory.value,
+    saved?.filePaneLinked ?? true
+  )
+  if (pane.linked && cwd && normalizeComparablePath(pane.path) !== normalizeComparablePath(cwd)) {
+    pane.path = cwd
+  }
+  if (activeFileTabId.value === COMPANION_TAB_ID) {
+    void activatePaneView(pane, pane.linked && cwd ? cwd : pane.path)
+  }
+}
+
+function handleTerminalTabCwdChange(tabId: string, path: string) {
+  const pane = ensureCompanionPane(tabId, path, true)
+  if (!pane.linked) return
+  if (normalizeComparablePath(pane.path) === normalizeComparablePath(path)) return
+  if (activeFileTabId.value === COMPANION_TAB_ID && activeTerminalTabId.value === tabId) {
+    void loadDirectory(path, { recordHistory: true, syncTerminal: false, targetPane: pane })
+    return
+  }
+  if (pane.path) {
+    pane.history = [pane.path, ...pane.history.filter(item => item !== pane.path)].slice(0, 20)
+  }
+  pane.path = path
+  pane.listing = null
+  pane.stale = true
+  persistWorkspaceTerminalBindings()
+}
+
+function handleTerminalTabCommandDone(tabId: string, path: string) {
+  const targetPath = workspacePathOrRoot(path, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root)
+  if (!targetPath) return
+  markPathStale(targetPath)
+  const companion = companionPanes.value[tabId]
+  if (companion && normalizeComparablePath(companion.path) === normalizeComparablePath(targetPath)) {
+    companion.stale = true
+  }
+  if (activePane.value.stale && normalizeComparablePath(activePane.value.path) === normalizeComparablePath(targetPath)) {
+    void loadDirectory(activePane.value.path, {
+      refresh: true,
+      syncTerminal: false,
+      silent: true,
+      preserveSelection: true,
+      targetPane: activePane.value
+    })
+  }
+}
+
+function handleFileTabDragOver(tabId: string, targetPath: string, event: DragEvent) {
+  if (!targetPath || !hasChemSSHFileDrag(event)) return
+  if (normalizeComparablePath(targetPath) === normalizeComparablePath(currentPath.value)) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  dragOverFileTabId.value = tabId
+}
+
+function handleFileTabDragLeave(tabId: string) {
+  if (dragOverFileTabId.value === tabId) dragOverFileTabId.value = null
+}
+
+async function handleFileTabDrop(tabId: string, targetPath: string, event: DragEvent) {
+  if (dragOverFileTabId.value === tabId) dragOverFileTabId.value = null
+  const payload = readChemSSHFileDrag(event.dataTransfer)
+  if (!payload || payload.items.length === 0 || !targetPath) return
+  if (normalizeComparablePath(targetPath) === normalizeComparablePath(currentPath.value)) return
+  event.preventDefault()
+  try {
+    const prepared = await prepareMoveEntries(payload.items, {
+      targetPath,
+      promptConflict: promptMoveConflict
+    })
+    if (prepared.cancelled) return
+    if (prepared.entries.length === 0) {
+      ElMessage.info(t('message.moveSkipped'))
+      return
+    }
+    await movePaths(prepared.entries.map(entry => entry.path), targetPath, prepared.entries)
+    markPathStale(targetPath)
+    await loadDirectory(currentPath.value, { refresh: true, syncTerminal: false })
+    ElMessage.success(t('message.moved'))
+  } catch (error) {
+    ElMessage.error(moveApiErrorMessage(error))
+  }
 }
 
 async function openPathFromInput() {
@@ -1198,16 +2052,20 @@ async function openPathFromInput() {
 }
 
 async function goBack() {
-  const path = directoryHistory.value[0]
+  const pane = activePane.value
+  const path = pane.history[0]
   if (!path) return
-  directoryHistory.value = directoryHistory.value.slice(1)
-  await loadDirectory(path, { recordHistory: false })
+  pane.history = pane.history.slice(1)
+  directoryHistory.value = [...pane.history]
+  await loadDirectory(path, { recordHistory: false, targetPane: pane })
 }
 
 async function openHistoryPath(path: string) {
   if (!path) return
-  directoryHistory.value = directoryHistory.value.filter(item => item !== path)
-  await loadDirectory(path, { recordHistory: false })
+  const pane = activePane.value
+  pane.history = pane.history.filter(item => item !== path)
+  directoryHistory.value = [...pane.history]
+  await loadDirectory(path, { recordHistory: false, targetPane: pane })
 }
 
 async function openItem(item: FileItem) {
@@ -1217,11 +2075,6 @@ async function openItem(item: FileItem) {
     return
   }
   await previewFile(item)
-}
-
-function recordDirectoryHistory(previousPath: string, nextPath: string) {
-  if (!previousPath || previousPath === nextPath) return
-  directoryHistory.value = [previousPath, ...directoryHistory.value.filter(path => path !== previousPath)].slice(0, DIRECTORY_HISTORY_LIMIT)
 }
 
 function directoryHistoryLabel(path: string) {
@@ -1247,8 +2100,130 @@ function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError')
 }
 
+function upsertActivePreviewTab(path: string, item: FileItem | null, options: { resetDraft?: boolean } = {}) {
+  const name = pathLeafName(path) || path
+  const existing = previewTabs.value.find(tab => tab.id === path)
+  if (existing) {
+    existing.item = item ?? existing.item
+    existing.file = preview.value?.path === path ? preview.value : existing.file
+    existing.aseStructure = asePreview.value?.path === path ? asePreview.value : existing.aseStructure
+    existing.mode = previewMode.value
+    existing.previewError = previewError.value
+    existing.structureSource = currentStructureSource.value
+    if (options.resetDraft) {
+      existing.draft = existing.file?.content ?? null
+      existing.dirty = false
+      existing.editingEnabled = false
+    }
+    activePreviewTabId.value = existing.id
+    return
+  }
+  const record: PreviewTabRecord = {
+    id: path,
+    path,
+    name,
+    item,
+    file: preview.value?.path === path ? preview.value : null,
+    aseStructure: asePreview.value?.path === path ? asePreview.value : null,
+    mode: previewMode.value,
+    draft: preview.value?.path === path ? preview.value.content : null,
+    dirty: false,
+    editingEnabled: false,
+    previewError: previewError.value,
+    structureSource: currentStructureSource.value
+  }
+  const next = [...previewTabs.value, record]
+  if (next.length > MAX_PREVIEW_TABS) {
+    const evictIndex = next.findIndex(tab => !tab.dirty && tab.id !== path)
+    if (evictIndex >= 0) next.splice(evictIndex, 1)
+  }
+  previewTabs.value = next
+  activePreviewTabId.value = record.id
+}
+
+function selectPreviewTab(tabId: string) {
+  const tab = previewTabs.value.find(item => item.id === tabId)
+  if (!tab) return
+  activePreviewTabId.value = tab.id
+  previewCandidate.value = tab.item
+  preview.value = tab.file
+  asePreview.value = tab.aseStructure
+  previewMode.value = tab.mode
+  previewError.value = tab.previewError
+  currentStructureSource.value = tab.structureSource
+  openBuiltinPanel('preview')
+}
+
+async function closePreviewTab(tabId: string) {
+  const index = previewTabs.value.findIndex(item => item.id === tabId)
+  if (index < 0) return
+  const tab = previewTabs.value[index]
+  if (tab.dirty) {
+    try {
+      await ElMessageBox.confirm(
+        t('preview.unsavedCloseConfirm', { name: tab.name }),
+        t('preview.unsavedCloseTitle'),
+        {
+          type: 'warning',
+          confirmButtonText: t('common.confirm'),
+          cancelButtonText: t('common.cancel')
+        }
+      )
+    } catch {
+      return
+    }
+  }
+  const next = [...previewTabs.value]
+  next.splice(index, 1)
+  previewTabs.value = next
+  if (activePreviewTabId.value !== tabId) return
+  const replacement = next[index] ?? next[index - 1] ?? null
+  if (replacement) {
+    selectPreviewTab(replacement.id)
+    return
+  }
+  activePreviewTabId.value = null
+  preview.value = null
+  asePreview.value = null
+  previewCandidate.value = null
+  previewError.value = null
+  currentStructureSource.value = ASE_STRUCTURE_SOURCE
+}
+
+function handlePreviewDraftChange(draft: string, dirty: boolean, editing: boolean) {
+  const tab = activePreviewTab.value
+  if (!tab) return
+  tab.draft = draft
+  tab.dirty = dirty
+  tab.editingEnabled = editing
+}
+
+async function locatePreviewFile(path: string) {
+  const parent = parentDirectoryPath(path)
+  if (!parent) return
+  await loadDirectory(parent, { recordHistory: true })
+  const target = (listing.value?.items ?? []).find(item => normalizeComparablePath(item.path) === normalizeComparablePath(path))
+  if (target) setSelection([target], target)
+}
+
+function sendPreviewPathToCanvas(path: string) {
+  if (!path) return
+  const tab = previewTabs.value.find(item => item.path === path)
+  emit('send-to-canvas', {
+    kind: 'preview',
+    path,
+    previewType: tab?.item?.preview_type ?? preview.value?.preview_type ?? null,
+    format: tab?.item?.format ?? preview.value?.format ?? null
+  })
+}
+
 async function previewFile(itemOrPath: FileItem | string, options: { auto?: boolean } = {}) {
   const path = typeof itemOrPath === 'string' ? itemOrPath : itemOrPath.path
+  const existingTab = previewTabs.value.find(tab => tab.id === path)
+  if (existingTab && !options.auto && (existingTab.dirty || existingTab.file || existingTab.aseStructure)) {
+    selectPreviewTab(existingTab.id)
+    return
+  }
   const item = typeof itemOrPath === 'string'
     ? selectedItem.value?.path === path
       ? selectedItem.value
@@ -1284,6 +2259,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
         if (preview.value?.path !== path) preview.value = null
         asePreview.value = structure
         previewError.value = null
+        upsertActivePreviewTab(path, item)
         openBuiltinPanel('preview')
       }
       return
@@ -1305,6 +2281,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
           if (preview.value?.path !== path) preview.value = null
           asePreview.value = structure
           previewError.value = null
+          upsertActivePreviewTab(path, item)
           openBuiltinPanel('preview')
         }
         return
@@ -1334,6 +2311,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
       preview.value = file
       previewMode.value = 'text'
       previewError.value = null
+      upsertActivePreviewTab(path, item)
       openBuiltinPanel('preview')
     }
   } catch (error) {
@@ -1389,6 +2367,7 @@ async function readTextPreview(path: string) {
     const file = await readTextPreviewWithLargeConfirmation(path)
     if (file) {
       preview.value = file
+      upsertActivePreviewTab(path, previewCandidate.value, { resetDraft: true })
       openBuiltinPanel('preview')
     }
   } catch (error) {
@@ -1409,7 +2388,10 @@ async function loadStructurePreview() {
   try {
     const structure = await readStructurePreviewWithLargeConfirmation(path, currentStructureSource.value, signal, { format: previewCandidate.value?.format })
     if (!isCurrentRequest()) return
-    if (structure) asePreview.value = structure
+    if (structure) {
+      asePreview.value = structure
+      upsertActivePreviewTab(path, previewCandidate.value)
+    }
   } catch (error) {
     if (!isCurrentRequest() || isAbortError(error)) return
     previewError.value = previewApiErrorMessage(error)
@@ -1437,6 +2419,7 @@ async function refreshStructurePreview() {
     if (!isCurrentRequest()) return
     if (structure) {
       asePreview.value = structure
+      upsertActivePreviewTab(path, previewCandidate.value)
       openBuiltinPanel('preview')
     }
   } catch (error) {
@@ -1485,6 +2468,7 @@ async function readStructurePreviewWithLargeConfirmation(
 function setPreviewMode(mode: PreviewMode) {
   if (previewMode.value === mode) return
   previewMode.value = mode
+  if (activePreviewTab.value) activePreviewTab.value.mode = mode
   void ensurePreviewModeLoaded(mode)
 }
 
@@ -1503,7 +2487,15 @@ async function savePreview(content: string) {
     await writeFile(path, normalizeTextLineEndings(content))
     ElMessage.success(t('message.saved'))
     const file = await readTextPreviewWithLargeConfirmation(path)
-    if (file) preview.value = file
+    if (file) {
+      preview.value = file
+      const tab = previewTabs.value.find(item => item.id === path)
+      if (tab) {
+        tab.file = file
+        tab.draft = file.content
+        tab.dirty = false
+      }
+    }
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : t('message.saveFailed'))
   }
@@ -1551,6 +2543,32 @@ async function openContextAsFolder() {
   if (!item || !isStructureBundleDirectory(item)) return
   closeContextMenu()
   await loadDirectory(item.path, { recordHistory: true })
+}
+
+function openContextInNewFileTab() {
+  const item = contextMenu.value.item
+  if (!item || item.type !== 'directory') return
+  closeContextMenu()
+  captureActivePaneViewState(fileTreeRef.value?.getScrollTop())
+  const pane = openPinnedTab(item.path, { activate: true })
+  saveWorkspacePreferences()
+  void activatePaneView(pane, item.path)
+}
+
+function sendContextItemToCanvas() {
+  const item = contextMenu.value.item
+  if (!item) return
+  closeContextMenu()
+  if (item.type === 'directory' && !isStructureBundleDirectory(item)) {
+    emit('send-to-canvas', { kind: 'file-manager', path: item.path })
+    return
+  }
+  emit('send-to-canvas', {
+    kind: 'preview',
+    path: item.path,
+    previewType: item.preview_type,
+    format: item.format
+  })
 }
 
 async function openContextWithLocalApp() {
@@ -1636,7 +2654,33 @@ function closeContextMenu(event?: Event) {
 }
 
 function handleGlobalKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') closeContextMenu()
+  if (event.key === 'Escape') {
+    closeContextMenu()
+    return
+  }
+  if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && /^[1-9]$/.test(event.key)) {
+    const index = Number(event.key) - 1
+    event.preventDefault()
+    terminalPanelRef.value?.activateTabByIndex(index)
+    return
+  }
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'l') {
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (target && (target.closest('.xterm') || target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      return
+    }
+    event.preventDefault()
+    startPathEdit()
+    return
+  }
+  if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key === '/') {
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (target && (target.closest('.xterm') || target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      return
+    }
+    event.preventDefault()
+    fileToolbarRef.value?.focusFilter()
+  }
 }
 
 async function submitContextJob(command: SubmitCommand) {
@@ -1952,7 +2996,8 @@ async function handleMoveItems(items: FileItem[], targetDirectory: FileItem) {
       return
     }
     await movePaths(prepared.entries.map(entry => entry.path), targetDirectory.path, prepared.entries)
-    await loadDirectory(currentPath.value, { refresh: true })
+    markPathStale(targetDirectory.path)
+    await loadDirectory(currentPath.value, { refresh: true, syncTerminal: false })
     ElMessage.success(t('message.moved'))
   } catch (error) {
     ElMessage.error(moveApiErrorMessage(error))
@@ -2023,8 +3068,12 @@ async function initializeWorkspace() {
   applyWorkspacePreferences()
   await loadClientPreferencesState()
   applyWorkspacePreferences()
-  const initialPath = workspacePathOrRoot(getClientPreferences().workspace?.currentPath, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root)
-  await loadDirectory(initialPath)
+  const initialPath = workspacePathOrRoot(
+    activePane.value.path || getClientPreferences().workspace?.currentPath,
+    systemInfo.value?.workspace_root,
+    systemInfo.value?.allow_outside_root
+  )
+  await loadDirectory(initialPath, { syncTerminal: false })
   if (!mounted) return
   workspacePreferencesReady.value = true
   cancelViewerWarmup = scheduleViewerWarmup()
@@ -2068,6 +3117,32 @@ watch(
 
 watch(activeWorkPanelId, () => {
   saveWorkspacePreferences()
+})
+
+let previousActiveQueueJobs: Map<string, string> | null = null
+
+watch(queueJobsSnapshot, jobs => {
+  const currentActive = new Map<string, string>()
+  for (const job of jobs) {
+    const state = job.state.toUpperCase()
+    if (state.includes('RUN') || state === 'R' || state.includes('PEND') || state === 'PD' || state === 'Q') {
+      currentActive.set(job.job_id, job.name || job.job_id)
+    }
+  }
+  if (previousActiveQueueJobs !== null) {
+    const finished: string[] = []
+    for (const [jobId, jobName] of previousActiveQueueJobs.entries()) {
+      if (!currentActive.has(jobId)) {
+        finished.push(jobName && jobName !== jobId ? `${jobId} (${jobName})` : jobId)
+      }
+    }
+    if (finished.length === 1) {
+      ElMessage.info(t('queue.jobFinishedNotice', { job: finished[0] }))
+    } else if (finished.length > 1) {
+      ElMessage.info(t('queue.jobsFinishedNotice', { count: finished.length }))
+    }
+  }
+  previousActiveQueueJobs = currentActive
 })
 
 watch(logCollapsed, () => {

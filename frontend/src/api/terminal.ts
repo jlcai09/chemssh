@@ -51,19 +51,18 @@ export function terminalWebSocketUrl(sessionId: string, options: { binary?: bool
   const path = `/api/terminal/ws/${encodeURIComponent(sessionId)}`
   const clientId = getClientId()
   const useBinary = options.binary !== false
-  if (API_BASE.startsWith('http://') || API_BASE.startsWith('https://')) {
-    const url = new URL(path, API_BASE)
+  const profileId = typeof window !== 'undefined'
+    ? new URLSearchParams(window.location.search).get('profile_id')?.trim()
+    : ''
+  const url = API_BASE.startsWith('http://') || API_BASE.startsWith('https://')
+    ? new URL(path, API_BASE)
+    : new URL(`${API_BASE}${path}`, `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}`)
+  if (url.protocol === 'http:' || url.protocol === 'https:') {
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-    url.searchParams.set('client_id', clientId)
-    if (useBinary) url.searchParams.set('binary', '1')
-    applyAuthQuery(url.searchParams)
-    return url.toString()
   }
-
-  const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
-  const url = new URL(`${API_BASE}${path}`, `${protocol}://${window.location.host}`)
   url.searchParams.set('client_id', clientId)
   if (useBinary) url.searchParams.set('binary', '1')
+  if (profileId) url.searchParams.set('profile_id', profileId)
   applyAuthQuery(url.searchParams)
   return url.toString()
 }

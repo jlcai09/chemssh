@@ -64,13 +64,6 @@ export function exportToXYZ(frame: AseFrame, filename: string): string {
   return lines.join('\n')
 }
 
-/**
- * Export multiple frames to XYZ format (trajectory)
- */
-export function exportTrajectoryToXYZ(frames: AseFrame[], filename: string): string {
-  return frames.map(frame => exportToXYZ(frame, filename)).join('\n')
-}
-
 export function exportSelectedAtomsToXYZ(frame: AseFrame, indices: readonly number[], filename: string): string {
   const symbols = frame.symbols || []
   const positions = frame.positions || []

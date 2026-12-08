@@ -58,26 +58,6 @@ def _force_max(forces: Any, n_atoms: int, fixed_indices: tuple[int, ...]) -> flo
     return maximum if np.isfinite(maximum) else None
 
 
-def _allocate_chunk(
-    count: int, numbers: np.ndarray, symbols: tuple[str, ...], pbc: _Pbc,
-) -> StructureChunkArrays:
-    from backend.app.services.structure_service import StructureChunkArrays
-
-    n_atoms = len(numbers)
-    return StructureChunkArrays(
-        count=count,
-        positions=np.empty((count, n_atoms, 3), dtype=_FLOAT32),
-        cells=np.empty((count, 3, 3), dtype=_FLOAT32),
-        tags=None,
-        fixed_mask=None,
-        energy=np.full(count, np.nan, dtype=_FLOAT32),
-        fmax=np.full(count, np.nan, dtype=_FLOAT32),
-        numbers=numbers,
-        symbols=symbols,
-        pbc=pbc,
-    )
-
-
 @dataclass(frozen=True)
 class _TrajectoryHeader:
     numbers: np.ndarray

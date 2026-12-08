@@ -160,7 +160,9 @@ async function bridgeRequest<T>(endpoint: string, options: RequestInit = {}): Pr
 
   if (!response.ok) {
     const error = data?.error
-    throw new ApiError(error?.code ?? 'HTTP_ERROR', error?.message ?? response.statusText, response.status)
+    const code = typeof error === 'string' ? 'HTTP_ERROR' : (error?.code ?? 'HTTP_ERROR')
+    const message = typeof error === 'string' ? (error || response.statusText) : (error?.message ?? response.statusText)
+    throw new ApiError(code, message, response.status)
   }
   return data as T
 }

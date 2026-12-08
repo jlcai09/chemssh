@@ -1198,4 +1198,13 @@ onBeforeUnmount(() => {
   window.removeEventListener('mousemove', handlePressMove)
   cancelLongPress()
 })
+
+defineExpose({
+  getScrollTop: () => bodyRef.value?.scrollTop ?? 0,
+  setScrollTop: (top: number) => {
+    if (!bodyRef.value) return
+    bodyRef.value.scrollTop = Math.max(0, top)
+    updateVirtualMetrics()
+  }
+})
 </script>

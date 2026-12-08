@@ -1,7 +1,10 @@
 import { clearCache } from './requestCache'
+import { reportBackendUnreachable } from './backendHealth'
+import { t } from '../i18n'
 import {
   API_BASE,
   ApiError,
+  BACKEND_OFFLINE_CODE,
   authHeaders,
   cachedGet,
   isAuthRequiredError,
@@ -214,7 +217,10 @@ export function uploadFile(
         const error = data && typeof data === 'object' ? (data as { error?: { code?: string; message?: string } }).error : null
         reject(new ApiError(error?.code ?? 'HTTP_ERROR', error?.message ?? xhr.statusText, xhr.status))
       }
-      xhr.onerror = () => reject(new ApiError('NETWORK_ERROR', 'Upload failed'))
+      xhr.onerror = () => {
+        reportBackendUnreachable()
+        reject(new ApiError(BACKEND_OFFLINE_CODE, t('service.stoppedMessage')))
+      }
       xhr.onabort = () => reject(new ApiError('UPLOAD_ABORTED', 'Upload aborted'))
       xhr.send(form)
     })
