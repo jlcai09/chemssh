@@ -14,6 +14,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 # Delay import of heavy modules (uvicorn, fastapi, create_app) until actually needed
 # This significantly speeds up --check-port and reuse-existing scenarios
 
+_RELOAD_OPTIONS_ENV = "_CHEMSSH_RELOAD_OPTIONS"
+
 
 @dataclass(frozen=True)
 class ExistingChemSSHServer:
@@ -238,6 +240,26 @@ def _get_minimal_config(args: argparse.Namespace) -> tuple[str, int, Path, str |
     return host, port, Path(workspace_root).expanduser().resolve(), token
 
 
+def create_reload_app():
+    """Recreate the app in Uvicorn's reload worker using the same CLI options."""
+    from backend.app.core.config import load_settings
+    from backend.app.main import create_app
+
+    config_path, workspace_root, host, port = json.loads(os.environ[_RELOAD_OPTIONS_ENV])
+    settings = load_settings(config_path, workspace_root=workspace_root)
+    settings.server.host = host
+    settings.server.port = port
+
+    def request_shutdown() -> None:
+        # Uvicorn's reload worker installs a SIGTERM handler that initiates
+        # graceful shutdown of the serving process.
+        import signal
+
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    return create_app(settings, idle_shutdown_callback=request_shutdown)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args[:1] == ["--terminal-transfer-shim"]:
@@ -268,28 +290,37 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Step 4: Need to start a new server - now import heavy modules
     import uvicorn
     from backend.app.core.config import load_settings
-    from backend.app.main import create_app
 
     # Load full settings for server startup
     settings = load_settings(args.config, workspace_root=args.workspace_root)
     host = args.host or settings.server.host
     port = args.port or settings.server.port
-    # Terminal code locates the launcher proxy bridge file by the effective port,
-    # which may come from --port rather than the config file. uvicorn --reload
-    # serves the app from a child process that never runs this, so that
-    # development mode keeps the port from the config file.
+    # The terminal proxy bridge is keyed by the effective bind port.
     settings.server.host = host
     settings.server.port = port
 
     if args.reload:
-        uvicorn.run(
-            "backend.app.main:app",
-            host=host,
-            port=port,
-            reload=True,
-            log_level=args.log_level,
-        )
+        config_path = str(Path(args.config).expanduser().resolve()) if args.config else None
+        workspace_override = str(settings.workspace.root) if args.workspace_root else None
+        previous_options = os.environ.get(_RELOAD_OPTIONS_ENV)
+        os.environ[_RELOAD_OPTIONS_ENV] = json.dumps((config_path, workspace_override, host, port))
+        try:
+            uvicorn.run(
+                "backend.app.cli:create_reload_app",
+                host=host,
+                port=port,
+                reload=True,
+                factory=True,
+                log_level=args.log_level,
+            )
+        finally:
+            if previous_options is None:
+                os.environ.pop(_RELOAD_OPTIONS_ENV, None)
+            else:
+                os.environ[_RELOAD_OPTIONS_ENV] = previous_options
         return
+
+    from backend.app.main import create_app
 
     server: uvicorn.Server | None = None
 

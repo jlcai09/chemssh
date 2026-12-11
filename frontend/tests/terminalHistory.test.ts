@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import {
   preserveTerminalHistory,
   scrollScreenIntoScrollback,
-  type TerminalHistoryScreen
+  type TerminalHistoryScreen,
+  type TerminalHistoryState
 } from '../src/utils/terminalHistory.ts'
 
 // `lines` is indexed like the real buffer: 0 is the oldest scrollback row and
@@ -68,3 +69,22 @@ assert.equal(
   scrollScreenIntoScrollback(fakeScreen({ rows: 2, lines: ['older', 'older', 'visible', ''], baseY: 2 })),
   '\x1b[2;1H\r\n\x1b[H'
 )
+
+// PTY framing is arbitrary. Each split of a history sequence behaves just
+// like the complete sequence, even if xterm has not updated its active buffer.
+for (const sequence of ['\x1b[2J', '\x1b[3J', '\x1b[?1049h', '\x1b[?1047h', '\x1b[?47h']) {
+  const expected = preserveTerminalHistory(twoRows, `${sequence}done`)
+  for (let split = 1; split < sequence.length; split += 1) {
+    const state: TerminalHistoryState = { altScreen: false }
+    assert.equal(preserveTerminalHistory(twoRows, sequence.slice(0, split), state), '')
+    assert.equal(preserveTerminalHistory(twoRows, `${sequence.slice(split)}done`, state), expected)
+    assert.equal(state.altScreen, sequence.endsWith('h'))
+  }
+}
+
+const altState: TerminalHistoryState = { altScreen: false }
+assert.equal(preserveTerminalHistory(twoRows, '\x1b[?104', altState), '')
+assert.equal(preserveTerminalHistory(twoRows, '9h\x1b[3J\x1b[?1049', altState), '\x1b[?1049h\x1b[3J')
+assert.equal(preserveTerminalHistory(twoRows, 'l\x1b[3J', altState), '\x1b[?1049l')
+assert.equal(preserveTerminalHistory(twoRows, '\x1b[', altState), '')
+assert.equal(preserveTerminalHistory(twoRows, '31mred', altState), '\x1b[31mred')

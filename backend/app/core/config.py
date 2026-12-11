@@ -163,7 +163,7 @@ def load_settings(
         data["workspace"]["root"] = str(workspace_root or env_root)
 
     env_debug = os.getenv("CHEMSSH_DEBUG")
-    if env_debug is not None:
+    if env_debug and env_debug.strip():
         data.setdefault("server", {})
         data["server"]["debug"] = _env_truthy(env_debug)
 

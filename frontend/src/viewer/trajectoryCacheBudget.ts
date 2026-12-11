@@ -171,7 +171,6 @@ export class TrajectoryCacheBudget {
     entry.owner.entries.delete(entry.frame.frame_index)
     entry.owner.bytes -= entry.bytes
     this.used -= entry.bytes
-    entry.owner.changed()
   }
 
   registerViewer(changed: () => void = () => {}) {
@@ -218,29 +217,32 @@ export class TrajectoryCacheBudget {
         const entry = state.entries.get(index)
         if (!entry) return undefined
         this.remove(entry)
+        changed()
         return entry.frame
       },
       set: (frame: CachedTrajectoryFrame) => {
         if (state.disposed) return false
         const bytes = estimateCachedFrameBytes(frame)
-        const previous = state.entries.get(frame.frame_index)
-        if (previous) this.remove(previous)
         const viewerCap = this.singleViewerCap()
         if (!Number.isSafeInteger(bytes) || bytes + state.denseBytes > viewerCap || bytes + this.reserved > this.totalLimit) return false
+        const previous = state.entries.get(frame.frame_index)
+        if (previous) this.remove(previous)
         for (const entry of this.lru.keys()) {
           if (state.bytes + bytes <= viewerCap) break
           if (entry.owner === state) this.remove(entry)
         }
+        const changedViewers = new Set([state])
         for (const entry of this.lru.keys()) {
           if (this.used + bytes <= this.totalLimit) break
           this.remove(entry)
+          changedViewers.add(entry.owner)
         }
         const entry = { owner: state, frame, bytes }
         state.entries.set(frame.frame_index, entry)
         this.lru.set(entry, true)
         state.bytes += bytes
         this.used += bytes
-        changed()
+        for (const viewer of changedViewers) viewer.changed()
         return true
       },
       values: function* () {
@@ -248,9 +250,10 @@ export class TrajectoryCacheBudget {
       },
       reset,
       dispose: () => {
-        reset()
+        if (state.disposed) return
         state.disposed = true
         this.viewers.delete(state)
+        reset()
       }
     }
   }

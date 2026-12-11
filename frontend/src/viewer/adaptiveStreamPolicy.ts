@@ -4,6 +4,7 @@ export const RAW_MIN_BYTES_PER_SEC = 80 * 1024 * 1024
 export const COMPRESSED_MIN_BYTES_PER_SEC = 5 * 1024 * 1024
 export const PROBE_STALL_MS = 900
 export const MIN_SAMPLE_BYTES = 256 * 1024
+export const SAMPLE_MAX_AGE_MS = 60_000
 
 const SAMPLE_WEIGHT = 0.35
 // Fetch exposes decoded bytes, not Brotli wire size. Approximate link throughput
@@ -12,9 +13,15 @@ const COMPRESSED_RATIO_ESTIMATE = 4
 
 export class AdaptiveStreamPolicy {
   private bytesPerSecond: number | undefined
+  private lastSampleAt = 0
+  private readonly now: () => number
+
+  constructor(now = () => performance.now()) {
+    this.now = now
+  }
 
   preferredTier(): AdaptiveStreamTier {
-    const rate = this.bytesPerSecond
+    const rate = this.freshRate(this.now())
     if (rate === undefined || rate >= RAW_MIN_BYTES_PER_SEC) return 'raw'
     return rate >= COMPRESSED_MIN_BYTES_PER_SEC ? 'qdelta16' : 'weak'
   }
@@ -25,10 +32,17 @@ export class AdaptiveStreamPolicy {
     const bytes = rawEquivalentBytes / (options?.compressed ? COMPRESSED_RATIO_ESTIMATE : 1)
     const sample = bytes * 1000 / elapsedMs
     if (!Number.isFinite(sample)) return this.preferredTier()
-    this.bytesPerSecond = this.bytesPerSecond === undefined
+    const now = this.now()
+    const previous = this.freshRate(now)
+    this.bytesPerSecond = previous === undefined
       ? sample
-      : this.bytesPerSecond * (1 - SAMPLE_WEIGHT) + sample * SAMPLE_WEIGHT
+      : previous * (1 - SAMPLE_WEIGHT) + sample * SAMPLE_WEIGHT
+    this.lastSampleAt = now
     return this.preferredTier()
+  }
+
+  private freshRate(now: number): number | undefined {
+    return now - this.lastSampleAt < SAMPLE_MAX_AGE_MS ? this.bytesPerSecond : undefined
   }
 
   computeSkeletonStride(nFrames: number, targetFrames = 256): number {
@@ -37,6 +51,7 @@ export class AdaptiveStreamPolicy {
 
   reset(): void {
     this.bytesPerSecond = undefined
+    this.lastSampleAt = 0
   }
 }
 

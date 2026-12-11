@@ -273,11 +273,11 @@ const draft = reactive<{
   style: DynamicDisplayStyle
   anchor_type: 'atoms' | 'elements'
   anchor_atoms: number[]
-  radius: number
+  radius: number | null
   outside: boolean
   expand_fragments: boolean
   operator: CoordOperator
-  count: number
+  count: number | null
   axis: 'x' | 'y' | 'z'
   fractional: boolean
   invert: boolean
@@ -301,9 +301,13 @@ const draft = reactive<{
 const draftFormulasText = ref('H2O')
 const draftAnchorElementsText = ref('')
 const draftElementsText = ref('')
-const draftSliceMin = ref<number | undefined>(0)
-const draftSliceMax = ref<number | undefined>(10)
-const draftMaxPercent = ref(10)
+const draftSliceMin = ref<number | null>(0)
+const draftSliceMax = ref<number | null>(10)
+const draftMaxPercent = ref<number | null>(10)
+
+function finiteNumber(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
 
 function nextId() {
   return `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
@@ -352,11 +356,11 @@ function startEdit(rule: DynamicDisplayRule) {
   draft.style = rule.style
   draft.anchor_type = rule.anchor_type ?? 'elements'
   draft.anchor_atoms = [...(rule.anchor_atoms ?? [])]
-  draft.radius = rule.radius ?? 3.5
+  draft.radius = finiteNumber(rule.radius) ?? 3.5
   draft.outside = Boolean(rule.outside)
   draft.expand_fragments = rule.expand_fragments ?? true
   draft.operator = rule.operator ?? 'ne'
-  draft.count = rule.count ?? 2
+  draft.count = finiteNumber(rule.count) ?? 2
   draft.axis = rule.axis ?? 'z'
   draft.fractional = Boolean(rule.fractional)
   draft.invert = Boolean(rule.invert)
@@ -364,9 +368,9 @@ function startEdit(rule: DynamicDisplayRule) {
   draftFormulasText.value = (rule.formulas ?? []).join(', ')
   draftAnchorElementsText.value = (rule.anchor_elements ?? []).join(', ')
   draftElementsText.value = (rule.elements ?? []).join(', ')
-  draftSliceMin.value = rule.min_val ?? undefined
-  draftSliceMax.value = rule.max_val ?? undefined
-  draftMaxPercent.value = Math.round((rule.max_fraction ?? 0.05) * 100)
+  draftSliceMin.value = finiteNumber(rule.min_val)
+  draftSliceMax.value = finiteNumber(rule.max_val)
+  draftMaxPercent.value = Math.round((finiteNumber(rule.max_fraction) ?? 0.05) * 100)
   editorOpen.value = true
 }
 
@@ -390,23 +394,23 @@ function commitDraft() {
       ? (draft.anchor_atoms.length ? draft.anchor_atoms : [...props.selectedAtoms])
       : []
     newRule.anchor_elements = draft.anchor_type === 'elements' ? parseCsv(draftAnchorElementsText.value) : []
-    newRule.radius = draft.radius
+    newRule.radius = finiteNumber(draft.radius) ?? 3.5
     newRule.outside = draft.outside
     newRule.expand_fragments = draft.expand_fragments
   } else if (draft.type === 'coordination') {
     newRule.elements = parseCsv(draftElementsText.value)
     newRule.operator = draft.operator
-    newRule.count = draft.count
+    newRule.count = finiteNumber(draft.count) ?? 2
     newRule.expand_fragments = draft.expand_fragments
   } else if (draft.type === 'slice') {
     newRule.axis = draft.axis
-    newRule.min_val = draftSliceMin.value ?? null
-    newRule.max_val = draftSliceMax.value ?? null
+    newRule.min_val = finiteNumber(draftSliceMin.value)
+    newRule.max_val = finiteNumber(draftSliceMax.value)
     newRule.fractional = draft.fractional
     newRule.outside = draft.outside
     newRule.expand_fragments = draft.expand_fragments
   } else if (draft.type === 'minority') {
-    newRule.max_fraction = Math.min(1, Math.max(0.01, draftMaxPercent.value / 100))
+    newRule.max_fraction = Math.min(1, Math.max(0.01, (finiteNumber(draftMaxPercent.value) ?? 10) / 100))
     newRule.invert = draft.invert
   } else if (draft.type === 'element_fixed') {
     newRule.elements = parseCsv(draftElementsText.value)

@@ -21,7 +21,7 @@
         tabindex="0"
         draggable="true"
         :aria-selected="tab.localId === activeTabId"
-        :title="tab.cwd || tab.sessionId || ''"
+        :title="[terminalPathStatus(tab), tab.cwd || tab.sessionId, cwdSyncStatus(tab)].filter(Boolean).join('\n')"
         @click="activateTab(tab.localId)"
         @auxclick.middle.prevent="closeTab(tab.localId)"
         @contextmenu.prevent="openTabContextMenu(tab, $event)"
@@ -44,8 +44,16 @@
           @keydown.stop.esc.prevent="cancelTabRename"
           @blur="commitTabRename(tab)"
         />
+        <button
+          v-else-if="tab.attachRetryPaused && tab.sessionId"
+          class="terminal-tab-label terminal-tab-reconnect"
+          type="button"
+          :aria-label="t('terminal.retryAttach')"
+          :title="t('terminal.attachRetryPaused')"
+          @click.stop="retryTabAttach(tab)"
+        >{{ tabTitle(tab) }} · {{ t('terminal.retryAttach') }}</button>
         <span
-          v-else
+          v-else-if="!tab.attachRetryPaused"
           class="terminal-tab-label"
           @dblclick.stop="props.workspaceMode && startTabRename(tab)"
         >{{ tabTitle(tab) }}</span>
@@ -145,6 +153,12 @@
                 <span>{{ t('terminal.search') }}</span>
               </span>
             </el-dropdown-item>
+            <el-dropdown-item command="clear">
+              <span class="terminal-tools-option">
+                <el-icon><Brush /></el-icon>
+                <span>{{ t('terminal.clear') }}</span>
+              </span>
+            </el-dropdown-item>
           </el-dropdown-menu>
         </template>
       </el-dropdown>
@@ -167,6 +181,10 @@
           <label class="terminal-settings-toggle">
             <span>{{ t('terminal.refreshFilesAfterCommand') }}</span>
             <el-switch v-model="refreshFileManagerAfterCommand" size="small" />
+          </label>
+          <label class="terminal-settings-toggle">
+            <span>{{ t('terminal.silentCdMode') }}</span>
+            <el-switch v-model="silentCdMode" size="small" />
           </label>
           <div class="terminal-settings-submenu">
             <div class="terminal-font-size-header">
@@ -234,6 +252,13 @@
             </template>
           </el-dropdown>
         </div>
+      </div>
+      <div v-if="activeTab" class="terminal-cwd-status" role="status">
+        <span v-if="activeTab.lastSyncedCwd && !activeTab.pendingCwdSync" class="terminal-cwd-status-command">cd</span>
+        <span
+          class="terminal-cwd-status-path"
+          :title="cwdSyncStatus(activeTab) || activeTab.cwd"
+        >{{ terminalPathStatus(activeTab) || cwdSyncStatus(activeTab) || activeTab.cwd }}</span>
       </div>
     </div>
     <!-- 搜索面板独立于终端，可拖动到当前页面（工作台/画板）的任意位置 -->
@@ -325,7 +350,40 @@
         <span class="context-menu-separator" role="separator" />
         <button class="context-menu-item is-danger" type="button" role="menuitem" @click="closeContextTab">
           <el-icon><Close /></el-icon>
-          <span>{{ t('terminal.close') }}</span>
+          <span>{{ t('tabMenu.close') }}</span>
+          <span />
+        </button>
+        <button
+          class="context-menu-item"
+          type="button"
+          role="menuitem"
+          :disabled="!canCloseRightContextTabs"
+          @click="closeRightContextTabs"
+        >
+          <span />
+          <span>{{ t('tabMenu.closeRight') }}</span>
+          <span />
+        </button>
+        <button
+          class="context-menu-item"
+          type="button"
+          role="menuitem"
+          :disabled="!canCloseOtherContextTabs"
+          @click="closeOtherContextTabs"
+        >
+          <span />
+          <span>{{ t('tabMenu.closeOthers') }}</span>
+          <span />
+        </button>
+        <button
+          class="context-menu-item is-danger"
+          type="button"
+          role="menuitem"
+          :disabled="tabs.length === 0"
+          @click="closeAllContextTabs"
+        >
+          <span />
+          <span>{{ t('tabMenu.closeAll') }}</span>
           <span />
         </button>
       </div>
@@ -335,7 +393,7 @@
 
 <script setup lang="ts">
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Ref } from 'vue'
-import { ArrowDown, Close, CopyDocument, EditPen, FolderOpened, FullScreen, Link, MoreFilled, Plus, Search as SearchIcon, Setting } from '@element-plus/icons-vue'
+import { ArrowDown, Brush, Close, CopyDocument, EditPen, FolderOpened, FullScreen, Link, MoreFilled, Plus, Search as SearchIcon, Setting } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { BrowserClipboardProvider, ClipboardAddon, type ClipboardSelectionType } from '@xterm/addon-clipboard'
 import { FitAddon } from '@xterm/addon-fit'
@@ -358,14 +416,19 @@ import { ensureQueueJobsSnapshot, queueJobsSnapshot, queueSchedulerSnapshot, ref
 import { runQueueAction, type QueueJobAction } from '../../api/queue'
 import type { CanvasFileManagerBindingTarget, CanvasTerminalTabBinding } from '../../types/canvasBoard'
 import { useTerminalSettings } from '../../composables/useTerminalSettings'
+import { getAttachFailureAction } from './attachFailure'
+import { buildCdCommand } from '../../utils/shellCommand'
 import { useTerminalTransfer } from '../../composables/useTerminalTransfer'
 import { useTerminalSearch, type SearchableTab } from '../../composables/useTerminalSearch'
 import { afterPaintIdle } from '../../utils/afterPaintIdle'
 import { writePreservingTerminalHistory, type TerminalHistoryState } from '../../utils/terminalHistory'
 
 type TerminalMessage =
+  | { type: 'ready' }
   | { type: 'output'; data: string }
   | { type: 'cwd'; path: string }
+  | { type: 'cwd_sync_result'; request_id: number; path: string | null }
+  | { type: 'cwd_sync_cancelled'; request_id: number; cancelled: boolean }
   | { type: 'command_done'; seq: number; path: string }
   | {
       type: 'transfer_request'
@@ -376,10 +439,11 @@ type TerminalMessage =
       paths?: string[]
       error?: string
     }
-  | { type: 'error'; code?: string; message?: string }
+  | { type: 'error'; code?: string; message?: string; request_id?: number }
   | { type: 'exit'; code?: number | null }
 
 type TerminalSyncMode = 'off' | 'follow' | 'bidirectional'
+type PendingCwdSync = { id: number; path: string; phase: 'queued' | 'cancelling' | 'unconfirmed' }
 
 type SearchMatch = {
   row: number
@@ -392,6 +456,11 @@ type TerminalTab = {
   sessionId: string | null
   customTitle: string
   cwd: string
+  pendingCwdSync: PendingCwdSync | null
+  cwdSyncTimer: number | undefined
+  desiredCwd: string | null
+  cwdSyncUnsupported: boolean
+  lastSyncedCwd: boolean
   syncMode: TerminalSyncMode
   connected: boolean
   interactiveReady: boolean
@@ -404,7 +473,6 @@ type TerminalTab = {
   webglAddon: WebglAddon | null
   webglUnavailable: boolean
   historyState: TerminalHistoryState
-  binaryDecoder: TextDecoder
   searchMatches: SearchMatch[]
   searchCurrentIndex: number
   socket: WebSocket | null
@@ -426,6 +494,8 @@ type TerminalTab = {
   searchHighlightTimer: number
   boundFileManagerId: string | null
   lastRecoveryStartedAt: number
+  attachRetryCount: number
+  attachRetryPaused: boolean
   // Bumped every time the tab is intentionally torn down (disposeTab / closeTab).
   // The WebSocket handlers compare against the generation they captured at open
   // time to tell an unexpected drop (server restart, network blip) apart from a
@@ -438,7 +508,13 @@ type TerminalTab = {
 }
 
 const SYSTEM_CLIPBOARD_SELECTION = 'c' as ClipboardSelectionType
+const TERMINAL_READY_PROTOCOL = 'chemssh-terminal-ready'
 const TERMINAL_RECOVERY_MIN_INTERVAL_MS = 5000
+const TERMINAL_ATTACH_RETRY_MS = 350
+const TERMINAL_ATTACH_RETRY_LIMIT = 5
+const CWD_SYNC_TIMEOUT_MS = 30_000
+const CWD_CANCEL_TIMEOUT_MS = 5_000
+let cwdSyncRequestId = 0
 
 const props = defineProps<{
   initialCwd?: string | null
@@ -451,6 +527,7 @@ const props = defineProps<{
   transferUploadHandler?: (path: string, files: File[]) => Promise<void>
   deferInit?: boolean
   workspaceMode?: boolean
+  workspaceFollowPath?: (tabId: string) => string | null
 }>()
 
 const emit = defineEmits<{
@@ -488,11 +565,10 @@ const {
   vimCompatibilityMode,
   autoCopySelection,
   refreshFileManagerAfterCommand,
+  silentCdMode,
   setTerminalFontSize,
   storeTerminalFontSize,
-  storeVimCompatibilityMode,
-  storeAutoCopySelection,
-  storeRefreshFileManagerAfterCommand
+  storeVimCompatibilityMode
 } = useTerminalSettings()
 
 const largeOpen = ref(false)
@@ -649,7 +725,7 @@ watch(
   path => {
     if (props.workspaceMode || !path) return
     for (const tab of tabs.value) {
-      if (!tab.boundFileManagerId && isTabFollowingFileManager(tab) && tab.cwd !== path) sendTabSyncCwd(tab, path)
+      if (!tab.boundFileManagerId && isTabFollowingFileManager(tab)) syncTabCwdToPath(tab, path)
     }
   }
 )
@@ -723,14 +799,6 @@ watch(vimCompatibilityMode, value => {
   storeVimCompatibilityMode(value)
 })
 
-watch(autoCopySelection, value => {
-  storeAutoCopySelection(value)
-})
-
-watch(refreshFileManagerAfterCommand, value => {
-  storeRefreshFileManagerAfterCommand(value)
-})
-
 watch(
   [searchTerm, searchCaseSensitive, searchRegex],
   () => {
@@ -758,6 +826,11 @@ function createEmptyTab(cwd?: string, preferredId?: string): TerminalTab {
     sessionId: null,
     customTitle: '',
     cwd: usableWorkspacePath(cwd ?? (props.workspaceMode ? (activeTab.value?.cwd || preferredCwd.value) : preferredCwd.value)),
+    pendingCwdSync: null,
+    cwdSyncTimer: undefined,
+    desiredCwd: null,
+    cwdSyncUnsupported: false,
+    lastSyncedCwd: false,
     syncMode: props.workspaceMode ? 'bidirectional' : 'off',
     connected: false,
     interactiveReady: false,
@@ -770,7 +843,6 @@ function createEmptyTab(cwd?: string, preferredId?: string): TerminalTab {
     webglAddon: null,
     webglUnavailable: false,
     historyState: { altScreen: false },
-    binaryDecoder: markRaw(new TextDecoder('utf-8')),
     searchMatches: [],
     searchCurrentIndex: -1,
     socket: null,
@@ -792,6 +864,8 @@ function createEmptyTab(cwd?: string, preferredId?: string): TerminalTab {
     searchHighlightTimer: 0,
     boundFileManagerId: null,
     lastRecoveryStartedAt: 0,
+    attachRetryCount: 0,
+    attachRetryPaused: false,
     disposalGen: 0,
     recovering: false
   }
@@ -988,9 +1062,14 @@ function handleTerminalClipboardKey(term: Terminal, event: KeyboardEvent): boole
   if (key === 'v' || event.code === 'KeyV') {
     event.preventDefault()
     event.stopPropagation()
-    navigator.clipboard.readText().then(text => {
+    const clipboard = navigator.clipboard
+    if (!clipboard?.readText) {
+      ElMessage.warning(t('terminal.clipboardUnavailable'))
+      return false
+    }
+    clipboard.readText().then(text => {
       if (text) term.paste(text)
-    }).catch(() => undefined)
+    }).catch(() => ElMessage.warning(t('terminal.clipboardUnavailable')))
     return false
   }
   return true
@@ -1113,7 +1192,8 @@ async function initializeTabTerminal(tab: TerminalTab) {
   tab.clipboardAddon = clipboardAddon
   tab.bufferChangeDisposable = terminal.buffer.onBufferChange(buffer => {
     const alt = buffer.type === 'alternate'
-    tab.historyState.altScreen = alt
+    // xterm processes writes asynchronously. Don't overwrite the history
+    // guard's stream-order state with a buffer event for an earlier write.
     host.classList.toggle('is-alt-screen', alt)
     if (!alt) terminal.scrollToBottom()
   })
@@ -1143,24 +1223,32 @@ async function initializeTabTerminal(tab: TerminalTab) {
 
 async function startTabSession(tab: TerminalTab) {
   if (!tab.terminal || tab.starting || tab.sessionId) return
+  const terminal = tab.terminal
+  const generation = tab.disposalGen
   tab.starting = true
   tab.awaitingVisibleShellOutput = true
   tab.interactiveReady = false
   try {
     fitTabTerminal(tab)
     await cleanupDetachedSessions()
+    if (tab.disposalGen !== generation) return
     const session = await createTerminalSession({
       cwd: usableWorkspacePath(tab.cwd || preferredCwd.value),
-      rows: tab.terminal.rows,
-      cols: tab.terminal.cols,
+      rows: terminal.rows,
+      cols: terminal.cols,
       vim_compatibility: vimCompatibilityMode.value
     })
+    if (tab.disposalGen !== generation) {
+      void closeTerminalSession(session.session_id).catch(() => undefined)
+      return
+    }
     attachTabSession(tab, session)
   } catch (error) {
+    if (tab.disposalGen !== generation) return
     tab.awaitingVisibleShellOutput = false
-    tab.terminal.writeln(`\r\n${t('terminal.startFailed')}: ${error instanceof Error ? error.message : String(error)}`)
+    terminal.writeln(`\r\n${t('terminal.startFailed')}: ${error instanceof Error ? error.message : String(error)}`)
   } finally {
-    tab.starting = false
+    if (tab.disposalGen === generation) tab.starting = false
   }
 }
 
@@ -1182,6 +1270,7 @@ async function recoverTabSession(tab: TerminalTab) {
   tab.recovering = true
   tab.lastRecoveryStartedAt = now
   tab.disposalGen += 1
+  const generation = tab.disposalGen
   closeTabSocket(tab)
   tab.sessionId = null
   tab.connected = false
@@ -1195,6 +1284,7 @@ async function recoverTabSession(tab: TerminalTab) {
     // The backend may already have dropped this session.
   }
   try {
+    if (tab.disposalGen !== generation) return
     await startTabSession(tab)
   } finally {
     // startTabSession flips `starting`; recovering is cleared on a successful
@@ -1208,6 +1298,7 @@ function pauseTabAutoRecovery(tab: TerminalTab, sessionId: string) {
   tab.disposalGen += 1
   closeTabSocket(tab)
   tab.sessionId = null
+  tab.attachRetryPaused = false
   tab.connected = false
   tab.starting = false
   tab.recovering = false
@@ -1217,14 +1308,28 @@ function pauseTabAutoRecovery(tab: TerminalTab, sessionId: string) {
 }
 
 function attachTabSession(tab: TerminalTab, session: TerminalSession) {
+  tab.attachRetryPaused = false
   tab.sessionId = session.session_id
   tab.cwd = session.cwd
   tab.exited = false
+  tab.cwdSyncUnsupported = false
+  emitTerminalBindingSummary()
   connectTabSocket(tab, session.session_id)
 }
 
-function connectTabSocket(tab: TerminalTab, id: string) {
-  closeTabSocket(tab)
+function retryTabAttach(tab: TerminalTab) {
+  const id = tab.sessionId
+  if (!id || !tab.attachRetryPaused || tab.connected) return
+  tab.attachRetryPaused = false
+  tab.attachRetryCount = 0
+  connectTabSocket(tab, id)
+}
+
+function connectTabSocket(tab: TerminalTab, id: string, retryingAttach = false) {
+  if (!retryingAttach) {
+    closeTabSocket(tab)
+    tab.attachRetryCount = 0
+  }
   // Snapshot the disposal generation at open time. If the WebSocket closes and
   // this number has not advanced, the close was NOT caused by an intentional
   // teardown (disposeTab/closeTab bump it) — it was an unexpected drop, so the
@@ -1232,36 +1337,86 @@ function connectTabSocket(tab: TerminalTab, id: string) {
   const openGen = tab.disposalGen
   let ws: WebSocket
   try {
-    ws = markRaw(new WebSocket(terminalWebSocketUrl(id, { binary: true })))
+    ws = markRaw(new WebSocket(terminalWebSocketUrl(id, { binary: true }), TERMINAL_READY_PROTOCOL))
     ws.binaryType = 'arraybuffer'
   } catch (error) {
+    if (retryingAttach) {
+      tab.awaitingVisibleShellOutput = false
+      ElMessage.warning(t('terminal.attachRetryPaused'))
+      return
+    }
     tab.sessionId = null
     tab.cwd = ''
-    void closeTerminalSession(id)
+    void closeTerminalSession(id).catch(() => undefined)
     throw error
   }
   tab.socket = ws
+  const decoder = new TextDecoder('utf-8')
 
-  ws.onopen = () => {
-    if (tab.socket !== ws) return
+  const markAttached = () => {
+    if (tab.socket !== ws || tab.connected) return
     tab.connected = true
     tab.recovering = false
+    if (ws.protocol === TERMINAL_READY_PROTOCOL) tab.attachRetryCount = 0
     markTabInteractive(tab)
     void requestTabFit(tab)
-    const managerPath = fileManagerPathForTab(tab)
-    if (isTabFollowingFileManager(tab) && managerPath && tab.cwd !== managerPath) {
-      sendTabSyncCwd(tab, managerPath)
+    const managerPath = props.workspaceMode
+      ? (tab.desiredCwd || props.workspaceFollowPath?.(tab.localId))
+      : (isTabFollowingFileManager(tab) && fileManagerPathForTab(tab))
+    if (managerPath) {
+      syncTabCwdToPath(tab, managerPath)
     }
   }
 
-  ws.onmessage = event => {
-    handleTabSocketMessage(tab, event.data)
+  ws.onopen = () => {
+    // Legacy servers do not negotiate the attachment acknowledgement.
+    if (!ws.protocol) markAttached()
   }
 
-  ws.onclose = () => {
+  ws.onmessage = event => {
+    if (tab.socket !== ws || tab.exited) return
+    handleTabSocketMessage(tab, event.data, decoder, markAttached)
+  }
+
+  ws.onclose = event => {
     if (tab.socket !== ws) return
     tab.connected = false
+    if (event.code === 1013 && openGen === tab.disposalGen && tab.sessionId === id && !tab.exited) {
+      tab.attachRetryCount += 1
+      const action = getAttachFailureAction(event.code, tab.attachRetryCount, TERMINAL_ATTACH_RETRY_LIMIT)
+      if (action === 'retry') {
+        window.setTimeout(() => {
+          if (tab.socket === ws && openGen === tab.disposalGen && tab.sessionId === id && !tab.exited) {
+            connectTabSocket(tab, id, true)
+          }
+        }, TERMINAL_ATTACH_RETRY_MS)
+      } else if (action === 'pause') {
+        // 1013 means this live session is already attached elsewhere. Do not
+        // delete/recreate it: that would terminate the other websocket's PTY.
+        // Keep the session id so the user can retry after the competing attach
+        // is gone, and stop this socket from triggering generic stale recovery.
+        if (openGen === tab.disposalGen && tab.sessionId === id && !tab.exited) {
+          tab.disposalGen += 1
+          tab.socket = null
+          tab.attachRetryPaused = true
+          clearPendingCwdSync(tab, false)
+          resetTabInteraction(tab)
+        }
+      } else {
+        void recoverTabSession(tab)
+      }
+      return
+    }
+    clearPendingCwdSync(tab, false)
     resetTabInteraction(tab)
+    if (tab.attachRetryPaused) {
+      tab.attachRetryPaused = false
+      tab.sessionId = null
+      tab.starting = false
+      tab.recovering = false
+      tab.terminal?.writeln(`\r\n${t('terminal.attachRetryPaused')}`)
+      return
+    }
     if (tab.recovering && tab.sessionId === id) {
       pauseTabAutoRecovery(tab, id)
       return
@@ -1282,11 +1437,11 @@ function connectTabSocket(tab: TerminalTab, id: string) {
   }
 }
 
-function handleTabSocketMessage(tab: TerminalTab, raw: string | ArrayBuffer) {
+function handleTabSocketMessage(tab: TerminalTab, raw: string | ArrayBuffer, decoder: TextDecoder, markAttached: () => void) {
   if (!tab.terminal) return
 
   if (raw instanceof ArrayBuffer) {
-    const data = tab.binaryDecoder.decode(new Uint8Array(raw), { stream: true })
+    const data = decoder.decode(new Uint8Array(raw), { stream: true })
     if (!data) return
     writePreservingTerminalHistory(tab.terminal, data, tab.historyState)
     if (!tab.interactiveReady && hasVisibleTerminalContent(data)) markTabInteractive(tab)
@@ -1303,7 +1458,9 @@ function handleTabSocketMessage(tab: TerminalTab, raw: string | ArrayBuffer) {
     return
   }
 
-  if (message.type === 'output') {
+  if (message.type === 'ready') {
+    markAttached()
+  } else if (message.type === 'output') {
     // Screen-wiping programs must not take the tab's scrollback with them.
     writePreservingTerminalHistory(tab.terminal, message.data, tab.historyState)
     if (!tab.interactiveReady && hasVisibleTerminalContent(message.data)) markTabInteractive(tab)
@@ -1312,11 +1469,54 @@ function handleTabSocketMessage(tab: TerminalTab, raw: string | ArrayBuffer) {
     }
   } else if (message.type === 'cwd') {
     applyTabCwd(tab, message.path)
+  } else if (message.type === 'cwd_sync_result') {
+    const isLatest = tab.pendingCwdSync?.id === message.request_id
+    if (isLatest) clearPendingCwdSync(tab)
+    if (message.path) {
+      // This is a response to a file-side navigation, not a directive to
+      // navigate the companion again. In particular, the actual cwd of a
+      // superseded or claimed request must not roll back the file pane.
+      applyTabCwd(tab, message.path, false)
+      tab.lastSyncedCwd = true
+    } else if (isLatest) {
+      ElMessage.warning(t('terminal.cwdSyncFailed'))
+    }
+  } else if (message.type === 'cwd_sync_cancelled') {
+    if (tab.pendingCwdSync?.id !== message.request_id || tab.pendingCwdSync.phase === 'queued') return
+    if (message.cancelled) {
+      clearPendingCwdSync(tab)
+      ElMessage.warning(t('terminal.cwdSyncTimedOut'))
+    } else {
+      markCwdSyncUnconfirmed(tab)
+    }
   } else if (message.type === 'command_done') {
     handleTabCommandDone(tab, message.path)
   } else if (message.type === 'transfer_request') {
     void handleTransferRequestComposable(tab, message)
   } else if (message.type === 'error') {
+    if (message.code === 'INVALID_MESSAGE_TYPE' && tab.pendingCwdSync && message.message?.endsWith(': queue_cwd')) {
+      tab.cwdSyncUnsupported = true
+      clearPendingCwdSync(tab)
+      ElMessage.warning(t('terminal.cwdSyncNeedsUpdatedServer'))
+      return
+    }
+    if (message.code === 'INVALID_MESSAGE_TYPE' && tab.pendingCwdSync?.phase === 'cancelling' && message.message?.endsWith(': cancel_cwd')) {
+      markCwdSyncUnconfirmed(tab)
+      return
+    }
+    if (message.request_id !== undefined) {
+      if (message.request_id !== tab.pendingCwdSync?.id) return
+      if (tab.pendingCwdSync.phase !== 'queued') {
+        markCwdSyncUnconfirmed(tab)
+        return
+      }
+      if (message.code === 'TERMINAL_SYNC_UNSUPPORTED') tab.cwdSyncUnsupported = true
+      clearPendingCwdSync(tab)
+      ElMessage.warning(message.message || t('terminal.cwdSyncFailed'))
+      return
+    }
+    // 1013 closes a rejected attachment; the close handler retries the same id.
+    if (message.code === 'TERMINAL_SESSION_ATTACHED') return
     tab.awaitingVisibleShellOutput = false
     tab.terminal.writeln(`\r\n[${message.code ?? 'ERROR'}] ${message.message ?? ''}`)
     // The server could not find / no longer owns this session. This happens
@@ -1333,6 +1533,8 @@ function handleTabSocketMessage(tab: TerminalTab, raw: string | ArrayBuffer) {
   } else if (message.type === 'exit') {
     tab.connected = false
     tab.exited = true
+    clearPendingCwdSync(tab)
+    resetTerminalOutputStream(tab)
     resetTabInteraction(tab)
     tab.terminal.writeln(`\r\n${t('terminal.exited')}`)
   }
@@ -1427,8 +1629,11 @@ async function disposeTab(tab: TerminalTab, closeSession: boolean) {
 }
 
 function closeTabSocket(tab: TerminalTab) {
+  clearPendingCwdSync(tab, false)
+  tab.lastSyncedCwd = false
   const socket = tab.socket
   if (!socket) return
+  resetTerminalOutputStream(tab)
   socket.onopen = null
   socket.onmessage = null
   socket.onclose = null
@@ -1439,16 +1644,24 @@ function closeTabSocket(tab: TerminalTab) {
   tab.socket = null
 }
 
+function resetTerminalOutputStream(tab: TerminalTab) {
+  tab.historyState.altScreen = false
+  tab.historyState.pendingEscape = ''
+  // Cancel a partial escape in xterm and leave the old program's alternate
+  // buffer without clearing the normal buffer's scrollback.
+  tab.terminal?.write('\x18\x1b[?1049l\x1b[?1047l\x1b[?47l')
+}
+
 function toggleTabSync(tab: TerminalTab) {
   const nextMode = nextSyncMode(tab.syncMode)
   tab.syncMode = nextMode
   const managerPath = fileManagerPathForTab(tab)
   if (nextMode === 'follow' && managerPath) {
-    sendTabSyncCwd(tab, managerPath)
+    syncTabCwdToPath(tab, managerPath)
     emitTerminalBindingSummary()
     return
   }
-  if (nextMode === 'bidirectional' && tab.cwd && tab.cwd !== managerPath) {
+  if (nextMode === 'bidirectional' && !tab.pendingCwdSync && tab.cwd && tab.cwd !== managerPath) {
     emitTabCwdChange(tab, tab.cwd)
   }
   emitTerminalBindingSummary()
@@ -1471,7 +1684,7 @@ function handleTabBindCommand(tab: TerminalTab, command: unknown) {
   tab.boundFileManagerId = managerId || null
   if (tab.boundFileManagerId && tab.syncMode === 'off') tab.syncMode = 'follow'
   const path = fileManagerPathForTab(tab)
-  if (path && isTabFollowingFileManager(tab) && tab.cwd !== path) sendTabSyncCwd(tab, path)
+  if (path && isTabFollowingFileManager(tab)) syncTabCwdToPath(tab, path)
   emitTerminalBindingSummary()
 }
 
@@ -1521,8 +1734,8 @@ function syncTabsWithBoundFileManagers() {
       continue
     }
     const path = fileManagerPathForTab(tab)
-    if (tab.boundFileManagerId && path && isTabFollowingFileManager(tab) && tab.cwd !== path) {
-      sendTabSyncCwd(tab, path)
+    if (tab.boundFileManagerId && path && isTabFollowingFileManager(tab)) {
+      syncTabCwdToPath(tab, path)
     }
   }
   emitTerminalBindingSummary()
@@ -1544,10 +1757,12 @@ function isTabFollowingFileManager(tab: TerminalTab) {
   return tab.syncMode === 'follow' || tab.syncMode === 'bidirectional'
 }
 
-function applyTabCwd(tab: TerminalTab, path: string) {
+function applyTabCwd(tab: TerminalTab, path: string, follow = !tab.pendingCwdSync) {
   if (!path) return
+  if (tab.cwd !== path) tab.lastSyncedCwd = false
   tab.cwd = path
   emitTerminalBindingSummary()
+  if (!follow) return
   if (props.workspaceMode) {
     if (isUsableWorkspacePath(path)) emit('tab-cwd-change', tab.localId, path)
     return
@@ -1566,6 +1781,11 @@ function handleTabCommandDone(tab: TerminalTab, path: string) {
     return
   }
   if (!isTabFollowingFileManager(tab)) return
+  if (tab.pendingCwdSync) {
+    // Refresh the command's directory without overriding the queued navigation.
+    if (isUsableWorkspacePath(path)) emit('refresh-file-manager', null, path)
+    return
+  }
   const managerPath = fileManagerPathForTab(tab)
   const refreshPath = tab.syncMode === 'bidirectional'
     ? usableWorkspacePath(path || tab.cwd || managerPath)
@@ -1591,24 +1811,114 @@ function hasVisibleTerminalContent(data: string) {
 }
 
 function sendTabSocketMessage(tab: TerminalTab, payload: Record<string, unknown>) {
-  if (!tab.socket || tab.socket.readyState !== WebSocket.OPEN) return
+  if (!tab.connected || tab.socket?.readyState !== WebSocket.OPEN) return
   tab.socket.send(JSON.stringify(payload))
 }
 
 function sendTabInput(tab: TerminalTab, data: string) {
-  if (!data || !tab.socket || tab.socket.readyState !== WebSocket.OPEN) return
+  if (!data || !tab.connected || tab.socket?.readyState !== WebSocket.OPEN) return
   tab.socket.send(textEncoder.encode(data))
 }
 
-function sendTabSyncCwd(tab: TerminalTab, path: string) {
+function sendTabSyncCwd(tab: TerminalTab, path: string): boolean {
+  if (!isUsableWorkspacePath(path)) return false
+  // Workspace companion navigation can finish while the socket is missing;
+  // retain its latest intent independently of the current shell/session.
+  if (props.workspaceMode) tab.desiredCwd = path
+  if (!tab.connected || tab.socket?.readyState !== WebSocket.OPEN || tab.cwdSyncUnsupported) return false
+  const pending = tab.pendingCwdSync
+  const normalizedPath = normalizeDirectoryPath(path)
+  if (pending?.phase === 'queued' && normalizeDirectoryPath(pending.path) === normalizedPath) return true
+  if (!pending && normalizeDirectoryPath(tab.cwd) === normalizedPath) {
+    tab.desiredCwd = null
+    return true
+  }
+  const id = ++cwdSyncRequestId
+  // If validation of the new target fails, the server must not retain the
+  // previous request and apply it later. Superseded acknowledgements are ignored.
+  if (pending?.phase === 'queued') {
+    sendTabSocketMessage(tab, { type: 'cancel_cwd', request_id: pending.id })
+  }
+  clearPendingCwdSync(tab, false)
+  tab.pendingCwdSync = { id, path, phase: 'queued' }
+  // An older backend must reject this instead of injecting a legacy sync_cwd into the PTY.
+  sendTabSocketMessage(tab, { type: 'queue_cwd', path, request_id: id })
+  tab.cwdSyncTimer = window.setTimeout(() => {
+    if (tab.pendingCwdSync?.id !== id) return
+    tab.pendingCwdSync.phase = 'cancelling'
+    sendTabSocketMessage(tab, { type: 'cancel_cwd', request_id: id })
+    tab.cwdSyncTimer = window.setTimeout(() => {
+      if (tab.pendingCwdSync?.id === id) markCwdSyncUnconfirmed(tab)
+    }, CWD_CANCEL_TIMEOUT_MS)
+  }, CWD_SYNC_TIMEOUT_MS)
+  return true
+}
+
+function syncTabCwdToPath(tab: TerminalTab, path: string) {
+  if (silentCdMode.value) {
+    sendTabSyncCwd(tab, path)
+    return
+  }
   if (!isUsableWorkspacePath(path)) return
-  tab.cwd = path
-  sendTabSocketMessage(tab, { type: 'sync_cwd', path })
-  emitTerminalBindingSummary()
+  if (props.workspaceMode) tab.desiredCwd = path
+  if (!tab.connected || tab.socket?.readyState !== WebSocket.OPEN) return
+  clearPendingCwdSync(tab)
+  if (normalizeDirectoryPath(tab.cwd) === normalizeDirectoryPath(path)) return
+  tab.lastSyncedCwd = false
+  sendTabInput(tab, buildCdCommand(path))
+}
+
+function clearPendingCwdSync(tab: TerminalTab, clearDesired = true) {
+  if (tab.cwdSyncTimer !== undefined) window.clearTimeout(tab.cwdSyncTimer)
+  tab.cwdSyncTimer = undefined
+  if (clearDesired && tab.pendingCwdSync) tab.desiredCwd = null
+  tab.pendingCwdSync = null
+}
+
+function markCwdSyncUnconfirmed(tab: TerminalTab) {
+  if (!tab.pendingCwdSync || tab.pendingCwdSync.phase === 'unconfirmed') return
+  if (tab.cwdSyncTimer !== undefined) window.clearTimeout(tab.cwdSyncTimer)
+  tab.cwdSyncTimer = undefined
+  tab.pendingCwdSync.phase = 'unconfirmed'
+  tab.desiredCwd = null
+  ElMessage.warning(t('terminal.cwdSyncUnconfirmed'))
+}
+
+function cwdSyncStatus(tab: TerminalTab) {
+  const pending = tab.pendingCwdSync
+  if (!pending || pending.phase === 'unconfirmed') return ''
+  return t(pending.phase === 'queued' ? 'terminal.cwdSyncPending' : 'terminal.cwdSyncCancelling', { path: pending.path })
+}
+
+function terminalPathStatus(tab: TerminalTab) {
+  if (tab.pendingCwdSync) return cwdSyncStatus(tab)
+  if (tab.lastSyncedCwd) return t('terminal.cwdSyncPromptPending', { path: tab.cwd })
+  return ''
 }
 
 function handleTerminalToolCommand(command: unknown) {
-  if (command === 'search') openSearchPanel()
+  if (command === 'search') {
+    openSearchPanel()
+    return
+  }
+  if (command === 'clear') {
+    clearActiveTerminal()
+  }
+}
+
+function clearActiveTerminal() {
+  const tab = activeTab.value
+  if (!tab?.terminal) return
+  tab.terminal.clear()
+  if (searchOpen.value) {
+    if (searchTerm.value) {
+      performSearch()
+    } else {
+      clearAllSearchHighlights()
+      updateSearchStatus()
+    }
+  }
+  tab.terminal.focus()
 }
 
 function openSearchPanel() {
@@ -1913,12 +2223,24 @@ function cancelTabRename() {
 }
 
 function openTabContextMenu(tab: TerminalTab, event: MouseEvent) {
-  const menuWidth = 196
-  const menuHeight = 160
+  const menuWidth = 204
+  const menuHeight = 272
   const x = Math.min(Math.max(8, event.clientX), Math.max(8, window.innerWidth - menuWidth - 8))
   const y = Math.min(Math.max(8, event.clientY), Math.max(8, window.innerHeight - menuHeight - 8))
   tabContextMenu.value = { visible: true, x, y, tabId: tab.localId }
 }
+
+const contextMenuTabIndex = computed(() =>
+  tabContextMenu.value.tabId
+    ? tabs.value.findIndex(item => item.localId === tabContextMenu.value.tabId)
+    : -1
+)
+const canCloseRightContextTabs = computed(() =>
+  contextMenuTabIndex.value >= 0 && contextMenuTabIndex.value < tabs.value.length - 1
+)
+const canCloseOtherContextTabs = computed(() =>
+  contextMenuTabIndex.value >= 0 && tabs.value.length > 1
+)
 
 function closeTabContextMenu() {
   if (!tabContextMenu.value.visible) return
@@ -1955,6 +2277,45 @@ function closeContextTab() {
   if (tabId) void closeTab(tabId)
 }
 
+async function closeTabsByIds(tabIds: string[]) {
+  const removeSet = new Set(tabIds)
+  if (removeSet.size === 0) return
+  const removedTabs = tabs.value.filter(tab => removeSet.has(tab.localId))
+  if (removedTabs.length === 0) return
+  const previousActiveIndex = activeTabId.value
+    ? tabs.value.findIndex(tab => tab.localId === activeTabId.value)
+    : -1
+  tabs.value = tabs.value.filter(tab => !removeSet.has(tab.localId))
+  if (activeTabId.value && removeSet.has(activeTabId.value)) {
+    const fallbackIndex = Math.min(Math.max(0, previousActiveIndex), tabs.value.length - 1)
+    activeTabId.value = tabs.value[fallbackIndex]?.localId ?? null
+  }
+  await Promise.all(removedTabs.map(tab => disposeTab(tab, true)))
+  await nextTick()
+  measureTabsOverflow()
+  requestActiveTabFit()
+  emitTerminalBindingSummary()
+}
+
+function closeRightContextTabs() {
+  const index = contextMenuTabIndex.value
+  closeTabContextMenu()
+  if (index < 0 || index >= tabs.value.length - 1) return
+  void closeTabsByIds(tabs.value.slice(index + 1).map(tab => tab.localId))
+}
+
+function closeOtherContextTabs() {
+  const tabId = tabContextMenu.value.tabId
+  closeTabContextMenu()
+  if (!tabId) return
+  void closeTabsByIds(tabs.value.filter(tab => tab.localId !== tabId).map(tab => tab.localId))
+}
+
+function closeAllContextTabs() {
+  closeTabContextMenu()
+  void closeTabsByIds(tabs.value.map(tab => tab.localId))
+}
+
 async function duplicateTab(tabId: string) {
   const tab = tabs.value.find(item => item.localId === tabId)
   await createTab(tab?.cwd || preferredCwd.value)
@@ -1962,10 +2323,8 @@ async function duplicateTab(tabId: string) {
 
 function syncTabCwd(tabId: string, path: string): boolean {
   const tab = tabs.value.find(item => item.localId === tabId)
-  if (!tab || !isUsableWorkspacePath(path)) return false
-  if (tab.historyState.altScreen) return false
-  if (normalizeDirectoryPath(tab.cwd) === normalizeDirectoryPath(path)) return true
-  sendTabSyncCwd(tab, path)
+  if (!tab) return false
+  syncTabCwdToPath(tab, path)
   return true
 }
 
@@ -1980,8 +2339,8 @@ function getTabCwd(tabId: string) {
   return tabs.value.find(item => item.localId === tabId)?.cwd ?? ''
 }
 
-function isTabInAltScreen(tabId: string) {
-  return tabs.value.find(item => item.localId === tabId)?.historyState.altScreen === true
+function hasPendingCwdSync(tabId: string) {
+  return Boolean(tabs.value.find(item => item.localId === tabId)?.pendingCwdSync)
 }
 
 defineExpose({
@@ -1989,7 +2348,7 @@ defineExpose({
   activateTabByIndex,
   duplicateTab,
   getTabCwd,
-  isTabInAltScreen,
+  hasPendingCwdSync,
   createTab
 })
 

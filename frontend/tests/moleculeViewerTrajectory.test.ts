@@ -371,6 +371,28 @@ test('dense sparse chunks write exact slots, ignore duplicate availability, and 
   harness.unmount()
 })
 
+test('dense streaming retains in-range frames when the response exceeds the preview capacity', async () => {
+  const mock = binaryStreamMock()
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), mock)
+  const pending = startBinaryTest(harness)
+  const [stream] = mock.streams
+  stream.onChunk({ ...indexedChunk([97, 98, 99, 100, 101]), frameIndices: undefined })
+  stream.onChunk({ ...indexedChunk([102, 103]), frameIndices: undefined })
+  stream.onChunk(indexedChunk([25, 104]))
+  const store = harness.viewer.store
+  assert.equal(harness.viewer.count, 5)
+  assert.deepEqual(Array.from(store.availableFrames).flatMap((available, index) => available ? [index] : []), [0, 25, 97, 98, 99])
+  assert.equal(store.positions[99 * 3], 99)
+  assert.equal(store.cells[99 * 9], 99)
+  assert.equal(store.tags[99], 99)
+  assert.equal(store.fixedMask[99], 1)
+  assert.equal(store.energy[99], -99)
+  assert.equal(store.fmax[99], 49.5)
+  stream.done()
+  await pending
+  harness.unmount()
+})
+
 test('slow raw probe switches once to qdelta16, resumes at the first missing frame, and samples compressed completion', async () => {
   const mock = binaryStreamMock()
   const samples: Array<{ bytes: number; elapsedMs: number; compressed?: boolean }> = []
@@ -805,6 +827,47 @@ test('streamStructureFramesBinary falls back to SSE when frames.bin-stream retur
   sseListeners.done({ data: JSON.stringify({ n_frames: 7 }) })
   assert.equal(doneFrames, 7)
   assert.equal(closed, 1)
+  handle.close()
+})
+
+test('SSE fallback carries the same adaptive request options as the binary stream', async () => {
+  const openedUrls: string[] = []
+  const measured: Array<{ bytes: number; elapsedMs: number }> = []
+  let chunkListener: ((event: { data: string }) => void) | undefined
+  class FakeEventSource {
+    constructor(url: string) { openedUrls.push(url) }
+    addEventListener(name: string, listener: (event: { data: string }) => void) {
+      if (name === 'chunk') chunkListener = listener
+    }
+    close() {}
+  }
+  const api = loadApi({
+    authHeaders: (extra: Record<string, string>) => extra,
+    applyAuthQuery: () => {},
+    fetchWithAuthRetry: async (url: string) => {
+      openedUrls.push(url)
+      return new Response(null, { status: 405 })
+    }
+  }, { EventSource: FakeEventSource, atob: globalThis.atob })
+  const handle = api.streamStructureFramesBinary(null, '/a.traj', () => {}, () => {}, () => {},
+    'traj', true, 256, { start: 7, stride: 3, codec: 'qdelta16', onWireChunk: info => measured.push(info) })
+  await flush()
+  assert.equal(openedUrls.length, 2)
+  const urls = openedUrls.map(url => new URL(url, 'http://localhost'))
+  assert.ok(urls[0].pathname.endsWith('/frames.bin-stream'))
+  assert.ok(urls[1].pathname.endsWith('/frames.stream'))
+  for (const { searchParams } of urls) {
+    assert.equal(searchParams.get('start'), '7')
+    assert.equal(searchParams.get('stride'), '3')
+    assert.equal(searchParams.get('codec'), 'qdelta16')
+    assert.equal(searchParams.get('path'), '/a.traj')
+  }
+  assert.equal(urls[1].searchParams.get('chunk'), '32')
+  assert.ok(chunkListener)
+  chunkListener({ data: btoa('x') })
+  assert.equal(measured.length, 1)
+  assert.ok(measured[0]!.bytes > 0)
+  assert.ok(measured[0]!.elapsedMs >= 0)
   handle.close()
 })
 

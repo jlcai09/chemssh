@@ -1,12 +1,17 @@
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+import tarfile
+import pytest
 
 from backend.app.services.archive_service import (
     archive_name,
     archive_stem,
     available_formats,
     compress_plan,
-    extract_plan,
+    extract_suffix,
     extract_suffix_supported,
+    safe_extract_tar,
+    safe_extract_zip,
     temporary_tar_name,
 )
 
@@ -44,6 +49,9 @@ def test_archive_name_uses_selection_name_and_never_overwrites(tmp_path: Path) -
     # Other formats keep their own suffix.
     assert archive_name(tmp_path, "tar.zst", selection) == "archive.tar.zst"
 
+    (tmp_path / "archive.tar.zst").symlink_to(tmp_path / "missing")
+    assert archive_name(tmp_path, "tar.zst", selection) == "archive_new.tar.zst"
+
 
 def test_archive_name_uses_original_name_for_single_selection(tmp_path: Path) -> None:
     assert archive_name(tmp_path, "tar.gz", ["notes.txt"]) == "notes.txt.tar.gz"
@@ -57,20 +65,21 @@ def test_archive_name_uses_original_name_for_single_selection(tmp_path: Path) ->
 
 def test_compress_plans() -> None:
     plan = compress_plan("tar", "archive.tar", ["a.txt", "-b.txt"], "t0")
-    assert [step.argv for step in plan.steps] == [["tar", "-cf", "archive.tar", "--", "a.txt", "-b.txt"]]
+    assert [step.argv for step in plan.steps] == [["tar", "-cf", ".chemssh-output-t0.tar", "--", "./a.txt", "./-b.txt"]]
+    assert plan.final_name == "archive.tar"
     assert plan.cleanup_paths() == []
 
     assert [step.argv for step in compress_plan("tar.gz", "archive.tar.gz", ["a"], "t0").steps] == [
-        ["tar", "-czf", "archive.tar.gz", "--", "a"]
+        ["tar", "-czf", ".chemssh-output-t0.tar.gz", "--", "./a"]
     ]
     assert [step.argv for step in compress_plan("tar.xz", "archive.tar.xz", ["a"], "t0").steps] == [
-        ["tar", "-cJf", "archive.tar.xz", "--", "a"]
+        ["tar", "-cJf", ".chemssh-output-t0.tar.xz", "--", "./a"]
     ]
     assert [step.argv for step in compress_plan("zip", "archive.zip", ["a.txt", "-b.txt"], "t0").steps] == [
-        ["zip", "-r", "archive.zip", "--", "a.txt", "-b.txt"]
+        ["zip", "-r", ".chemssh-output-t0.zip", "--", "./a.txt", "./-b.txt"]
     ]
     assert [step.argv for step in compress_plan("7z", "archive.7z", ["a", "sub"], "t0").steps] == [
-        ["7z", "a", "-y", "archive.7z", "--", "a", "sub"]
+        ["7z", "a", "-y", ".chemssh-output-t0.7z", "--", "./a", "./sub"]
     ]
 
 
@@ -78,58 +87,137 @@ def test_tar_zst_compression_is_two_step_with_lowest_level() -> None:
     plan = compress_plan("tar.zst", "archive.tar.zst", ["a", "b"], "tok")
     temporary = temporary_tar_name("tok")
     assert [step.argv for step in plan.steps] == [
-        ["tar", "-cf", temporary, "--", "a", "b"],
-        ["zstd", "-1", "-f", temporary, "-o", "archive.tar.zst"],
+        ["tar", "-cf", temporary, "--", "./a", "./b"],
+        ["zstd", "-1", "-f", temporary, "-o", ".chemssh-output-tok.tar.zst"],
     ]
     # The intermediate tarball is removed after the run.
     assert plan.cleanup_paths() == [temporary]
+    assert plan.final_name == "archive.tar.zst"
 
 
-def test_extract_plans_cover_every_supported_suffix() -> None:
-    def steps(name: str):
-        plan = extract_plan(name, ALL_TOOLS, f"/tmp/{name}", "tok")
-        assert plan is not None
-        return [step.argv for step in plan.steps]
-
-    assert steps("archive.tar.gz") == [["tar", "-xzf", "/tmp/archive.tar.gz"]]
-    assert steps("archive.tgz") == [["tar", "-xzf", "/tmp/archive.tgz"]]
-    assert steps("archive.tar.xz") == [["tar", "-xJf", "/tmp/archive.tar.xz"]]
-    assert steps("archive.txz") == [["tar", "-xJf", "/tmp/archive.txz"]]
-    assert steps("archive.tar") == [["tar", "-xf", "/tmp/archive.tar"]]
-    assert steps("notes.txt.zst") == [["zstd", "-d", "-f", "/tmp/notes.txt.zst"]]
-    assert steps("notes.txt.gz") == [["gzip", "-d", "-f", "/tmp/notes.txt.gz"]]
-    assert steps("notes.txt.xz") == [["xz", "-d", "-f", "/tmp/notes.txt.xz"]]
-    assert steps("archive.zip") == [["unzip", "-o", "/tmp/archive.zip"]]
-    assert steps("archive.7z") == [["7z", "x", "-y", "/tmp/archive.7z"]]
-
-    # Extensions are matched case-insensitively.
-    assert extract_plan("ARCHIVE.TAR.GZ", ALL_TOOLS, "/tmp/ARCHIVE.TAR.GZ", "tok") is not None
+def test_compress_plan_normalizes_option_like_member_names() -> None:
+    plan = compress_plan("zip", "archive.zip", ["-danger", "./-nested"], "t0")
+    assert plan.steps[0].argv[-2:] == ["./-danger", "./-nested"]
 
 
-def test_tar_zst_extraction_uses_a_temporary_tarball() -> None:
-    plan = extract_plan("archive.tar.zst", ALL_TOOLS, "/data/archive.tar.zst", "tok")
-    assert plan is not None
-    temporary = temporary_tar_name("tok")
-    assert [step.argv for step in plan.steps] == [
-        ["zstd", "-d", "-f", "/data/archive.tar.zst", "-o", temporary],
-        ["tar", "-xf", temporary],
-    ]
-    assert plan.cleanup_paths() == [temporary]
+@pytest.mark.parametrize("suffix", [".tar.zst", ".tzst", ".tar.gz", ".tgz", ".tar.xz", ".txz",
+    ".tar", ".zst", ".gz", ".xz", ".zip", ".7z"])
+def test_extract_suffix_is_case_insensitive_and_prefers_compound_formats(suffix: str) -> None:
+    assert extract_suffix("archive" + suffix.upper()) == suffix
 
 
-def test_extract_requires_the_matching_tool() -> None:
-    assert extract_plan("archive.tar.zst", {"tar": True, "zstd": False}) is None
-    assert extract_plan("notes.txt.zst", {"tar": True, "zstd": False}) is None
-    assert extract_plan("archive.tar.xz", {"tar": True, "xz": False}) is None
-    assert extract_plan("archive.tar", TAR_ONLY) is not None
-    # zip extraction needs unzip, not the zip packer; 7z needs 7z.
-    assert extract_plan("archive.zip", {"zip": True}) is None
-    assert extract_plan("archive.zip", {"unzip": True}) is not None
-    assert extract_plan("archive.7z", {"zip": True, "unzip": True}) is None
-    assert extract_plan("archive.7z", {"7z": True}) is not None
-    # Plain text and bare dotfiles are not archives.
-    assert extract_plan("notes.txt", ALL_TOOLS) is None
-    assert extract_plan(".gz", ALL_TOOLS) is None
+def test_safe_zip_extraction_rejects_traversal(tmp_path: Path) -> None:
+    archive_path = tmp_path / "bad.zip"
+    with ZipFile(archive_path, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("../escape.txt", "no")
+    with pytest.raises(ValueError, match="unsafe path"):
+        safe_extract_zip(archive_path, tmp_path / "out")
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_safe_zip_extraction_skips_only_the_dot_root_directory(tmp_path: Path) -> None:
+    archive_path = tmp_path / "root.zip"
+    with ZipFile(archive_path, "w") as archive:
+        archive.writestr("./", "")
+        archive.writestr("./nested/file.txt", "ok")
+    output = tmp_path / "out"
+    output.mkdir()
+    safe_extract_zip(archive_path, output)
+    assert (output / "nested/file.txt").read_text(encoding="utf-8") == "ok"
+
+
+def test_safe_zip_extraction_accepts_directory_entries_with_trailing_slash(tmp_path: Path) -> None:
+    archive_path = tmp_path / "directory.zip"
+    with ZipFile(archive_path, "w") as archive:
+        archive.writestr("sub/", "")
+        archive.writestr("sub/inner.txt", "ok")
+    output = tmp_path / "out"
+    output.mkdir()
+    safe_extract_zip(archive_path, output)
+    assert (output / "sub/inner.txt").read_text(encoding="utf-8") == "ok"
+
+
+def test_safe_tar_extraction_accepts_dot_prefixed_files_and_directories(tmp_path: Path) -> None:
+    from io import BytesIO
+
+    archive_path = tmp_path / "dot-prefix.tar"
+    with tarfile.open(archive_path, "w") as archive:
+        directory = tarfile.TarInfo("./sub/")
+        directory.type = tarfile.DIRTYPE
+        archive.addfile(directory)
+        info = tarfile.TarInfo("./sub/inner.txt")
+        data = b"ok"
+        info.size = len(data)
+        archive.addfile(info, BytesIO(data))
+    output = tmp_path / "out"
+    output.mkdir()
+    safe_extract_tar(archive_path, output)
+    assert (output / "sub/inner.txt").read_bytes() == b"ok"
+
+
+@pytest.mark.parametrize("member", ["../escape", "sub/../escape", "./../escape"])
+def test_safe_zip_extraction_rejects_traversal_with_dot_segments(tmp_path: Path, member: str) -> None:
+    archive_path = tmp_path / "bad-dot.zip"
+    with ZipFile(archive_path, "w") as archive:
+        archive.writestr(member, "no")
+    with pytest.raises(ValueError, match="unsafe path"):
+        safe_extract_zip(archive_path, tmp_path / "out")
+    assert not (tmp_path / "escape").exists()
+
+
+def test_safe_tar_extraction_rejects_symlinks(tmp_path: Path) -> None:
+    archive_path = tmp_path / "bad.tar"
+    with tarfile.open(archive_path, "w") as archive:
+        info = tarfile.TarInfo("link")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "../../outside"
+        archive.addfile(info)
+    with pytest.raises(ValueError, match="link or special"):
+        safe_extract_tar(archive_path, tmp_path / "out")
+
+
+def test_safe_tar_extraction_rejects_regular_file_named_root(tmp_path: Path) -> None:
+    archive_path = tmp_path / "bad-root.tar"
+    with tarfile.open(archive_path, "w") as archive:
+        archive.addfile(tarfile.TarInfo("."))
+    with pytest.raises(ValueError, match="unsafe path"):
+        safe_extract_tar(archive_path, tmp_path / "out")
+
+
+def test_safe_zip_extraction_enforces_expanded_size_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import backend.app.services.archive_service as service
+
+    archive_path = tmp_path / "large.zip"
+    with ZipFile(archive_path, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("large.txt", "x" * 16)
+    monkeypatch.setattr(service, "MAX_ARCHIVE_EXPANDED_BYTES", 8)
+    with pytest.raises(ValueError, match="expanded size limit"):
+        safe_extract_zip(archive_path, tmp_path / "out")
+
+
+def test_safe_extract_archive_supports_new_compressed_tar_suffixes(tmp_path: Path) -> None:
+    import gzip
+    import lzma
+    import backend.app.services.archive_service as service
+
+    for suffix, opener in ((".tar.gz", gzip.open), (".tar.xz", lzma.open)):
+        archive_path = tmp_path / f"bundle{suffix}"
+        payload = tmp_path / "payload.tar"
+        with tarfile.open(payload, "w") as archive:
+            info = tarfile.TarInfo("nested.txt")
+            data = b"new suffix path"
+            info.size = len(data)
+            from io import BytesIO
+
+            archive.addfile(info, BytesIO(data))
+        with payload.open("rb") as source, opener(archive_path, "wb") as output:
+            output.write(source.read())
+
+        stage = tmp_path / f"stage{suffix}"
+        destination = stage / "contents"
+        destination.mkdir(parents=True)
+        service.safe_extract_archive(archive_path, stage, destination, suffix)
+        assert (destination / "nested.txt").read_bytes() == b"new suffix path"
 
 
 def test_extract_suffix_detection_ignores_tool_availability() -> None:
@@ -138,3 +226,4 @@ def test_extract_suffix_detection_ignores_tool_availability() -> None:
     assert extract_suffix_supported("archive.zip") is True
     assert extract_suffix_supported("ARCHIVE.7Z") is True
     assert extract_suffix_supported("notes.txt") is False
+    assert extract_suffix_supported(".gz") is False

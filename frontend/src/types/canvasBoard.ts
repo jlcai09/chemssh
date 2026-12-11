@@ -81,6 +81,7 @@ export interface ClientPreferences {
     fontSize?: number
     autoCopySelection?: boolean
     refreshFileManagerAfterCommand?: boolean
+    silentCdMode?: boolean
     tabs?: CanvasTerminalTabBinding[]
   }
   logs?: {

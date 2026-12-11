@@ -101,6 +101,7 @@ export class ThreeStructureRenderer {
   readonly canvas: HTMLCanvasElement
 
   private readonly renderer: WebGLRenderer
+  private disposed = false
   private readonly scene = new Scene()
   private readonly camera = new OrthographicCamera(-1, 1, 1, -1, -100, 100)
   private readonly model = new Group()
@@ -331,6 +332,8 @@ export class ThreeStructureRenderer {
   }
 
   dispose() {
+    if (this.disposed) return
+    this.disposed = true
     for (const mesh of this.atomMeshes) this.disposeObject(mesh)
     this.disposeObject(this.atomPointCloud)
     for (const mesh of this.selectionMeshes) this.disposeObject(mesh)
@@ -352,6 +355,8 @@ export class ThreeStructureRenderer {
     this.selectionBackMaterial.dispose()
     this.selectionFrontMaterial.dispose()
     this.renderer.dispose()
+    this.renderer.forceContextLoss()
+    this.canvas.remove()
   }
 
   private modeCodeForAtom(index: number): number {
@@ -781,6 +786,7 @@ export class ThreeStructureRenderer {
   private disposeObject(object: Object3D | null) {
     if (!object) return
     object.removeFromParent()
+    if (object instanceof InstancedMesh) object.dispose()
     const geometry = (object as Mesh | LineSegments).geometry
     if (geometry && !this.isSharedGeometry(geometry)) geometry.dispose()
   }

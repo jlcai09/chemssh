@@ -149,6 +149,28 @@ def test_slurm_queue_json_accepts_scontrol_style_fields():
     assert item.workdir == "/home/hfwang/work"
 
 
+@pytest.mark.parametrize(
+    ("job", "expected"),
+    [
+        ({"time_limit": 14400}, "10-00:00:00"),
+        ({"time": {"limit": {"set": True, "infinite": False, "number": 90}}}, "01:30:00"),
+        ({"time": {"limit": "0"}}, "00:00:00"),
+        ({"time_limit": {"seconds": 90}}, "00:01:30"),
+        ({"time_limit": {"set": False, "infinite": True, "number": 0}}, "UNLIMITED"),
+        ({"time_limit": {"set": False, "infinite": False, "number": 0}}, "NOT_SET"),
+        ({"time_limit": 0xFFFFFFFF}, "UNLIMITED"),
+        ({"time_limit": 0xFFFFFFFE}, "NOT_SET"),
+        ({"time_limit": "UNLIMITED"}, "UNLIMITED"),
+        ({"TimeLimit": "90"}, "90"),
+    ],
+)
+def test_slurm_queue_json_uses_each_time_limit_field_unit(job, expected):
+    item = SlurmProvider()._queue_item_from_json(job | {"ElapsedRaw": "90"})
+
+    assert item.time_limit == expected
+    assert item.time_used == "00:01:30"
+
+
 def test_slurm_list_jobs_falls_back_to_text_when_json_has_no_runtime(monkeypatch):
     calls: list[list[str]] = []
 

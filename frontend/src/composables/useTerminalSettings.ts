@@ -1,10 +1,11 @@
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { getClientPreferences, saveClientPreferencesPatch } from '../api/clientPreferences'
 
 const TERMINAL_FONT_SIZE_STORAGE_KEY = 'chemssh.terminal.fontSize'
 const TERMINAL_VIM_COMPATIBILITY_STORAGE_KEY = 'chemssh.terminal.vimCompatibility'
 const TERMINAL_AUTO_COPY_SELECTION_STORAGE_KEY = 'chemssh.terminal.autoCopySelection'
 const TERMINAL_REFRESH_FILE_MANAGER_AFTER_COMMAND_STORAGE_KEY = 'chemssh.terminal.refreshFileManagerAfterCommand'
+const TERMINAL_SILENT_CD_MODE_STORAGE_KEY = 'chemssh.terminal.silentCdMode'
 const DEFAULT_TERMINAL_FONT_SIZE = 13
 const TERMINAL_FONT_SIZE_MIN = 10
 const TERMINAL_FONT_SIZE_MAX = 24
@@ -17,8 +18,18 @@ function clampTerminalFontSize(value: number) {
 export function useTerminalSettings() {
   const terminalFontSize = ref(readStoredTerminalFontSize())
   const vimCompatibilityMode = ref(readStoredVimCompatibilityMode())
-  const autoCopySelection = ref(readStoredAutoCopySelection())
-  const refreshFileManagerAfterCommand = ref(readStoredRefreshFileManagerAfterCommand())
+  const autoCopySelection = computed({
+    get: readStoredAutoCopySelection,
+    set: storeAutoCopySelection
+  })
+  const refreshFileManagerAfterCommand = computed({
+    get: readStoredRefreshFileManagerAfterCommand,
+    set: storeRefreshFileManagerAfterCommand
+  })
+  const silentCdMode = computed({
+    get: readStoredSilentCdMode,
+    set: storeSilentCdMode
+  })
 
   function setTerminalFontSize(value: number | undefined) {
     if (typeof value !== 'number' || !Number.isFinite(value)) return
@@ -82,12 +93,11 @@ export function useTerminalSettings() {
   function readStoredRefreshFileManagerAfterCommand() {
     const prefs = getClientPreferences().terminal?.refreshFileManagerAfterCommand
     if (typeof prefs === 'boolean') return prefs
-    if (typeof window === 'undefined') return true
+    if (typeof window === 'undefined') return false
     try {
-      const stored = window.localStorage.getItem(TERMINAL_REFRESH_FILE_MANAGER_AFTER_COMMAND_STORAGE_KEY)
-      return stored === null ? true : stored !== 'false'
+      return window.localStorage.getItem(TERMINAL_REFRESH_FILE_MANAGER_AFTER_COMMAND_STORAGE_KEY) === 'true'
     } catch {
-      return true
+      return false
     }
   }
 
@@ -99,6 +109,25 @@ export function useTerminalSettings() {
     void saveClientPreferencesPatch({ terminal: { refreshFileManagerAfterCommand: value } })
   }
 
+  function readStoredSilentCdMode() {
+    const prefs = getClientPreferences().terminal?.silentCdMode
+    if (typeof prefs === 'boolean') return prefs
+    if (typeof window === 'undefined') return false
+    try {
+      return window.localStorage.getItem(TERMINAL_SILENT_CD_MODE_STORAGE_KEY) === 'true'
+    } catch {
+      return false
+    }
+  }
+
+  function storeSilentCdMode(value: boolean) {
+    try {
+      window.localStorage.setItem(TERMINAL_SILENT_CD_MODE_STORAGE_KEY, String(value))
+    } catch {
+    }
+    void saveClientPreferencesPatch({ terminal: { silentCdMode: value } })
+  }
+
   return {
     TERMINAL_FONT_SIZE_MIN,
     TERMINAL_FONT_SIZE_MAX,
@@ -106,10 +135,9 @@ export function useTerminalSettings() {
     vimCompatibilityMode,
     autoCopySelection,
     refreshFileManagerAfterCommand,
+    silentCdMode,
     setTerminalFontSize,
     storeTerminalFontSize,
-    storeVimCompatibilityMode,
-    storeAutoCopySelection,
-    storeRefreshFileManagerAfterCommand
+    storeVimCompatibilityMode
   }
 }

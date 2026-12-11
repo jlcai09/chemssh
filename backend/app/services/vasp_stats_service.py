@@ -14,7 +14,10 @@ class VaspStatsService:
         self.structure = structure_service
 
     def collect(self, workdirs: list[str]) -> QueueVaspStatsResponse:
-        return QueueVaspStatsResponse(items=[self._collect_one(workdir) for workdir in _dedupe(workdirs)])
+        unique = _dedupe(workdirs)
+        if len(unique) > 500:
+            raise AppError("TOO_MANY_WORKDIRS", "一次最多查询 500 个目录", 413)
+        return QueueVaspStatsResponse(items=[self._collect_one(workdir) for workdir in unique])
 
     def _collect_one(self, workdir: str) -> QueueVaspStat:
         try:
@@ -30,25 +33,25 @@ class VaspStatsService:
         fmax_source: VaspStatSource | None = None
         errors: list[str] = []
 
-        if traj_path.is_file():
-            try:
-                traj_steps, traj_fmax = self.structure.quick_traj_stats(str(traj_path))
-                if traj_steps > 0:
-                    steps, steps_source = traj_steps, "traj"
-                if traj_fmax is not None:
-                    fmax, fmax_source = traj_fmax, "traj"
-            except Exception as exc:
-                errors.append(f"optimized.traj: {_error_text(exc)}")
-
-        if outcar_path.is_file() and (steps is None or fmax is None):
+        if outcar_path.is_file():
             try:
                 outcar_steps, outcar_fmax = self.structure.quick_outcar_stats(str(outcar_path))
-                if steps is None:
+                if outcar_steps > 0:
                     steps, steps_source = outcar_steps, "outcar"
-                if fmax is None and outcar_fmax is not None:
+                if outcar_fmax is not None:
                     fmax, fmax_source = outcar_fmax, "outcar"
             except Exception as exc:
                 errors.append(f"OUTCAR: {_error_text(exc)}")
+
+        if (steps is None or fmax is None) and traj_path.is_file():
+            try:
+                traj_steps, traj_fmax = self.structure.quick_traj_stats(str(traj_path))
+                if steps is None and traj_steps > 0:
+                    steps, steps_source = traj_steps, "traj"
+                if fmax is None and traj_fmax is not None:
+                    fmax, fmax_source = traj_fmax, "traj"
+            except Exception as exc:
+                errors.append(f"optimized.traj: {_error_text(exc)}")
 
         if steps is None:
             if errors:

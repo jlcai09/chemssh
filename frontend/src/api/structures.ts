@@ -298,17 +298,33 @@ export function parseStructureBinaryChunk(buffer: ArrayBuffer): AseFrameChunk {
     throw new ApiError('INVALID_STRUCTURE_BINARY', `Unsupported structure binary frame encoding: ${header.frame_encoding}`)
   }
 
+  if (!Number.isSafeInteger(header.count) || header.count <= 0 ||
+      !Number.isSafeInteger(header.n_atoms) || header.n_atoms < 0) {
+    throw new ApiError('INVALID_STRUCTURE_BINARY', 'Invalid fixed structure binary dimensions')
+  }
+  const cells = floatArray(header.arrays.cells, 'cells')
+  const tags = intArray(header.arrays.tags, 'tags')
+  const fixedMask = uint8Array(header.arrays.fixed_mask, 'fixed_mask')
+  const energy = floatArray(header.arrays.energy, 'energy')
+  const fmax = floatArray(header.arrays.fmax, 'fmax')
+  const totalAtoms = header.count * header.n_atoms
+  assertLength('positions', positions.length, totalAtoms * 3)
+  if (cells) assertLength('cells', cells.length, header.count * 9)
+  if (tags) assertLength('tags', tags.length, totalAtoms)
+  if (fixedMask) assertLength('fixed_mask', fixedMask.length, totalAtoms)
+  if (energy) assertLength('energy', energy.length, header.count)
+  if (fmax) assertLength('fmax', fmax.length, header.count)
   return {
     header,
     buffer,
     dataStart,
     positions,
-    cells: floatArray(header.arrays.cells, 'cells') ?? new Float32Array(),
-    tags: intArray(header.arrays.tags, 'tags'),
-    fixedMask: uint8Array(header.arrays.fixed_mask, 'fixed_mask'),
+    cells: cells ?? new Float32Array(),
+    tags,
+    fixedMask,
     frameIndices,
-    energy: floatArray(header.arrays.energy, 'energy'),
-    fmax: floatArray(header.arrays.fmax, 'fmax')
+    energy,
+    fmax
   }
 }
 
@@ -322,6 +338,12 @@ export interface StructureBinaryStreamOptions {
   stride?: number
   // Fetch transparently decodes Brotli: bytes are per read, not encoded wire bytes.
   onWireChunk?: (info: { bytes: number; elapsedMs: number }) => void
+}
+
+function applyStructureStreamOptions(params: URLSearchParams, options?: StructureBinaryStreamOptions) {
+  if (options?.start && options.start > 0) params.set('start', String(options.start))
+  if (options?.codec === 'qdelta16') params.set('codec', options.codec)
+  if (options?.stride && options.stride > 1) params.set('stride', String(options.stride))
 }
 
 const CWS1_RECORD_CHUNK = 1
@@ -486,9 +508,7 @@ export function streamStructureFramesBinary(
   const base = sourceBase(source)
   const params = aseQuery(path, format, force)
   params.set('chunk', String(chunkSize))
-  if (options?.start && options.start > 0) params.set('start', String(options.start))
-  if (options?.codec === 'qdelta16') params.set('codec', options.codec)
-  if (options?.stride && options.stride > 1) params.set('stride', String(options.stride))
+  applyStructureStreamOptions(params, options)
   const startedAt = performance.now()
 
   const controller = new AbortController()
@@ -505,6 +525,7 @@ export function streamStructureFramesBinary(
 
   const startFallbackSse = () => {
     if (closed) return
+    const fallbackStartedAt = performance.now()
     fallbackSource = streamStructureFrames(
       source,
       path,
@@ -523,7 +544,9 @@ export function streamStructureFramesBinary(
       },
       format,
       force,
-      Math.min(chunkSize, 32)
+      Math.min(chunkSize, 32),
+      options,
+      bytes => options?.onWireChunk?.({ bytes, elapsedMs: performance.now() - fallbackStartedAt })
     )
   }
 
@@ -540,7 +563,7 @@ export function streamStructureFramesBinary(
         replaceAuth => authHeaders({ Accept: 'application/vnd.chemssh.structure+stream' }, { replaceAuth })
       )
       if (closed) return
-      if (response.status === 404 || response.status === 405 || !response.body) {
+      if (response.status === 404 || response.status === 405) {
         startFallbackSse()
         return
       }
@@ -561,6 +584,10 @@ export function streamStructureFramesBinary(
           closed = true
           onError(new ApiError(code, message, response.status))
         }
+        return
+      }
+      if (!response.body) {
+        startFallbackSse()
         return
       }
 
@@ -631,10 +658,13 @@ export function streamStructureFrames(
   format?: string | null,
   force = false,
   chunkSize = 32,
+  options?: StructureBinaryStreamOptions,
+  onDecodedChunk?: (bytes: number) => void,
 ): EventSource {
   const base = sourceBase(source)
   const params = aseQuery(path, format, force)
   params.set('chunk', String(chunkSize))
+  applyStructureStreamOptions(params, options)
   applyAuthQuery(params)
 
   const url = `${API_BASE}${base}/frames.stream?${params.toString()}`
@@ -643,6 +673,7 @@ export function streamStructureFrames(
   es.addEventListener('chunk', (event: MessageEvent) => {
     try {
       const binary = base64ToArrayBuffer(event.data)
+      onDecodedChunk?.(binary.byteLength)
       const chunk = parseStructureBinaryChunk(binary)
       onChunk(chunk)
     } catch (err) {
@@ -653,12 +684,11 @@ export function streamStructureFrames(
 
   es.addEventListener('done', (event: MessageEvent) => {
     es.close()
+    let nFrames = 0
     try {
-      const info = JSON.parse(event.data)
-      onDone(info.n_frames ?? 0)
-    } catch {
-      onDone(0)
-    }
+      nFrames = JSON.parse(event.data)?.n_frames ?? 0
+    } catch { /* Legacy providers may send an empty done event. */ }
+    onDone(nFrames)
   })
 
   es.addEventListener('error', () => {

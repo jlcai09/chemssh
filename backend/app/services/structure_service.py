@@ -302,6 +302,7 @@ class StructureService:
         cancellation: StructureCancellationToken | None = None,
     ) -> AsePreviewResponse:
         path = self._resolve_structure_file(raw_path, fmt, force=force)
+        fmt = fmt or detect_preview(path)[1]
         cancellation = cancellation or StructureCancellationToken()
         cancellation.check()
         summary = self._get_structure_summary(path, fmt, cancellation)
@@ -417,12 +418,27 @@ class StructureService:
             energy=energy, fmax=fmax, sampled=energy_sampled or fmax_sampled,
         )
 
-    def read_frame(self, raw_path: str, index: int, fmt: str | None = None, *, force: bool = False) -> AseFrame:
+    def read_frame(
+        self,
+        raw_path: str,
+        index: int,
+        fmt: str | None = None,
+        *,
+        force: bool = False,
+        cancellation: StructureCancellationToken | None = None,
+    ) -> AseFrame:
         if index < 0:
             raise AppError("INVALID_FRAME_INDEX", "Frame index must be greater than or equal to 0", 400)
+        cancellation = cancellation or StructureCancellationToken()
         path = self._resolve_structure_file(raw_path, fmt, force=force)
+        cancellation.check()
+        fmt = fmt or detect_preview(path)[1]
         summary = self._get_reusable_summary_if_supported(path, fmt, allow_incomplete=False)
+        cancellation.check()
+        if summary is not None and index >= summary.n_frames:
+            raise AppError("FRAME_INDEX_OUT_OF_RANGE", f"Frame index is outside range: {index}", 404)
         frame = self._read_frame(path, index, fmt, summary=summary)
+        cancellation.check()
         return self._frame_response(frame, index)
 
     def query_fragments(
@@ -634,6 +650,7 @@ class StructureService:
             raise AppError("INVALID_FRAME_RANGE", "Chunk count must be greater than 0", 400)
 
         path = self._resolve_structure_file(raw_path, fmt, force=force)
+        fmt = fmt or detect_preview(path)[1]
         summary = self._get_reusable_summary_if_supported(path, fmt, allow_incomplete=False)
         safe_count = self.frame_chunk_count(summary, count, json_transport=True)
         frame_data = self._read_frame_range(path, start, safe_count, fmt, summary=summary)
@@ -653,6 +670,7 @@ class StructureService:
             raise AppError("INVALID_FRAME_RANGE", "Chunk count must be greater than 0", 400)
 
         path = self._resolve_structure_file(raw_path, fmt, force=force)
+        fmt = fmt or detect_preview(path)[1]
         summary = self._get_structure_summary(path, fmt, allow_incomplete=False)
         if start >= summary.n_frames:
             raise AppError("FRAME_INDEX_OUT_OF_RANGE", f"Frame start is outside range: {start}", 404)
@@ -782,7 +800,15 @@ class StructureService:
     def quick_outcar_stats(self, raw_path: str) -> tuple[int, float | None]:
         """队列 VASP 模式：返回离子步数与最后一帧 fmax（排除固定原子）。"""
         path = self._resolve_stats_file(raw_path)
-        summary = self._get_structure_summary(path, "vasp-out", StructureCancellationToken())
+        key = self._cache_key(path, "vasp-out")
+        summary = _get_cached_summary(key)
+        if summary is None:
+            try:
+                summary = self._scan_outcar(path)
+            except FastParserUnsupported as exc:
+                raise AppError("STRUCTURE_PARSE_FAILED", f"OUTCAR fast stats unavailable: {exc}", 400) from exc
+            _set_cached_summary(key, summary)
+        self._validate_frame_limit(summary.n_frames, indexed=False)
         fmax: float | None = None
         index = summary.fast_outcar_index
         if index is not None and index.fmaxes:
@@ -811,9 +837,9 @@ class StructureService:
 
     def _resolve_stats_file(self, raw_path: str) -> Path:
         path = self.security.resolve_path(raw_path)
-        if not path.exists():
+        if not os.path.lexists(path):
             raise AppError("FILE_NOT_FOUND", f"File not found: {path}", 404)
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             raise AppError("NOT_A_FILE", f"Path is not a file: {path}", 400)
         return path
 
@@ -822,8 +848,9 @@ class StructureService:
             raise AppError("ASE_VIEWER_DISABLED", "ASE structure preview is disabled", 400)
 
         path = self.security.resolve_path(raw_path)
-        if not path.exists():
+        if not os.path.lexists(path):
             raise AppError("FILE_NOT_FOUND", f"File not found: {path}", 404)
+        fmt = fmt or detect_preview(path)[1]
         if path.is_dir() and _is_flashtraj_format(path, fmt):
             # A directory format also opens its component paths.
             for name in (
@@ -833,7 +860,7 @@ class StructureService:
                 self.security.resolve_path(path / name)
             if is_flashtraj_dir(path):
                 return path
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             raise AppError("NOT_A_FILE", f"Path is not a file: {path}", 400)
         if _is_native_indexed_format(path, fmt):
             return path
@@ -910,6 +937,7 @@ class StructureService:
         return _get_cached_summary(key)
 
     def _cache_key(self, path: Path, fmt: str | None) -> tuple:
+        fmt = fmt or detect_preview(path)[1]
         if _is_flashtraj_format(path, fmt):
             try:
                 header_stat = (path / "header.bin").stat()
@@ -2046,8 +2074,8 @@ class StructureService:
                         break
                     marker_offset = data_offset + marker_pos
                     search_start = marker_pos + len(marker)
-                    if marker_offset < chunk_start and chunk_start > 0:
-                        continue
+                    # The overlap is shorter than the marker, so a match that
+                    # starts there necessarily ends in this chunk and is new.
                     if first_offset is None:
                         first_offset = marker_offset
                     count += 1
@@ -2391,7 +2419,7 @@ class StructureService:
         file_incomplete = False
 
         try:
-            iterator = iread(str(path), index=":", format=fmt, do_not_split_by_at_sign=True)
+            iterator = iread(str(path), index=":", format=_ase_reader_format(fmt or detect_preview(path)[1]), do_not_split_by_at_sign=True)
             for atoms in iterator:
                 cancellation.check()
                 self._validate_atoms(atoms, path)
@@ -2510,8 +2538,9 @@ class StructureService:
             self._validate_structure_frame(frame, path)
             return frame
 
+        ase_format = _ase_reader_format(fmt or detect_preview(path)[1])
         try:
-            atoms = read(str(path), index=index, format=fmt, do_not_split_by_at_sign=True)
+            atoms = read(str(path), index=index, format=ase_format, do_not_split_by_at_sign=True)
             if isinstance(atoms, list):
                 if not atoms:
                     raise AppError("FRAME_INDEX_OUT_OF_RANGE", f"Frame index is outside range: {index}", 404)
@@ -2524,7 +2553,7 @@ class StructureService:
             pass
 
         try:
-            for frame_index, atoms in enumerate(iread(str(path), index=":", format=fmt, do_not_split_by_at_sign=True)):
+            for frame_index, atoms in enumerate(iread(str(path), index=":", format=ase_format, do_not_split_by_at_sign=True)):
                 if frame_index == index:
                     self._validate_atoms(atoms, path)
                     return atoms
@@ -2613,29 +2642,31 @@ class StructureService:
             return frames
 
         _profile_set(profile, "read_path", "ase_iread")
-        end = start + count
+        if count <= 0:
+            return []
         frames: list[Atoms] = []
+        ase_format = _ase_reader_format(fmt or detect_preview(path)[1])
         try:
-            iterator = iread(str(path), index=slice(start, end), format=fmt, do_not_split_by_at_sign=True)
-            for atoms in iterator:
-                self._validate_atoms(atoms, path)
-                frames.append(atoms)
-                # Some ASE readers do not honor the requested slice. Do not
-                # accumulate the whole trajectory before applying the budget.
-                if len(frames) >= count:
-                    break
-        except Exception:
-            frames = []
-
-        if frames:
-            return frames[:count]
-
-        try:
-            for frame_index, atoms in enumerate(iread(str(path), index=":", format=fmt, do_not_split_by_at_sign=True)):
+            # Use ASE's native slice for random access. If the plugin rejects
+            # slices, fall back to a sequential scan without reading past count.
+            try:
+                iterator = iter(iread(
+                    str(path), index=slice(start, start + count), format=ase_format,
+                    do_not_split_by_at_sign=True,
+                ))
+                # Generator-based readers may defer errors until iteration.
+                first_atoms = next(iterator, None)
+                first_index = start
+            except (TypeError, ValueError, NotImplementedError):
+                iterator = iter(iread(str(path), index=":", format=ase_format, do_not_split_by_at_sign=True))
+                first_index = 0
+                first_atoms = None
+            if first_atoms is not None:
+                self._validate_atoms(first_atoms, path)
+                frames.append(first_atoms)
+            for frame_index, atoms in enumerate(iterator, start=first_index):
                 if frame_index < start:
                     continue
-                if frame_index >= end:
-                    break
                 self._validate_atoms(atoms, path)
                 frames.append(atoms)
                 if len(frames) >= count:
@@ -2916,6 +2947,8 @@ class StructureService:
                         continue
 
                     if "POSITION" in line and "TOTAL-FORCE" in line:
+                        if len(frame_offsets) >= self.settings.viewer.ase.max_frames:
+                            self._validate_frame_limit(len(frame_offsets) + 1, indexed=False)
                         pos_start = handle.tell()
                         next_line = handle.readline()
                         if not next_line:
@@ -2953,6 +2986,7 @@ class StructureService:
                             frame_energies.append(None)
                             self._validate_frame_limit(len(frame_offsets), indexed=False)
                             frame_fmaxes.append(_outcar_fmax_from_forces(forces, n_atoms, fixed_indices))
+                            self._validate_frame_limit(len(frame_offsets), indexed=False)
                         continue
 
                     if "FREE ENERGIE OF THE ION-ELECTRON SYSTEM" in line and frame_offsets:
@@ -4501,6 +4535,16 @@ def _frame_data_from_db_row(row: Any) -> FrameData:
 def _rounded_float32_list(values: Any, digits: int) -> list[list[float]]:
     array = np.asarray(values, dtype=np.float32).astype(np.float64)
     return np.round(array, digits).tolist()
+
+
+def _ase_reader_format(fmt: str | None) -> str | None:
+    # ChemSSH exposes file extensions as labels; ASE sometimes uses other names.
+    aliases = {
+        "pdb": "proteindatabank",
+        "lammps": "lammps-data",
+        "lammps-data": "lammps-data",
+    }
+    return aliases.get(_normalized_format(fmt), fmt)
 
 
 def _normalized_format(fmt: str | None) -> str | None:

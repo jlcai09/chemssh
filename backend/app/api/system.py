@@ -18,6 +18,7 @@ from backend.app.providers.scheduler import resolve_scheduler_type
 router = APIRouter(prefix="/system", tags=["system"])
 
 
+@router.head("/health", include_in_schema=False)
 @router.get("/health")
 def system_health() -> dict[str, str]:
     return {"status": "ok"}

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +26,7 @@ from backend.app.providers.terminal.launcher_proxy import (
     bridge_path,
     load_launcher_proxy,
 )
-from backend.app.providers.terminal.local_pty import _CHEMSSH_CWD_INIT_SH, LocalPtyTerminalProvider
+from backend.app.providers.terminal.local_pty import _CHEMSSH_CWD_INIT_SH, LocalPtyTerminalProvider, _build_bash_cwd_hook
 from backend.app.services.terminal_service import TerminalManager, TerminalSession, terminal_manager, utc_now
 
 
@@ -31,6 +34,17 @@ CLIENT_A = "client_test_a"
 CLIENT_B = "client_test_b"
 CLIENT_A_HEADERS = {"X-ChemSSH-Client-Id": CLIENT_A}
 CLIENT_B_HEADERS = {"X-ChemSSH-Client-Id": CLIENT_B}
+
+
+def test_bash_cwd_hook_build_is_gated_to_bash_52(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("backend.app.providers.terminal.local_pty.sys.platform", "linux")
+    monkeypatch.setattr("backend.app.providers.terminal.local_pty.shutil.which", lambda _: "/usr/bin/bash")
+    monkeypatch.setattr(
+        "backend.app.providers.terminal.local_pty.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="5.3"),
+    )
+    # Exercise the gate without caching the mocked result for real PTY tests.
+    assert _build_bash_cwd_hook.__wrapped__() is None
 
 
 class FakeTerminalProvider(TerminalProvider):
@@ -90,6 +104,44 @@ def test_windows_powershell_args_configure_interactive_encoding() -> None:
     assert "-NoProfile" in args
     assert "[Console]::InputEncoding" in args[-1]
     assert "Set-PSReadLineOption" in args[-1]
+
+
+@pytest.mark.parametrize("transport", ["winpty", "subprocess"])
+def test_local_windows_write_timeout_does_not_queue_or_close_transport(
+    monkeypatch: pytest.MonkeyPatch, transport: str,
+) -> None:
+    monkeypatch.setattr("backend.app.providers.terminal.local_pty.PTY_WRITE_TIMEOUT_SECONDS", 0.05)
+    provider = LocalPtyTerminalProvider()
+    writes: list[str | bytes] = []
+    drain = threading.Event()
+
+    def write(data: str | bytes) -> int:
+        writes.append(data)
+        if len(writes) == 1:
+            assert drain.wait(timeout=2)
+        return len(data)
+
+    if transport == "winpty":
+        provider._winpty = SimpleNamespace(write=write, isalive=lambda: True)
+        expected = ["first\r", "last\r"]
+    else:
+        provider._process = SimpleNamespace(stdin=SimpleNamespace(write=write), poll=lambda: None)
+        expected = [b"first\n", b"last\n"]
+
+    try:
+        with pytest.raises(TimeoutError):
+            provider.write("first\r")
+        with pytest.raises(TimeoutError):
+            provider.write_control("\x03")
+        assert provider.is_alive()
+        assert writes == expected[:1]
+    finally:
+        drain.set()
+
+    assert provider._blocking_write_lock.acquire(timeout=2)
+    provider._blocking_write_lock.release()
+    provider.write("last\r")
+    assert writes == expected
 
 
 def test_terminal_env_drops_inherited_python_activation_state(tmp_path: Path) -> None:
@@ -328,6 +380,19 @@ def test_launcher_proxy_bridge_ignores_invalid_files(tmp_path: Path) -> None:
     assert load_launcher_proxy(9999, home=tmp_path) is None
 
 
+def test_launcher_proxy_bridge_rejects_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = bridge_path(8888, tmp_path)
+    path.parent.mkdir()
+    target = tmp_path / "valid.json"
+    target.write_text(json.dumps({"version": 1, "proxy_url": "http://127.0.0.1:1234"}), encoding="utf-8")
+    try:
+        path.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    monkeypatch.setattr("backend.app.providers.terminal.launcher_proxy._reachable", lambda *args: True)
+    assert load_launcher_proxy(8888, home=tmp_path) is None
+
+
 def test_terminal_manager_passes_launcher_proxy_env(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -476,15 +541,53 @@ def test_terminal_session_sync_cwd_validates_workspace(tmp_path: Path) -> None:
     subdir = tmp_path / "calc"
     subdir.mkdir()
 
-    session.sync_cwd(str(subdir))
+    with pytest.raises(AppError) as exc:
+        session.sync_cwd(str(subdir))
 
-    assert session.cwd == str(subdir.resolve())
-    assert provider.writes == [provider.build_cd_command(str(subdir.resolve()))]
+    assert session.cwd == str(tmp_path.resolve())
+    assert provider.writes == []
+    assert exc.value.code == "TERMINAL_SYNC_UNSUPPORTED"
 
     with pytest.raises(AppError) as exc:
         session.sync_cwd(str(tmp_path.parent))
 
     assert exc.value.code == "FORBIDDEN_PATH"
+
+
+def test_terminal_session_sync_cwd_queues_without_optimistic_update(tmp_path: Path) -> None:
+    class QueueCwdProvider(FakeTerminalProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.queued_cwds: list[tuple[str, int]] = []
+
+        def queue_cwd(self, path: str, request_id: int) -> bool:
+            self.queued_cwds.append((path, request_id))
+            return True
+
+    provider = QueueCwdProvider()
+    provider.start(str(tmp_path), 24, 80)
+    now = utc_now()
+    session = TerminalSession(
+        session_id="term_test",
+        client_id=CLIENT_A,
+        provider=provider,
+        cwd=str(tmp_path),
+        created_at=now,
+        last_active_at=now,
+        security=WorkspaceSecurity(tmp_path),
+        allow_sync_cwd=True,
+    )
+    first = tmp_path / "first"
+    latest = tmp_path / "latest"
+    first.mkdir()
+    latest.mkdir()
+
+    session.sync_cwd(str(first), 1)
+    session.sync_cwd(str(latest), 2)
+
+    assert provider.queued_cwds == [(str(first.resolve()), 1), (str(latest.resolve()), 2)]
+    assert provider.writes == []
+    assert session.cwd == str(tmp_path.resolve())
 
 
 def test_terminal_session_extracts_cwd_marker_without_echo(tmp_path: Path) -> None:
@@ -509,8 +612,8 @@ def test_terminal_session_extracts_cwd_marker_without_echo(tmp_path: Path) -> No
 
     assert session.read() == "beforeafter"
     assert session.cwd == str(subdir.resolve())
-    assert session.consume_cwd_update() == str(subdir.resolve())
-    assert session.consume_cwd_update() is None
+    assert session.consume_prompt_events() == [{"type": "cwd", "path": str(subdir.resolve())}]
+    assert session.consume_prompt_events() == []
 
 
 def test_terminal_session_emits_command_done_after_user_command(tmp_path: Path) -> None:
@@ -530,15 +633,38 @@ def test_terminal_session_emits_command_done_after_user_command(tmp_path: Path) 
 
     provider.read = lambda size=4096: f"\x1b]633;P;Cwd={tmp_path}\x07"  # type: ignore[method-assign]
     assert session.read() == ""
-    assert session.consume_command_done() == []
+    assert session.consume_prompt_events() == []
 
     session.write("touch result.out\r")
     assert session.read() == ""
-    [event] = session.consume_command_done()
+    assert session.consume_prompt_events() == [{"type": "command_done", "seq": 1, "path": str(tmp_path.resolve())}]
 
-    assert event.seq == 1
-    assert event.cwd == str(tmp_path.resolve())
-    assert event.to_message() == {"type": "command_done", "seq": 1, "path": str(tmp_path.resolve())}
+
+def test_terminal_session_write_timeout_does_not_record_unwritten_command(tmp_path: Path) -> None:
+    class TimeoutProvider(FakeTerminalProvider):
+        def write(self, data: str) -> None:
+            raise TimeoutError("test timeout")
+
+    provider = TimeoutProvider()
+    provider.start(str(tmp_path), 24, 80)
+    created_at = utc_now()
+    session = TerminalSession(
+        session_id="term_timeout",
+        client_id=CLIENT_A,
+        provider=provider,
+        cwd=str(tmp_path),
+        created_at=created_at,
+        last_active_at=created_at,
+        security=WorkspaceSecurity(tmp_path),
+        allow_sync_cwd=True,
+    )
+
+    with pytest.raises(TimeoutError):
+        session.write("touch should-not-be-counted\r")
+
+    assert session._entered_command_count == 0
+    assert session._shell_prompt_ready is True
+    assert session.last_active_at == created_at
 
 
 def test_terminal_session_does_not_accumulate_command_done_inside_repl(tmp_path: Path) -> None:
@@ -558,18 +684,18 @@ def test_terminal_session_does_not_accumulate_command_done_inside_repl(tmp_path:
 
     provider.read = lambda size=4096: f"\x1b]633;P;Cwd={tmp_path}\x07"  # type: ignore[method-assign]
     assert session.read() == ""
-    assert session.consume_command_done() == []
+    assert session.consume_prompt_events() == []
 
     session.write("python\r")
     session.write("print(1)\r")
     session.write("exit()\r")
 
     assert session.read() == ""
-    [event] = session.consume_command_done()
-    assert event.seq == 1
+    [event] = session.consume_prompt_events()
+    assert event["seq"] == 1
 
     assert session.read() == ""
-    assert session.consume_command_done() == []
+    assert session.consume_prompt_events() == []
 
 
 def test_terminal_session_emits_command_done_for_pasted_shell_commands(tmp_path: Path) -> None:
@@ -592,8 +718,8 @@ def test_terminal_session_emits_command_done_for_pasted_shell_commands(tmp_path:
     session.write("touch a.out\r touch b.out\n")
 
     assert session.read() == ""
-    events = session.consume_command_done()
-    assert [event.seq for event in events] == [1, 2]
+    events = session.consume_prompt_events()
+    assert [event["seq"] for event in events] == [1, 2]
 
 
 def test_terminal_manager_enforces_session_limit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -732,14 +858,127 @@ def test_terminal_websocket_requires_token_when_enabled(tmp_path: Path) -> None:
     assert exc.value.code == 1008
 
 
+def test_terminal_websocket_preserves_attachment_and_handles_write_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    writes: list[str] = []
+
+    class TimeoutTerminalProvider(FakeTerminalProvider):
+        def write(self, data: str) -> None:
+            writes.append(data)
+            if len(writes) <= 2:
+                raise TimeoutError("test timeout")
+
+    monkeypatch.setattr("backend.app.services.terminal_service.LocalPtyTerminalProvider", TimeoutTerminalProvider)
+    ready_protocol = "chemssh-terminal-ready"
+    settings = Settings(workspace=WorkspaceConfig(root=tmp_path))
+    with TestClient(create_app(settings)) as client:
+        created = client.post("/api/terminal/sessions", headers=CLIENT_A_HEADERS, json={})
+        assert created.status_code == 200
+        session_id = created.json()["session_id"]
+        url = f"/api/terminal/ws/{session_id}?client_id={CLIENT_A}&binary=1"
+        try:
+            with client.websocket_connect(url, subprotocols=[ready_protocol]) as ws:
+                assert ws.accepted_subprotocol == ready_protocol
+                assert ws.receive_json() == {"type": "ready"}
+                ws.send_bytes(b"one")
+                assert ws.receive_json()["code"] == "TERMINAL_WRITE_TIMEOUT"
+                with client.websocket_connect(url, subprotocols=[ready_protocol]) as duplicate:
+                    assert duplicate.accepted_subprotocol == ready_protocol
+                    assert duplicate.receive_json()["code"] == "TERMINAL_SESSION_ATTACHED"
+                    with pytest.raises(WebSocketDisconnect) as closed:
+                        duplicate.receive_json()
+                    assert closed.value.code == 1013
+                ws.send_json({"type": "input", "data": "two"})
+                assert ws.receive_json()["code"] == "TERMINAL_WRITE_TIMEOUT"
+                ws.send_bytes(b"three")
+                ws.send_json({"type": "invalid"})
+                assert ws.receive_json()["code"] == "INVALID_MESSAGE_TYPE"
+                assert writes == ["one", "two", "three"]
+        finally:
+            client.delete(f"/api/terminal/sessions/{session_id}", headers=CLIENT_A_HEADERS)
+
+
+def test_terminal_websocket_reports_control_timeout_and_continues_reading(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    class ControlTimeoutProvider(FakeTerminalProvider):
+        chunks = iter(("rz waiting to receive.**B0100", "shell output"))
+
+        def read(self, size: int = 4096) -> str:
+            return next(self.chunks, "")
+
+        def write_control(self, data: str) -> None:
+            raise TimeoutError("test interrupt timeout")
+
+    monkeypatch.setattr("backend.app.services.terminal_service.LocalPtyTerminalProvider", ControlTimeoutProvider)
+    settings = Settings(workspace=WorkspaceConfig(root=tmp_path))
+    with TestClient(create_app(settings)) as client:
+        created = client.post("/api/terminal/sessions", headers=CLIENT_A_HEADERS, json={})
+        assert created.status_code == 200
+        session_id = created.json()["session_id"]
+        try:
+            with client.websocket_connect(f"/api/terminal/ws/{session_id}?client_id={CLIENT_A}") as ws:
+                assert ws.receive_json()["code"] == "TERMINAL_WRITE_TIMEOUT"
+                assert ws.receive_json() == {"type": "output", "data": "shell output"}
+                ws.send_json({"type": "input", "data": "later input"})
+                ws.send_json({"type": "invalid"})
+                assert ws.receive_json()["code"] == "INVALID_MESSAGE_TYPE"
+                assert terminal_manager.sessions[session_id].provider.writes == ["later input"]
+        finally:
+            client.delete(f"/api/terminal/sessions/{session_id}", headers=CLIENT_A_HEADERS)
+
+
+def test_terminal_websocket_correlates_cwd_sync_errors_and_results(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from queue import Empty, Queue
+
+    class SyncTerminalProvider(FakeTerminalProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.output: Queue[str] = Queue()
+
+        def read(self, size: int = 4096) -> str:
+            try:
+                return self.output.get(timeout=0.02)
+            except Empty:
+                return ""
+
+        def queue_cwd(self, path: str, request_id: int) -> bool:
+            self.output.put(f"\x1b]777;chemssh-cwd-sync;{request_id};applied;{path}\x07")
+            return True
+
+    monkeypatch.setattr("backend.app.services.terminal_service.LocalPtyTerminalProvider", SyncTerminalProvider)
+    target = tmp_path / "target"
+    target.mkdir()
+    settings = Settings(workspace=WorkspaceConfig(root=tmp_path))
+    with TestClient(create_app(settings)) as client:
+        response = client.post("/api/terminal/sessions", headers=CLIENT_A_HEADERS, json={})
+        assert response.status_code == 200
+        session_id = response.json()["session_id"]
+        try:
+            with client.websocket_connect(f"/api/terminal/ws/{session_id}?client_id={CLIENT_A}&binary=1") as ws:
+                ws.send_json({"type": "queue_cwd", "path": str(tmp_path.parent), "request_id": 1})
+                error = ws.receive_json()
+                assert (error["type"], error["code"], error["request_id"]) == ("error", "FORBIDDEN_PATH", 1)
+
+                ws.send_json({"type": "queue_cwd", "path": str(target), "request_id": 2})
+                assert ws.receive_json() == {"type": "cwd_sync_result", "request_id": 2, "path": str(target.resolve())}
+
+                ws.send_json({"type": "sync_cwd", "path": str(tmp_path)})
+                assert ws.receive_json() == {"type": "cwd", "path": str(tmp_path.resolve())}
+        finally:
+            client.delete(f"/api/terminal/sessions/{session_id}", headers=CLIENT_A_HEADERS)
+
+
 # ---------------------------------------------------------------------------
 # Bidirectional cwd sync: bash --rcfile init script
 # ---------------------------------------------------------------------------
 
 
 def test_terminal_cwd_init_script_contains_expected_snippets() -> None:
-    """The embedded bash init script must emulate login profile loading, install
-    the cwd marker, and stay idempotent with env-level PROMPT_COMMAND injection."""
+    """The Bash init script loads profiles before installing the prompt hooks."""
     from backend.app.providers.terminal.local_pty import _CHEMSSH_CWD_INIT_SH
 
     assert _CHEMSSH_CWD_INIT_SH
@@ -751,8 +990,7 @@ def test_terminal_cwd_init_script_contains_expected_snippets() -> None:
     assert "${HOME}/.bash_profile" in _CHEMSSH_CWD_INIT_SH
     assert "${HOME}/.bash_login" in _CHEMSSH_CWD_INIT_SH
     assert "${HOME}/.profile" in _CHEMSSH_CWD_INIT_SH
-    # Idempotency: pattern guard for double-chaining the marker
-    assert '"]633;P;Cwd="*)' in _CHEMSSH_CWD_INIT_SH
+    assert "__chemssh_apply_pending_cwd" in _CHEMSSH_CWD_INIT_SH
     # Login profiles may rebuild PATH; the shim must be re-asserted afterwards
     assert "${CHEMSSH_TRANSFER_SHIM_DIR}" in _CHEMSSH_CWD_INIT_SH
     assert _CHEMSSH_CWD_INIT_SH.index("source /etc/profile") < _CHEMSSH_CWD_INIT_SH.index(
@@ -776,6 +1014,7 @@ def test_local_pty_emits_cwd_init_script_into_transfer_shim_dir(
 
     monkeypatch.setattr("backend.app.providers.terminal.local_pty.tempfile.mkdtemp", fake_mkdtemp)
 
+    monkeypatch.setattr("backend.app.providers.terminal.local_pty._build_bash_cwd_hook", lambda: None)
     init_path_1 = provider._chemssh_cwd_init_path()
     init_path_2 = provider._chemssh_cwd_init_path()
 
@@ -788,24 +1027,19 @@ def test_local_pty_emits_cwd_init_script_into_transfer_shim_dir(
     assert not init_path_1.exists()
 
 
-def test_local_pty_env_injects_prompt_command_marker_for_bash(
+def test_local_pty_env_leaves_prompt_command_to_bash_init(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defense-in-depth: even before --rcfile kicks in, _terminal_env() injects the
-    bidirectional cwd marker into PROMPT_COMMAND for bash-compatible shells."""
-    monkeypatch.delenv("PROMPT_COMMAND", raising=False)
+    monkeypatch.setenv("PROMPT_COMMAND", "user_prompt_hook")
     monkeypatch.setattr("backend.app.providers.terminal.local_pty._is_windows", lambda: False)
 
     provider = LocalPtyTerminalProvider()
     provider._shell = "/bin/bash"
     env = provider._terminal_env()
 
-    assert "PROMPT_COMMAND" in env
-    assert "033]633;P;Cwd=" in env["PROMPT_COMMAND"]
-    # printf format args from the marker
-    assert "%s" in env["PROMPT_COMMAND"]
-    assert "$PWD" in env["PROMPT_COMMAND"]
+    assert env["PROMPT_COMMAND"] == "user_prompt_hook"
+    provider.terminate()
 
 
 def test_terminal_env_exports_transfer_shim_dir(
@@ -843,6 +1077,7 @@ def test_local_pty_start_uses_rcfile_for_bash_shell(
 
     monkeypatch.setitem(sys.modules, "ptyprocess", SimpleNamespace(PtyProcessUnicode=FakePtyProcessUnicode))
     monkeypatch.setattr("backend.app.providers.terminal.local_pty._is_windows", lambda: False)
+    monkeypatch.setattr("backend.app.providers.terminal.local_pty._build_bash_cwd_hook", lambda: None)
 
     def fake_mkdtemp(prefix: str) -> str:
         path = tmp_path / prefix.rstrip("-")
@@ -873,7 +1108,7 @@ def test_local_pty_start_skips_rcfile_for_non_bash_shell(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Non-bash shells (e.g. zsh, fish) keep the original -l launch; --rcfile is bash-specific."""
+    """Zsh keeps the original -l launch; --rcfile is bash-specific."""
     captured: dict[str, object] = {}
 
     class FakePtyProcessUnicode:
@@ -900,6 +1135,301 @@ def test_local_pty_start_skips_rcfile_for_non_bash_shell(
     assert argv[0] == "/bin/zsh"
     assert "-l" in argv
     assert "--rcfile" not in argv
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX PTY")
+@pytest.mark.parametrize("shell_name", ["bash", "fish"])
+def test_shell_prompt_sync_cwd_preserves_draft_and_waits_for_foreground(
+    shell_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shell = shutil.which(shell_name)
+    if shell is None:
+        pytest.skip(f"{shell_name} is not installed")
+
+    # Isolate user startup files so this exercises only the ChemSSH prompt hook.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    if shell_name == "bash":
+        (tmp_path / ".bash_profile").write_text("PS1='test-shell> '\n", encoding="utf-8")
+    else:
+        fish_config = tmp_path / "config" / "fish"
+        fish_config.mkdir(parents=True)
+        (fish_config / "config.fish").write_text(
+            "function fish_prompt\n    printf 'test-shell> '\nend\n", encoding="utf-8"
+        )
+    target = tmp_path / "目标 'one'; two"
+    target.mkdir()
+    intermediate = tmp_path / "intermediate"
+    intermediate.mkdir()
+    draft_marker = tmp_path / "draft-command-finished"
+    foreground_marker = target / "foreground-command-finished"
+    provider = LocalPtyTerminalProvider()
+    provider.vim_compatibility = False
+    monkeypatch.setattr(provider, "write_control", lambda data: pytest.fail(f"unexpected PTY input: {data!r}"))
+    now = utc_now()
+    session = TerminalSession(
+        session_id=f"term_{shell_name}",
+        client_id=CLIENT_A,
+        provider=provider,
+        cwd=str(tmp_path.resolve()),
+        created_at=now,
+        last_active_at=now,
+        security=WorkspaceSecurity(tmp_path),
+        allow_sync_cwd=True,
+    )
+
+    def wait_until(predicate, timeout: float = 5.0) -> str:
+        output = ""
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            output += session.read()
+            if predicate(output):
+                return output
+        raise AssertionError(f"timed out waiting for shell output; got {output!r}")
+
+    try:
+        provider.start(str(tmp_path), 24, 100, shell)
+        wait_until(lambda output: "test-shell> " in output)
+
+        session.write("touch draft-ommand-finished")
+        wait_until(lambda output: "draft-ommand-finished" in output)
+        session.write("\x01" + "\x06" * len("touch draft-"))  # Place the cursor after the hyphen.
+
+        # While the shell editor owns the tty, publish a request. It must not
+        # type into, erase, or execute the current draft.
+        session.sync_cwd(str(target), 1)
+        session.read()
+        assert session.cwd == str(tmp_path.resolve())
+        assert session.consume_prompt_events() == []
+        assert not draft_marker.exists()
+
+        session.write("c\r")
+        wait_until(lambda output: session.cwd == str(target.resolve()))
+        assert draft_marker.exists()
+        assert session.consume_prompt_events() == [
+            {"type": "command_done", "seq": 1, "path": str(tmp_path.resolve())},
+            {"type": "cwd_sync_result", "request_id": 1, "path": str(target.resolve())},
+        ]
+
+        # A running foreground command receives no injected bytes. Once it exits,
+        # the next prompt applies the newest queued cwd and reports that cwd.
+        session.write(f'echo running; read answer; test "$answer" = finish && touch {foreground_marker.name}\r')
+        wait_until(lambda output: "\rrunning\r\n" in output or "\nrunning\r\n" in output)
+        session.sync_cwd(str(intermediate), 2)
+        session.sync_cwd(str(tmp_path), 3)
+        session.read()
+        assert session.consume_prompt_events() == []
+        assert session.cwd == str(target.resolve())
+        assert not foreground_marker.exists()
+
+        session.write("finish\r")
+        wait_until(lambda output: session.cwd == str(tmp_path.resolve()))
+        assert foreground_marker.exists()
+        assert session.consume_prompt_events() == [
+            {"type": "command_done", "seq": 2, "path": str(target.resolve())},
+            {"type": "cwd_sync_result", "request_id": 3, "path": str(tmp_path.resolve())},
+        ]
+
+        # Keep the shell occupied while removing the validated target so the
+        # idle hook cannot consume this request before the directory is gone.
+        session.write('echo removing; read answer\r')
+        wait_until(lambda output: "\rremoving\r\n" in output or "\nremoving\r\n" in output)
+        session.sync_cwd(str(intermediate), 4)
+        intermediate.rmdir()
+        session.write("finish\r")
+        events: list[dict] = []
+
+        def received_failed_sync(_output: str) -> bool:
+            events.extend(session.consume_prompt_events())
+            return any(event.get("request_id") == 4 for event in events)
+
+        wait_until(received_failed_sync)
+        assert session.cwd == str(tmp_path.resolve())
+        assert events == [
+            {"type": "command_done", "seq": 3, "path": str(tmp_path.resolve())},
+            {"type": "cwd_sync_result", "request_id": 4, "path": None},
+        ]
+    finally:
+        provider.terminate()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux Bash 5.2 and Readline 8.2")
+@pytest.mark.parametrize("native_hook", [True, False], ids=["idle", "prompt-fallback"])
+def test_bash_cwd_sync_at_empty_prompt(
+    native_hook: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("Bash is not installed")
+    if native_hook:
+        version = subprocess.check_output([bash, "--noprofile", "--norc", "-c", 'printf "%s.%s" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"'], text=True)
+        if version != "5.2" or not shutil.which("cc"):
+            pytest.skip("requires Bash 5.2 and a C compiler")
+    else:
+        monkeypatch.setattr("backend.app.providers.terminal.local_pty._build_bash_cwd_hook", lambda: None)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    (tmp_path / ".bash_profile").write_text("PS1='test-cwd:\\w> '\n", encoding="utf-8")
+    target = tmp_path / "next"
+    target.mkdir()
+    now = utc_now()
+    provider = LocalPtyTerminalProvider()
+    provider.vim_compatibility = False
+    session = TerminalSession("term_bash_idle", CLIENT_A, provider, str(tmp_path), now, now, WorkspaceSecurity(tmp_path), True)
+
+    def wait_for_text(text: str) -> str:
+        output = ""
+        deadline = monotonic() + 5
+        while text not in output and monotonic() < deadline:
+            output += session.read()
+        assert text in output, repr(output)
+        return output
+
+    try:
+        provider.start(str(tmp_path), 24, 100, bash)
+        wait_for_text("test-cwd:~> ")
+        session.sync_cwd(str(target), 42)
+        # The native path has no call to write() or write_control().
+        if not native_hook:
+            session.read()
+            assert session.cwd == str(tmp_path)
+            assert session.consume_prompt_events() == []
+            session.write("\r")
+        output = wait_for_text("test-cwd:~/next> ")
+        deadline = monotonic() + 5
+        while session.cwd != str(target) and monotonic() < deadline:
+            output += session.read()
+        events = session.consume_prompt_events()
+        if not native_hook:
+            assert events.pop(0) == {"type": "command_done", "seq": 1, "path": str(tmp_path)}
+        assert events == [{"type": "cwd_sync_result", "request_id": 42, "path": str(target)}]
+        assert session.cwd == str(target)
+        assert "chemssh-cwd-sync" not in output
+
+        session.write("printf 'actual:%s\\n' \"$PWD\"\r")
+        wait_for_text(f"actual:{target}\r\n")
+    finally:
+        provider.terminate()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX fish PTY")
+def test_fish_cwd_sync_inside_nested_prompt_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fish = shutil.which("fish")
+    if fish is None:
+        pytest.skip("fish is not installed")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    fish_config = tmp_path / "config" / "fish"
+    fish_config.mkdir(parents=True)
+    (fish_config / "config.fish").write_text(
+        "function fish_prompt\n"
+        "    builtin read -P 'nested> ' answer\n"
+        "    printf 'fish-cwd-prompt:%s\\n' $PWD\n"
+        "    printf 'test-fish> '\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    target = tmp_path / "next"
+    target.mkdir()
+    now = utc_now()
+    provider = LocalPtyTerminalProvider()
+    provider.vim_compatibility = False
+    session = TerminalSession(
+        "term_fish_nested_prompt", CLIENT_A, provider, str(tmp_path), now, now,
+        WorkspaceSecurity(tmp_path), True,
+    )
+
+    def wait_for_text(text: str) -> str:
+        output = ""
+        deadline = monotonic() + 5
+        while text not in output and monotonic() < deadline:
+            output += session.read()
+        assert text in output, repr(output)
+        return output
+
+    try:
+        provider.start(str(tmp_path), 24, 100, fish)
+        wait_for_text("nested> ")
+        session.sync_cwd(str(target), 71)
+        # The hook runs before the user's fish_prompt function; verify the
+        # interactive nested read does not corrupt input or lose later sync.
+        session.read()
+        assert session.cwd == str(tmp_path.resolve())
+        assert session.consume_prompt_events() == []
+
+        session.write("continue\r")
+        wait_for_text("test-fish> ")
+        session.sync_cwd(str(target), 72)
+        assert session.consume_prompt_events() == []
+        session.write("printf 'shell-cwd:%s\\n' $PWD\r")
+        output = wait_for_text(f"shell-cwd:{tmp_path.resolve()}")
+        wait_for_text("nested> ")
+        assert session.cwd == str(target.resolve())
+        assert session.consume_prompt_events() == [
+            {"type": "command_done", "seq": 1, "path": str(tmp_path.resolve())},
+            {"type": "cwd_sync_result", "request_id": 72, "path": str(target.resolve())},
+        ]
+    finally:
+        provider.terminate()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX PTY")
+def test_fish_command_done_after_deleting_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fish = shutil.which("fish")
+    if fish is None:
+        pytest.skip("fish is not installed")
+
+    config = tmp_path / "config" / "fish"
+    config.mkdir(parents=True)
+    (config / "config.fish").write_text(
+        "function fish_prompt\n    printf 'test-fish-prompt> '\nend\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config.parent))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    target = tmp_path / "refresh-probe.txt"
+    target.touch()
+    provider = LocalPtyTerminalProvider()
+    now = utc_now()
+    session = TerminalSession(
+        session_id="term_fish",
+        client_id=CLIENT_A,
+        provider=provider,
+        cwd=str(tmp_path.resolve()),
+        created_at=now,
+        last_active_at=now,
+        security=WorkspaceSecurity(tmp_path),
+        allow_sync_cwd=True,
+    )
+
+    try:
+        provider.start(str(tmp_path), 24, 80, fish)
+        output = ""
+        deadline = monotonic() + 5
+        while "test-fish-prompt> " not in output and monotonic() < deadline:
+            output += session.read()
+        assert "test-fish-prompt> " in output
+        assert session.consume_prompt_events() == []
+
+        session.write("rm refresh-probe.txt\r")
+        events = []
+        deadline = monotonic() + 5
+        while not events and monotonic() < deadline:
+            session.read()
+            events = session.consume_prompt_events()
+        assert not target.exists()
+        assert events == [
+            {"type": "command_done", "seq": 1, "path": str(tmp_path.resolve())}
+        ]
+    finally:
+        provider.terminate()
 
 
 def test_sz_escape_flag_does_not_eat_filename(tmp_path: Path) -> None:

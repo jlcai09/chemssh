@@ -12,6 +12,9 @@ def test_detect_structure_types() -> None:
     assert detect_preview(Path("model.xtd")) == ("structure", "xtd")
     assert detect_preview(Path("movie.arc")) == ("structure", "dmol-arc")
     assert detect_preview(Path("structures.db")) == ("structure", "db")
+    assert detect_preview(Path("data.lammps")) == ("structure", "lammps-data")
+    assert detect_preview(Path("input.fdf")) == ("text", None)
+    assert detect_preview(Path("input.pwi")) == ("structure", "espresso-in")
     assert detect_preview(Path("vasp.xml")) == ("structure", "vasp-xml")
     assert detect_preview(Path("vasprun.xml")) == ("structure", "vasp-xml")
 

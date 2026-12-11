@@ -962,8 +962,8 @@ button {
 .preview-actions .el-button.is-circle,
 .preview-popout-toolbar .el-button.is-circle {
   border-radius: 50% !important;
-  width: 28px !important;
-  height: 28px !important;
+  width: 26px !important;
+  height: 26px !important;
   padding: 0 !important;
   display: inline-flex !important;
   align-items: center !important;
@@ -1029,6 +1029,18 @@ button {
   box-shadow: 0 12px 40px rgba(15, 23, 42, 0.15),
               0 4px 16px rgba(15, 23, 42, 0.08),
               inset 0 1px 0 rgba(255, 255, 255, 0.95) !important;
+}
+
+.file-context-menu,
+.context-submenu,
+.queue-context-menu {
+  background: rgba(255, 255, 255, 0.97) !important;
+  border-color: rgba(148, 163, 184, 0.38) !important;
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.22),
+              0 4px 14px rgba(15, 23, 42, 0.12),
+              inset 0 1px 0 rgba(255, 255, 255, 0.98) !important;
 }
 
 .el-dropdown-menu__item,

@@ -1,9 +1,14 @@
 from io import BytesIO
 import json
+import errno
+import os
+import shutil
+import tarfile
 from pathlib import Path
 import subprocess
 from zipfile import ZipFile
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import __version__
@@ -16,6 +21,94 @@ from backend.app.providers.scheduler import slurm as slurm_provider
 def make_client(root: Path, scheduler: str = "slurm") -> TestClient:
     settings = Settings(workspace=WorkspaceConfig(root=root), scheduler=SchedulerConfig(type=scheduler))
     return TestClient(create_app(settings))
+
+
+def test_ase_pdb_format_alias(tmp_path: Path) -> None:
+    path = tmp_path / "water.pdb"
+    path.write_text(
+        "CRYST1   15.645   15.645   15.645  90.00  90.00  90.00 P 1           1\n"
+        "HETATM    1  O   HOH A   1       8.778   2.164   2.770  1.00  0.00           O\n"
+        "HETATM    2  H1  HOH A   1       9.702   2.207   3.018  1.00  0.00           H\n"
+        "HETATM    3  H2  HOH A   1       8.728   1.433   2.154  1.00  0.00           H\n"
+        "END\n",
+        encoding="utf-8",
+    )
+    client = make_client(tmp_path)
+    params = {"path": str(path), "format": "pdb"}
+
+    frame = client.get("/api/structures/ase/frame", params={**params, "index": 0})
+    assert frame.status_code == 200, frame.text
+    assert frame.json()["symbols"] == ["O", "H", "H"]
+
+    chunk = client.get("/api/structures/ase/frames", params={**params, "start": 0, "count": 1})
+    assert chunk.status_code == 200, chunk.text
+    assert len(chunk.json()["frames"]) == 1
+
+    preview = client.get("/api/structures/ase/preview", params=params)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["format"] == "pdb"
+    assert preview.json()["n_atoms"] == 3
+
+
+def test_ase_lammps_data_format_alias(tmp_path: Path) -> None:
+    path = tmp_path / "water.lammps"
+    path.write_text(
+        "Water structure\n\n"
+        "3 atoms\n"
+        "2 atom types\n\n"
+        "0.0 8.0 xlo xhi\n"
+        "0.0 8.0 ylo yhi\n"
+        "0.0 8.0 zlo zhi\n\n"
+        "Masses\n\n"
+        "1 1.008\n"
+        "2 15.999\n\n"
+        "Atoms # atomic\n\n"
+        "1 2 0.0 0.0 0.0\n"
+        "2 1 0.96 0.0 0.0\n"
+        "3 1 -0.24 0.93 0.0\n",
+        encoding="utf-8",
+    )
+    client = make_client(tmp_path)
+    params = {"path": str(path), "format": "lammps-data"}
+
+    preview = client.get("/api/structures/ase/preview", params=params)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["n_atoms"] == 3
+    assert preview.json()["format"] == "lammps-data"
+
+    frame = client.get("/api/structures/ase/frame", params={**params, "index": 0})
+    assert frame.status_code == 200, frame.text
+    assert frame.json()["symbols"] == ["O", "H", "H"]
+
+    chunk = client.get("/api/structures/ase/frames", params={**params, "start": 0, "count": 1})
+    assert chunk.status_code == 200, chunk.text
+    assert len(chunk.json()["frames"]) == 1
+
+
+def test_ase_lammps_extension_uses_lammps_data_reader(tmp_path: Path) -> None:
+    path = tmp_path / "water.lammps"
+    path.write_text(
+        "Water structure\n\n"
+        "3 atoms\n"
+        "2 atom types\n\n"
+        "0.0 8.0 xlo xhi\n"
+        "0.0 8.0 ylo yhi\n"
+        "0.0 8.0 zlo zhi\n\n"
+        "Masses\n\n"
+        "1 1.008\n"
+        "2 15.999\n\n"
+        "Atoms # atomic\n\n"
+        "1 2 0.0 0.0 0.0\n"
+        "2 1 0.96 0.0 0.0\n"
+        "3 1 -0.24 0.93 0.0\n",
+        encoding="utf-8",
+    )
+    client = make_client(tmp_path)
+
+    preview = client.get("/api/structures/ase/preview", params={"path": str(path)})
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["n_atoms"] == 3
+    assert preview.json()["format"] == "lammps-data"
 
 
 def make_client_with_compression(root: Path, enabled: bool = True, level: int = 1) -> TestClient:
@@ -413,6 +506,203 @@ def test_upload_accepts_relative_path_and_overwrites_nested_file(tmp_path: Path)
     assert keep.read_text(encoding="utf-8") == "keep\n"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_new_files_respect_process_umask(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    previous_umask = os.umask(0o027)
+    try:
+        response = client.post(
+            "/api/files/upload",
+            data={"path": str(tmp_path)},
+            files={"file": ("created.txt", b"new\n", "text/plain")},
+        )
+        write = client.post(
+            "/api/files/write",
+            json={"path": str(tmp_path / "edited.txt"), "content": "new\n"},
+        )
+    finally:
+        os.umask(previous_umask)
+
+    assert response.status_code == 200
+    assert write.status_code == 200
+    assert (tmp_path / "created.txt").stat().st_mode & 0o777 == 0o640
+    assert (tmp_path / "edited.txt").stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("fmt, tools", [("tar", ("tar",)), ("zip", ("zip",)), ("tar.zst", ("tar", "zstd"))])
+def test_compress_publishes_archive_and_cleans_staging(tmp_path: Path, fmt: str, tools: tuple[str, ...], monkeypatch: pytest.MonkeyPatch) -> None:
+    if not all(shutil.which(tool) for tool in tools):
+        pytest.skip("compression tools unavailable")
+    client = make_client(tmp_path)
+    source = tmp_path / ("-danger.txt" if fmt == "zip" else "input.txt")
+    source.write_bytes(b"sample\n")
+    existing = tmp_path / f"{source.name}.{fmt}"
+    def link_or_unsupported(src, dst, *, follow_symlinks=True):
+        raise OSError(errno.EPERM, "hard links are not supported")
+
+    monkeypatch.setattr(os, "link", link_or_unsupported)
+    existing.write_bytes(b"existing")
+
+    response = client.post(
+        "/api/files/compress",
+        json={"paths": [str(source)], "target_directory": str(tmp_path), "format": fmt},
+    )
+
+    assert response.status_code == 200, response.text
+    output = tmp_path / f"{source.name}_new.{fmt}"
+    assert Path(response.json()["path"]) == output
+    assert existing.read_bytes() == b"existing"
+    assert not list(tmp_path.glob(".chemssh-pack-*"))
+    if fmt == "zip":
+        with ZipFile(output) as archive:
+            assert archive.read(source.name) == b"sample\n"
+    elif fmt == "tar":
+        with tarfile.open(output) as archive:
+            entry = archive.extractfile(f"./{source.name}")
+            assert entry is not None and entry.read() == b"sample\n"
+    else:
+        assert output.read_bytes().startswith(b"\x28\xb5\x2f\xfd")
+
+
+@pytest.mark.parametrize(
+    "fmt, tools",
+    [
+        ("tar", ("tar",)),
+        ("tar.gz", ("tar", "gzip")),
+        ("tar.xz", ("tar", "xz")),
+        ("tar.zst", ("tar", "zstd")),
+        ("zip", ("zip",)),
+    ],
+)
+def test_archive_api_round_trips_directories(tmp_path: Path, fmt: str, tools: tuple[str, ...]) -> None:
+    if not all(shutil.which(tool) for tool in tools):
+        pytest.skip("compression tools unavailable")
+    client = make_client(tmp_path)
+    source = tmp_path / "contents"
+    (source / "empty").mkdir(parents=True)
+    (source / "sample.txt").write_bytes(b"sample\n")
+    destination = tmp_path / "restored"
+    destination.mkdir()
+
+    packed = client.post(
+        "/api/files/compress",
+        json={"paths": [str(source)], "target_directory": str(tmp_path), "format": fmt},
+    )
+    assert packed.status_code == 200, packed.text
+    unpacked = client.post(
+        "/api/files/extract",
+        json={"path": packed.json()["path"], "target_directory": str(destination)},
+    )
+
+    assert unpacked.status_code == 200, unpacked.text
+    assert list(destination.iterdir()) == [destination / source.name]
+    assert (destination / source.name / "sample.txt").read_bytes() == b"sample\n"
+    assert (destination / source.name / "empty").is_dir()
+
+
+def test_compress_reports_unsupported_atomic_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.app.services import file_service
+
+    if shutil.which("tar") is None:
+        pytest.skip("tar unavailable")
+    source = tmp_path / "sample.txt"
+    source.write_bytes(b"sample")
+
+    def unsupported_link(*args, **kwargs):
+        raise OSError(errno.ENOTSUP, "hard links unavailable")
+
+    def unsupported_rename(*args, **kwargs):
+        raise OSError(errno.EINVAL, "exclusive rename unavailable")
+
+    monkeypatch.setattr(file_service.os, "link", unsupported_link)
+    monkeypatch.setattr(file_service, "rename_exact", unsupported_rename)
+    response = make_client(tmp_path).post(
+        "/api/files/compress",
+        json={"paths": [str(source)], "target_directory": str(tmp_path), "format": "tar"},
+    )
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "ARCHIVE_PUBLISH_UNSUPPORTED"
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_extract_tar_skips_root_directory_entry(tmp_path: Path) -> None:
+    tar = shutil.which("tar")
+    if tar is None:
+        pytest.skip("tar unavailable")
+    source = tmp_path / "source"
+    (source / "sub").mkdir(parents=True)
+    (source / "sub" / "sample.txt").write_bytes(b"sample\n")
+    archive_path = tmp_path / "root.tar"
+    subprocess.run([tar, "-cf", str(archive_path), "-C", str(source), "."], check=True)
+    with tarfile.open(archive_path) as archive:
+        root = archive.next()
+        assert root is not None and root.isdir() and root.name in {".", "./"}
+
+    destination = tmp_path / "restored"
+    destination.mkdir()
+    response = make_client(tmp_path).post(
+        "/api/files/extract",
+        json={"path": str(archive_path), "target_directory": str(destination)},
+    )
+
+    assert response.status_code == 200, response.text
+    assert list(destination.iterdir()) == [destination / "sub"]
+    assert (destination / "sub" / "sample.txt").read_bytes() == b"sample\n"
+
+
+def test_extract_publish_reports_incomplete_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.app.services import file_service
+
+    source = tmp_path / "stage"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    (source / "a.txt").write_text("a", encoding="utf-8")
+    (source / "b.txt").write_text("b", encoding="utf-8")
+    service = file_service.FileService(Settings(workspace=WorkspaceConfig(root=tmp_path)))
+    real_rename = file_service.rename_exact
+    calls = 0
+
+    def fail_publish_and_rollback(src: Path, dst: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            real_rename(src, dst)
+        else:
+            raise OSError(errno.EIO, "injected rename failure")
+
+    monkeypatch.setattr(file_service, "rename_exact", fail_publish_and_rollback)
+    with pytest.raises(file_service.AppError) as raised:
+        service._publish_staged_tree(source, destination)
+
+    assert raised.value.code == "ARCHIVE_ROLLBACK_FAILED"
+    assert "a.txt" in raised.value.message
+    assert (destination / "a.txt").read_text(encoding="utf-8") == "a"
+    assert (source / "b.txt").read_text(encoding="utf-8") == "b"
+
+
+def test_move_paths_does_not_follow_target_directory_symlink(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    source = tmp_path / "source.txt"
+    target = tmp_path / "target"
+    outside = tmp_path / "outside"
+    target.mkdir()
+    outside.mkdir()
+    source.write_text("source\n", encoding="utf-8")
+    (outside / "source.txt").write_text("existing\n", encoding="utf-8")
+    (target / "source.txt").symlink_to(outside, target_is_directory=True)
+
+    response = client.post(
+        "/api/files/move",
+        json={"paths": [str(source)], "target_directory": str(target)},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "PATH_EXISTS"
+    assert source.exists()
+    assert (outside / "source.txt").read_text(encoding="utf-8") == "existing\n"
+
+
 def test_upload_relative_path_blocks_traversal(tmp_path: Path) -> None:
     client = make_client(tmp_path)
 
@@ -426,7 +716,7 @@ def test_upload_relative_path_blocks_traversal(tmp_path: Path) -> None:
     assert response.json()["error"]["code"] == "INVALID_NAME"
 
 
-def test_move_paths_uses_native_mv_and_refreshes_target(tmp_path: Path, monkeypatch) -> None:
+def test_move_paths_moves_exact_entries_and_refreshes_target(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     source_file = tmp_path / "sample.txt"
     source_dir = tmp_path / "case"
@@ -436,24 +726,6 @@ def test_move_paths_uses_native_mv_and_refreshes_target(tmp_path: Path, monkeypa
     source_dir.mkdir()
     nested.write_text("input\n", encoding="utf-8")
     target.mkdir()
-    captured: dict[str, object] = {}
-
-    def fake_which(command: str) -> str | None:
-        return "/usr/bin/mv" if command == "mv" else None
-
-    def fake_run(command: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
-        captured["command"] = command
-        captured["kwargs"] = kwargs
-        separator_index = command.index("--")
-        sources = [Path(path) for path in command[separator_index + 1 : -1]]
-        destination = Path(command[-1])
-        for source in sources:
-            source.rename(destination / source.name)
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-    monkeypatch.setattr("backend.app.providers.filesystem.local_fs.shutil.which", fake_which)
-    monkeypatch.setattr("backend.app.providers.filesystem.local_fs.subprocess.run", fake_run)
-
     response = client.post(
         "/api/files/move",
         json={"paths": [str(source_file), str(source_dir)], "target_directory": str(target)},
@@ -461,44 +733,9 @@ def test_move_paths_uses_native_mv_and_refreshes_target(tmp_path: Path, monkeypa
 
     assert response.status_code == 200
     assert response.json()["path"] == str(target.resolve())
-    assert captured["command"] == ["/usr/bin/mv", "--", str(source_file.resolve()), str(source_dir.resolve()), str(target.resolve())]
-    assert captured["kwargs"] == {"capture_output": True, "text": True, "check": False}
     assert not source_file.exists()
     assert (target / "sample.txt").read_text(encoding="utf-8") == "sample\n"
     assert (target / "case" / "input.inp").read_text(encoding="utf-8") == "input\n"
-
-
-def test_move_paths_reports_native_mv_failure_in_chinese(tmp_path: Path, monkeypatch) -> None:
-    client = make_client(tmp_path)
-    source = tmp_path / "mixed"
-    nested = source / "nested"
-    target = tmp_path / "target"
-    nested.mkdir(parents=True)
-    target.mkdir()
-    (source / "file.txt").write_text("file\n", encoding="utf-8")
-    (nested / "child.txt").write_text("child\n", encoding="utf-8")
-
-    def fake_which(command: str) -> str | None:
-        return "/usr/bin/mv" if command == "mv" else None
-
-    def fake_run(command: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(command, 1, stdout="", stderr="mock mv failed")
-
-    monkeypatch.setattr("backend.app.providers.filesystem.local_fs.shutil.which", fake_which)
-    monkeypatch.setattr("backend.app.providers.filesystem.local_fs.subprocess.run", fake_run)
-
-    response = client.post(
-        "/api/files/move",
-        json={"paths": [str(source)], "target_directory": str(target)},
-    )
-
-    assert response.status_code == 500
-    error = response.json()["error"]
-    assert error["code"] == "MOVE_FAILED"
-    assert "移动失败" in error["message"]
-    assert str(source.resolve()) in error["message"]
-    assert str(target.resolve()) in error["message"]
-    assert "mock mv failed" in error["message"]
 
 
 def test_move_paths_blocks_self_descendant_and_existing_targets(tmp_path: Path) -> None:
@@ -576,7 +813,79 @@ def test_move_paths_can_overwrite_merge_and_suffix_conflicts(tmp_path: Path, mon
     assert (target / "beta.txt.new").read_text(encoding="utf-8") == "beta\n"
 
 
-def test_move_items_without_conflict_uses_bulk_native_mv(tmp_path: Path, monkeypatch) -> None:
+def test_move_paths_rolls_back_after_late_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.app.providers.filesystem import local_fs
+
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    (source / "case").mkdir(parents=True)
+    (target / "case").mkdir(parents=True)
+    (source / "case" / "input.txt").write_bytes(b"new")
+    (target / "case" / "input.txt").write_bytes(b"old")
+    late = source / "late.txt"
+    late.write_bytes(b"late")
+    real_rename = local_fs.rename_exact
+
+    def fail_last(source: Path, destination: Path, *, overwrite: bool = False) -> None:
+        if source == late:
+            raise OSError(errno.EIO, "simulated move failure")
+        real_rename(source, destination, overwrite=overwrite)
+
+    monkeypatch.setattr(local_fs, "rename_exact", fail_last)
+    response = make_client(tmp_path).post(
+        "/api/files/move",
+        json={"target_directory": str(target), "items": [
+            {"path": str(source / "case"), "overwrite": True},
+            {"path": str(late)},
+        ]},
+    )
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "MOVE_FAILED"
+    assert (source / "case" / "input.txt").read_bytes() == b"new"
+    assert (target / "case" / "input.txt").read_bytes() == b"old"
+    assert late.read_bytes() == b"late"
+    assert not list(target.glob(".chemssh-move-*"))
+
+
+def test_move_paths_preserves_backup_when_rollback_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.app.providers.filesystem import local_fs
+
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    original = target / "item.txt"
+    original.write_bytes(b"original")
+    replacement = source / "item.txt"
+    replacement.write_bytes(b"replacement")
+    later = source / "later.txt"
+    later.write_bytes(b"later")
+    real_rename = local_fs.rename_exact
+
+    def fail_move_and_rollback(src: Path, dst: Path, *, overwrite: bool = False) -> None:
+        if src == later or (src == target / "item.txt" and dst == source / "item.txt"):
+            raise OSError(errno.EIO, "simulated move/rollback failure")
+        real_rename(src, dst, overwrite=overwrite)
+
+    monkeypatch.setattr(local_fs, "rename_exact", fail_move_and_rollback)
+    response = make_client(tmp_path).post(
+        "/api/files/move",
+        json={"target_directory": str(target), "items": [
+            {"path": str(replacement), "overwrite": True}, {"path": str(later)}
+        ]},
+    )
+
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "MOVE_ROLLBACK_FAILED"
+    backup_dirs = list(target.glob(".chemssh-move-*"))
+    assert len(backup_dirs) == 1
+    saved_originals = [path for path in backup_dirs[0].iterdir() if path.is_file()]
+    assert len(saved_originals) == 1 and saved_originals[0].read_bytes() == b"original"
+
+
+def test_move_items_without_conflict_moves_exact_entries(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     source = tmp_path / "source"
     target = tmp_path / "target"
@@ -586,21 +895,6 @@ def test_move_items_without_conflict_uses_bulk_native_mv(tmp_path: Path, monkeyp
     target.mkdir()
     (mixed / "file.txt").write_text("file\n", encoding="utf-8")
     (nested / "child.txt").write_text("child\n", encoding="utf-8")
-    captured: dict[str, object] = {}
-
-    def fake_which(command: str) -> str | None:
-        return "/usr/bin/mv" if command == "mv" else None
-
-    def fake_run(command: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
-        captured["command"] = command
-        source_path = Path(command[-2])
-        target_dir = Path(command[-1])
-        source_path.rename(target_dir / source_path.name)
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-    monkeypatch.setattr("backend.app.providers.filesystem.local_fs.shutil.which", fake_which)
-    monkeypatch.setattr("backend.app.providers.filesystem.local_fs.subprocess.run", fake_run)
-
     response = client.post(
         "/api/files/move",
         json={
@@ -610,7 +904,6 @@ def test_move_items_without_conflict_uses_bulk_native_mv(tmp_path: Path, monkeyp
     )
 
     assert response.status_code == 200
-    assert captured["command"] == ["/usr/bin/mv", "--", str(mixed.resolve()), str(target.resolve())]
     assert (target / "mixed" / "file.txt").read_text(encoding="utf-8") == "file\n"
     assert (target / "mixed" / "nested" / "child.txt").read_text(encoding="utf-8") == "child\n"
 

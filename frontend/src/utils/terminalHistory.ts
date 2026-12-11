@@ -23,9 +23,11 @@ export interface TerminalHistoryScreen {
  * terminal on every keystroke.
  */
 const ERASE_DISPLAY = /\x1b\[(?:2J|3J)|\x1b\[\?(?:1049|1047|47)[hl]/g
+const HISTORY_SEQUENCE_PREFIX = /\x1b(?:\[(?:[23]|\?(?:1(?:0(?:4[79]?)?)?|4(?:7)?)?)?)?(?![\s\S])/
 
 export interface TerminalHistoryState {
   altScreen: boolean
+  pendingEscape?: string
 }
 
 /**
@@ -39,6 +41,15 @@ export function preserveTerminalHistory(
   data: string,
   state?: TerminalHistoryState
 ): string {
+  if (state && state.pendingEscape) data = state.pendingEscape + data
+  if (state && data.includes('\x1b')) {
+    // Only hold a possible prefix of a sequence we care about. Unrelated or
+    // malformed escapes still go straight to xterm in their original order.
+    const lastEscape = data.lastIndexOf('\x1b')
+    const suffix = data.slice(lastEscape)
+    state.pendingEscape = suffix.length <= 7 && HISTORY_SEQUENCE_PREFIX.test(suffix) ? suffix : ''
+    if (state.pendingEscape) data = data.slice(0, lastEscape)
+  }
   // Fast-path skip: 99% of keystroke echoes and ANSI color sequences contain no
   // erase-display or alternate-screen transitions.
   if (
@@ -110,5 +121,6 @@ export function writePreservingTerminalHistory(
   data: string,
   state?: TerminalHistoryState
 ) {
-  terminal.write(preserveTerminalHistory(terminal, data, state))
+  const output = preserveTerminalHistory(terminal, data, state)
+  if (output) terminal.write(output)
 }

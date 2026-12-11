@@ -1,4 +1,11 @@
 import { listFiles, type FileItem } from './files'
+import {
+  normalizeUploadRelativePath,
+  sanitizeRelativePath,
+  isSafeUploadRelativePath
+} from './uploadPath'
+
+export { normalizeUploadRelativePath, sanitizeRelativePath, isSafeUploadRelativePath, SAFE_UPLOAD_SEGMENT_RE } from './uploadPath'
 
 export type UploadConflictAction = 'overwrite' | 'skip' | 'suffix' | 'cancel'
 
@@ -35,8 +42,6 @@ export type PrepareUploadEntriesOptions = {
   targetPath: string
   promptConflict: (name: string) => Promise<UploadConflictResolution>
 }
-
-export const SAFE_UPLOAD_SEGMENT_RE = /^[A-Za-z0-9._-]+$/
 
 export function filesToUploadEntries(files: File[]) {
   return files
@@ -126,32 +131,26 @@ export function normalizeUploadEntries(entries: UploadEntry[]) {
       continue
     }
     if (relativePath !== originalPath || displayPath !== originalDisplayPath) renamedCount += 1
-    normalized.push({
-      ...entry,
-      relativePath,
-      displayPath,
-      rootName: relativePath.split('/')[0] ?? entry.file.name
-    })
+    normalized.push(createRepairedUploadFile(entry, relativePath))
   }
 
   return { entries: normalized, invalidCount, renamedCount }
 }
 
-export function sanitizeRelativePath(path: string) {
-  return path.replace(/\\/g, '/').split('/').filter(part => part && part !== '.' && part !== '..').join('/')
-}
-
-export function normalizeUploadRelativePath(path: string) {
-  return sanitizeRelativePath(path)
-    .split('/')
-    .map(part => part.replace(/\s+/g, '_'))
-    .filter(Boolean)
-    .join('/')
-}
-
-export function isSafeUploadRelativePath(path: string) {
-  const parts = path.split('/').filter(Boolean)
-  return parts.length > 0 && parts.every(part => SAFE_UPLOAD_SEGMENT_RE.test(part))
+export function createRepairedUploadFile(entry: UploadEntry, relativePath: string): UploadEntry {
+  const segments = relativePath.split('/').filter(Boolean)
+  const fileName = segments[segments.length - 1] ?? 'item'
+  const file = new File([entry.file], fileName, {
+    type: entry.file.type,
+    lastModified: entry.file.lastModified
+  })
+  return {
+    ...entry,
+    file,
+    relativePath,
+    displayPath: relativePath,
+    rootName: segments[0] ?? fileName
+  }
 }
 
 export function uniqueSuffixedName(name: string, existing: Map<string, FileItem>) {

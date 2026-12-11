@@ -6,7 +6,7 @@ import json
 import struct
 import time
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Optional, TypeVar
 
 import anyio
 from fastapi import APIRouter, Depends, Query, Request
@@ -116,14 +116,18 @@ async def read_ase_metrics(
 
 
 @router.get("/ase/frame", response_model=AseFrame)
-def read_ase_frame(
+async def read_ase_frame(
+    request: Request,
     path: str,
     index: int = Query(ge=0),
     format: Optional[str] = Query(default=None),
     force: bool = Query(default=False),
     service: StructureService = Depends(get_structure_service),
 ) -> AseFrame:
-    return service.read_frame(path, index, format, force=force)
+    return await run_with_disconnect_cancellation(
+        request,
+        lambda cancellation: service.read_frame(path, index, format, force=force, cancellation=cancellation),
+    )
 
 
 @router.post("/ase/fragments", response_model=AseFragmentResponse)
@@ -185,12 +189,16 @@ async def stream_ase_frames(
     force: bool = Query(default=False),
     chunk: int = Query(default=32, ge=1, le=512),
     service: StructureService = Depends(get_structure_service),
+    codec: Annotated[StructureStreamCodec, Query()] = "raw",
+    start: Annotated[int, Query(ge=0)] = 0,
+    stride: Annotated[int, Query(ge=1, le=10_000)] = 1,
 ) -> StreamingResponse:
     """SSE stream that pushes binary frame chunks continuously.
 
     Each SSE event carries a base64-encoded CWB1 binary payload (same format as
     ``/frames.bin``).  The client opens one EventSource connection and receives
-    all chunks without further requests, eliminating N serial HTTP round-trips.
+    all requested chunks without further requests. Sparse streams include the
+    last frame and carry absolute frame indices in each payload.
 
     Debug-only event types:
       - ``ready``: data is ``{"t_resolve_ms", "t_scan_ms", "total_frames", "chunk_size", "server_emit_ms"}``
@@ -230,7 +238,9 @@ async def stream_ase_frames(
 
             t_scan_0 = time.perf_counter() if debug_timings else 0.0
             try:
-                allow_incomplete = not service.stream_requires_complete_summary(resolved, format)
+                allow_incomplete = (
+                    start == 0 and stride == 1 and not service.stream_requires_complete_summary(resolved, format)
+                )
                 summary = await anyio.to_thread.run_sync(
                     lambda: service._get_structure_summary(
                         resolved,
@@ -262,26 +272,25 @@ async def stream_ase_frames(
                     "server_emit_ms": time.time() * 1000.0,
                 }))
 
-            start = 0
-            while start < n_frames:
+            cursor = start
+            while cursor < n_frames:
                 if cancellation._event.is_set() or await request.is_disconnected():
                     return
 
-                safe_count = min(chunk_size, n_frames - start)
+                safe_count, indices = _stream_frame_selection(cursor, n_frames, chunk_size, stride)
                 profile = {} if debug_timings else None
 
                 def pack_chunk() -> tuple[int, str, float, float]:
                     cancellation.check()
                     t_pack_0 = time.perf_counter() if debug_timings else 0.0
-                    payload = service.stream_frame_chunk_binary(
-                        resolved, start, safe_count, format, summary, profile=profile,
-                    )
+                    if indices is None:
+                        payload = service.stream_frame_chunk_binary(
+                            resolved, cursor, safe_count, format, summary, profile=profile, codec=codec,
+                        )
+                    else:
+                        payload = service.stream_selected_frames_binary(resolved, indices, format, summary, codec=codec)
                     cancellation.check()
-                    header_size = struct.unpack_from("<I", payload, 4)[0]
-                    header = json.loads(payload[8:8 + header_size])
-                    actual_count = header["count"]
-                    if header["start"] != start or not 0 < actual_count <= safe_count:
-                        raise AppError("INVALID_FRAME_RANGE", "Stream chunk does not cover the requested frame range", 500)
+                    actual_count = _stream_chunk_count(payload, cursor, safe_count, indices)
                     t_pack_ms = (time.perf_counter() - t_pack_0) * 1000.0 if debug_timings else 0.0
                     t_b64_0 = time.perf_counter() if debug_timings else 0.0
                     encoded = base64.b64encode(payload).decode("ascii")
@@ -299,7 +308,7 @@ async def stream_ase_frames(
                     return
                 if debug_timings:
                     yield _sse_event("meta", json.dumps({
-                        "start": start,
+                        "start": cursor,
                         "count": actual_count,
                         "t_pack_ms": t_pack_ms,
                         "t_b64_ms": t_b64_ms,
@@ -309,7 +318,7 @@ async def stream_ase_frames(
                     }))
                 yield _sse_event("chunk", encoded)
                 del encoded
-                start += actual_count
+                cursor = _next_stream_frame(cursor, actual_count, indices, n_frames, stride)
 
             if not cancellation._event.is_set() and not await request.is_disconnected():
                 yield _sse_event("done", json.dumps({"n_frames": n_frames}))
@@ -325,6 +334,8 @@ async def stream_ase_frames(
         headers={
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
+            "X-ChemSSH-Stream-Codec": codec,
+            "X-ChemSSH-Stream-Stride": str(stride),
         },
     )
 
@@ -332,6 +343,34 @@ async def stream_ase_frames(
 def _sse_event(event: str, data: str) -> str:
     """Format a single SSE event string."""
     return f"event: {event}\ndata: {data}\n\n"
+
+
+def _stream_frame_selection(start: int, n_frames: int, count: int, stride: int) -> tuple[int, list[int] | None]:
+    if stride == 1:
+        return min(count, n_frames - start), None
+    indices = list(range(start, min(n_frames, start + count * stride), stride))
+    if len(indices) < count and indices[-1] < n_frames - 1:
+        indices.append(n_frames - 1)
+    return len(indices), indices
+
+
+def _stream_chunk_count(payload: bytes, start: int, count: int, indices: list[int] | None) -> int:
+    header_size = struct.unpack_from("<I", payload, 4)[0]
+    header = json.loads(payload[8:8 + header_size])
+    actual_count = int(header["count"])
+    if header["start"] != start or not 0 < actual_count <= count:
+        raise AppError("INVALID_FRAME_RANGE", "Stream chunk does not cover the requested frame range", 500)
+    if indices is not None and actual_count != count:
+        raise AppError("INVALID_FRAME_RANGE", "Sparse stream chunk is incomplete", 500)
+    return actual_count
+
+
+def _next_stream_frame(start: int, count: int, indices: list[int] | None, n_frames: int, stride: int) -> int:
+    if indices is None:
+        return start + count
+    if indices[-1] == n_frames - 1:
+        return n_frames
+    return min(n_frames - 1, indices[-1] + stride)
 
 
 def _binary_stream_record(record_type: int, payload: bytes) -> bytes:
@@ -453,19 +492,10 @@ async def stream_ase_frames_binary(
                     yield await terminal_record(STRUCTURE_STREAM_RECORD_DONE, {"n_frames": n_frames})
                 return
             chunk_size = service.stream_binary_chunk_count(summary, chunk)
-            last_frame = n_frames - 1
-
-            def make_chunk(chunk_start: int) -> tuple[int, list[int] | None]:
-                if stride == 1:
-                    return min(chunk_size, n_frames - chunk_start), None
-                indices = list(range(chunk_start, min(n_frames, chunk_start + chunk_size * stride), stride))
-                if len(indices) < chunk_size and indices[-1] < last_frame:
-                    indices.append(last_frame)
-                return len(indices), indices
 
             def pack_chunk(chunk_start: int) -> tuple[int, bytes]:
                 cancellation.check()
-                chunk_count, indices = make_chunk(chunk_start)
+                chunk_count, indices = _stream_frame_selection(chunk_start, n_frames, chunk_size, stride)
                 if indices is None:
                     payload = service.stream_frame_chunk_binary(
                         resolved, chunk_start, chunk_count, format, summary, use_stream_budget=True, codec=codec,
@@ -473,19 +503,8 @@ async def stream_ase_frames_binary(
                 else:
                     payload = service.stream_selected_frames_binary(resolved, indices, format, summary, codec=codec)
                 cancellation.check()
-                header_size = struct.unpack_from("<I", payload, 4)[0]
-                header = json.loads(payload[8:8 + header_size])
-                actual_count = int(header["count"])
-                if header["start"] != chunk_start or not 0 < actual_count <= chunk_count:
-                    raise AppError("INVALID_FRAME_RANGE", "Stream chunk does not cover the requested frame range", 500)
-                if indices is not None and actual_count != chunk_count:
-                    raise AppError("INVALID_FRAME_RANGE", "Sparse stream chunk is incomplete", 500)
-                if indices is None:
-                    next_start = chunk_start + actual_count
-                elif indices[-1] == last_frame:
-                    next_start = n_frames
-                else:
-                    next_start = min(last_frame, indices[-1] + stride)
+                actual_count = _stream_chunk_count(payload, chunk_start, chunk_count, indices)
+                next_start = _next_stream_frame(chunk_start, actual_count, indices, n_frames, stride)
                 if compressor is not None:
                     record_header = struct.pack("<BI", STRUCTURE_STREAM_RECORD_CHUNK, len(payload))
                     payload = compress_parts(record_header, payload)

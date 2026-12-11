@@ -243,8 +243,6 @@ export function downloadArchive(paths: string[]) {
 }
 
 export type ArchiveFormat = 'tar.zst' | 'tar.gz' | 'tar.xz' | 'tar' | 'zip' | '7z'
-export type ArchiveToolName = 'tar' | 'zstd' | 'gzip' | 'xz' | 'unzip' | 'seven_zip'
-
 export interface ArchiveTools {
   tar: boolean
   zstd: boolean
@@ -254,37 +252,17 @@ export interface ArchiveTools {
   unzip: boolean
   seven_zip: boolean
   formats: ArchiveFormat[]
+  extract_suffixes: string[]
 }
-
-// Longest suffixes first, mirroring backend/app/services/archive_service.py.
-const EXTRACT_SUFFIXES: [suffix: string, tools: ArchiveToolName[]][] = [
-  ['.tar.zst', ['tar', 'zstd']],
-  ['.tzst', ['tar', 'zstd']],
-  ['.tar.gz', ['tar', 'gzip']],
-  ['.tgz', ['tar', 'gzip']],
-  ['.tar.xz', ['tar', 'xz']],
-  ['.txz', ['tar', 'xz']],
-  ['.tar', ['tar']],
-  ['.zst', ['zstd']],
-  ['.gz', ['gzip']],
-  ['.xz', ['xz']],
-  ['.zip', ['unzip']],
-  ['.7z', ['seven_zip']]
-]
 
 export function getArchiveTools() {
   return request<ArchiveTools>('/api/files/archive-tools')
 }
 
-/** True when the name looks like an archive and the installed tools can open it. */
+/** True when the server can safely extract this archive suffix. */
 export function canExtractName(name: string, tools: ArchiveTools | null) {
-  if (!tools) return false
   const lower = name.toLowerCase()
-  for (const [suffix, needed] of EXTRACT_SUFFIXES) {
-    if (!lower.endsWith(suffix) || lower.length === suffix.length) continue
-    return needed.every(tool => tools[tool])
-  }
-  return false
+  return tools?.extract_suffixes?.some(suffix => lower.length > suffix.length && lower.endsWith(suffix)) ?? false
 }
 
 export function compressPaths(paths: string[], targetDirectory: string, format: ArchiveFormat) {

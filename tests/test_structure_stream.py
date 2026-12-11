@@ -77,8 +77,8 @@ def test_stream_advances_by_returned_count(tmp_path: Path, monkeypatch) -> None:
     write_movie(sample, 9)
     original = StructureService.stream_frame_chunk_binary
 
-    def shorter(self, path, start, count, fmt, summary, profile=None):
-        return original(self, path, start, min(count, 2), fmt, summary, profile)
+    def shorter(self, path, start, count, fmt, summary, **kwargs):
+        return original(self, path, start, min(count, 2), fmt, summary, **kwargs)
 
     monkeypatch.setattr(StructureService, "stream_frame_chunk_binary", shorter)
     response = stream_client(tmp_path).get("/api/structures/ase/frames.stream", params={"path": str(sample)})
@@ -92,9 +92,9 @@ def test_stream_failure_never_sends_done(tmp_path: Path, monkeypatch, failure: s
     write_movie(sample, 5)
     original = StructureService.stream_frame_chunk_binary
 
-    def failing(self, path, start, count, fmt, summary, profile=None):
+    def failing(self, path, start, count, fmt, summary, **kwargs):
         if start == 0:
-            return original(self, path, start, count, fmt, summary, profile)
+            return original(self, path, start, count, fmt, summary, **kwargs)
         if failure == "exception":
             raise RuntimeError("injected pack failure")
         header = json.dumps({"start": start + (failure == "wrong_start"), "count": 0 if failure == "empty" else 1}).encode()

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms
 from ase.io import write
 from fastapi.testclient import TestClient
@@ -32,7 +33,7 @@ def _write_selective_poscar(directory: Path) -> None:
     )
 
 
-def _write_outcar(directory: Path, steps: int = 2) -> None:
+def _write_outcar(directory: Path, steps: int = 2, *, with_forces: bool = True) -> None:
     lines = [
         " POTCAR:    PAW_PBE H 15Jun2001",
         " POTCAR:    PAW_PBE O 08Apr2002",
@@ -51,18 +52,20 @@ def _write_outcar(directory: Path, steps: int = 2) -> None:
                 " 0.000000 0.000000 10.000000",
                 " POSITION                                       TOTAL-FORCE (eV/Angst)",
                 " -----------------------------------------------------------------------------------",
-                f" 0.0 0.0 0.0 9.0 0.0 {float(step)}",
-                " 0.2 0.0 0.0 0.2 0.0 0.0",
+                f" 0.0 0.0 0.0 9.0 0.0 {float(step)}" if with_forces else " 0.0 0.0 0.0",
+                " 0.2 0.0 0.0 0.2 0.0 0.0" if with_forces else " 0.2 0.0 0.0",
             ]
         )
     (directory / "OUTCAR").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _write_traj(directory: Path, frames: int = 3) -> None:
+def _write_traj(directory: Path, frames: int = 3, *, with_forces: bool = False) -> None:
     images = []
     for index in range(frames):
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.2 + index * 0.01, 0.0, 0.0]], cell=[10, 10, 10], pbc=True)
         atoms.set_constraint(FixAtoms(indices=[0]))
+        if with_forces:
+            atoms.calc = SinglePointCalculator(atoms, forces=[[9.0, 0.0, 0.0], [0.5, 0.0, 0.0]])
         images.append(atoms)
     write(str(directory / "optimized.traj"), images)
 
@@ -85,21 +88,50 @@ def test_outcar_stats_excludes_fixed_atoms(tmp_path: Path) -> None:
     assert abs(item["fmax"] - 0.2) < 1e-6
 
 
-def test_traj_takes_priority_for_steps_and_falls_back_for_fmax(tmp_path: Path) -> None:
+def test_outcar_takes_priority_for_steps_and_fmax(tmp_path: Path) -> None:
     workdir = tmp_path / "job"
     workdir.mkdir()
     _write_selective_poscar(workdir)
     _write_outcar(workdir, steps=2)
-    _write_traj(workdir, frames=3)
+    _write_traj(workdir, frames=3, with_forces=True)
 
     response = make_client(tmp_path).post("/api/queue/vasp-stats", json={"workdirs": [str(workdir)]})
 
     item = response.json()["items"][0]
     assert item["status"] == "ok"
-    assert item["steps"] == 3
-    assert item["steps_source"] == "traj"
+    assert item["steps"] == 2
+    assert item["steps_source"] == "outcar"
     assert item["fmax_source"] == "outcar"
     assert abs(item["fmax"] - 0.2) < 1e-6
+
+
+def test_traj_supplies_fmax_when_outcar_has_no_forces(tmp_path: Path) -> None:
+    _write_outcar(tmp_path, steps=2, with_forces=False)
+    _write_traj(tmp_path, frames=3, with_forces=True)
+
+    response = make_client(tmp_path).post("/api/queue/vasp-stats", json={"workdirs": [str(tmp_path)]})
+
+    item = response.json()["items"][0]
+    assert item["status"] == "ok"
+    assert item["steps"] == 2
+    assert item["steps_source"] == "outcar"
+    assert item["fmax"] == 0.5
+    assert item["fmax_source"] == "traj"
+
+
+def test_traj_supplies_stats_when_outcar_is_unreadable(tmp_path: Path) -> None:
+    (tmp_path / "OUTCAR").write_text("incomplete header\n", encoding="utf-8")
+    _write_traj(tmp_path, frames=3, with_forces=True)
+
+    response = make_client(tmp_path).post("/api/queue/vasp-stats", json={"workdirs": [str(tmp_path)]})
+
+    item = response.json()["items"][0]
+    assert item["status"] == "ok"
+    assert item["steps"] == 3
+    assert item["steps_source"] == "traj"
+    assert item["fmax"] == 0.5
+    assert item["fmax_source"] == "traj"
+    assert item["message"].startswith("OUTCAR:")
 
 
 def test_traj_only_reports_length_without_forces(tmp_path: Path) -> None:

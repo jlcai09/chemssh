@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import suppress
+import logging
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 
 from backend.app.core.config import Settings
@@ -20,6 +21,8 @@ from backend.app.services.terminal_service import TerminalSession, terminal_mana
 
 
 router = APIRouter(prefix="/terminal", tags=["terminal"])
+logger = logging.getLogger(__name__)
+TERMINAL_READY_PROTOCOL = "chemssh-terminal-ready"
 
 
 @router.post("/sessions", response_model=TerminalSessionResponse)
@@ -60,7 +63,8 @@ async def terminal_ws(
     session_id: str,
     settings: Settings = Depends(get_settings_dependency),
 ) -> None:
-    await websocket.accept()
+    ready_protocol = TERMINAL_READY_PROTOCOL in websocket.scope.get("subprotocols", [])
+    await websocket.accept(subprotocol=TERMINAL_READY_PROTOCOL if ready_protocol else None)
 
     try:
         client_id = validate_client_id(websocket.query_params.get("client_id"))
@@ -69,13 +73,32 @@ async def terminal_ws(
         session = terminal_manager.attach_client(session_id, client_id)
     except AppError as exc:
         await websocket.send_json(_error_message(exc))
-        await websocket.close(code=1008)
+        await websocket.close(code=1013 if exc.code == "TERMINAL_SESSION_ATTACHED" else 1008)
         return
 
     binary_mode = websocket.query_params.get("binary") == "1"
     send_lock = asyncio.Lock()
-    reader_task = asyncio.create_task(_terminal_reader(websocket, session, send_lock, binary_mode=binary_mode))
+    tasks: list[asyncio.Task[None]] = []
+    try:
+        if ready_protocol:
+            await websocket.send_json({"type": "ready"})
+        tasks.append(asyncio.create_task(_terminal_reader(websocket, session, send_lock, binary_mode=binary_mode)))
+        tasks.append(asyncio.create_task(_terminal_receive(websocket, session, send_lock)))
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            task.cancel()
+        with anyio.CancelScope(shield=True):
+            try:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        logger.warning("Terminal WebSocket task failed", exc_info=result)
+            finally:
+                await anyio.to_thread.run_sync(terminal_manager.detach_client, session_id, client_id)
 
+
+async def _terminal_receive(websocket: WebSocket, session: TerminalSession, send_lock: asyncio.Lock) -> None:
     try:
         while True:
             event = await websocket.receive()
@@ -86,20 +109,26 @@ async def terminal_ws(
             if raw_bytes is not None:
                 text = raw_bytes.decode("utf-8", errors="replace")
                 if text:
-                    session.write(text)
+                    try:
+                        await _write_terminal_input(session, text)
+                    except AppError as exc:
+                        await _send_json(
+                            websocket,
+                            send_lock,
+                            _error_message(exc),
+                        )
                 continue
             raw_text = event.get("text")
             if raw_text is None:
                 continue
-            message = json.loads(raw_text)
+            try:
+                message = json.loads(raw_text)
+            except (ValueError, RecursionError):
+                await _send_json(websocket, send_lock, _error_message(AppError("INVALID_MESSAGE", "Invalid terminal JSON message", 400)))
+                continue
             await _handle_terminal_message(websocket, send_lock, session, message)
-    except (WebSocketDisconnect, ValueError):
+    except WebSocketDisconnect:
         pass
-    finally:
-        reader_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await reader_task
-        terminal_manager.detach_client(session_id, client_id)
 
 
 async def _terminal_reader(
@@ -110,13 +139,11 @@ async def _terminal_reader(
     binary_mode: bool = False,
 ) -> None:
     try:
-        while session.is_alive():
-            data = await asyncio.to_thread(session.read, 16384)
-            cwd = session.consume_cwd_update()
-            if cwd:
-                await _send_json(websocket, send_lock, {"type": "cwd", "path": cwd})
-            for command_done in session.consume_command_done():
-                await _send_json(websocket, send_lock, command_done.to_message())
+        while True:
+            alive = await asyncio.to_thread(session.is_alive)
+            raw_output, data = await asyncio.to_thread(session.read_output, 16384)
+            for event in session.consume_prompt_events():
+                await _send_json(websocket, send_lock, event)
             for transfer in session.consume_transfer_requests():
                 await _send_json(websocket, send_lock, transfer.to_message())
             if data:
@@ -124,19 +151,20 @@ async def _terminal_reader(
                     await _send_bytes(websocket, send_lock, data.encode("utf-8"))
                 else:
                     await _send_json(websocket, send_lock, {"type": "output", "data": data})
-        while True:
-            data = await asyncio.to_thread(session.read, 16384)
-            if not data:
+            if not alive and not raw_output:
                 break
-            if binary_mode:
-                await _send_bytes(websocket, send_lock, data.encode("utf-8"))
-            else:
-                await _send_json(websocket, send_lock, {"type": "output", "data": data})
         await _send_json(websocket, send_lock, {"type": "exit", "code": session.provider.exit_code()})
     except asyncio.CancelledError:
         raise
     except (RuntimeError, WebSocketDisconnect):
         return
+
+
+async def _write_terminal_input(session: TerminalSession, data: str) -> None:
+    try:
+        await asyncio.to_thread(session.write, data)
+    except TimeoutError as exc:
+        raise AppError("TERMINAL_WRITE_TIMEOUT", "Terminal input timed out; session remains active", 408) from exc
 
 
 async def _handle_terminal_message(
@@ -149,20 +177,33 @@ async def _handle_terminal_message(
         await _send_json(websocket, send_lock, {"type": "error", "code": "INVALID_MESSAGE", "message": "Message must be an object"})
         return
 
+    request_id = None
     try:
         message_type = message.get("type")
         if message_type == "input":
             data = message.get("data", "")
             if not isinstance(data, str):
                 raise AppError("INVALID_INPUT", "Terminal input must be a string", 400)
-            session.write(data)
+            await _write_terminal_input(session, data)
         elif message_type == "resize":
-            session.resize(int(message.get("rows", 30)), int(message.get("cols", 120)))
-        elif message_type == "sync_cwd":
+            await asyncio.to_thread(session.resize, int(message.get("rows", 30)), int(message.get("cols", 120)))
+        elif message_type in ("queue_cwd", "sync_cwd"):
+            sync_id = message.get("request_id", 0)
+            minimum_id = 1 if message_type == "queue_cwd" else 0
+            if type(sync_id) is not int or not (minimum_id <= sync_id <= 2**53 - 1):
+                raise AppError("INVALID_REQUEST_ID", "Invalid terminal cwd request id", 400)
+            request_id = sync_id or None
             path = message.get("path", "")
             if not isinstance(path, str):
                 raise AppError("INVALID_PATH", "Terminal cwd path must be a string", 400)
-            session.sync_cwd(path)
+            await asyncio.to_thread(session.sync_cwd, path, sync_id)
+        elif message_type == "cancel_cwd":
+            sync_id = message.get("request_id")
+            if type(sync_id) is not int or not (1 <= sync_id <= 2**53 - 1):
+                raise AppError("INVALID_REQUEST_ID", "Invalid terminal cwd request id", 400)
+            request_id = sync_id
+            cancelled = await asyncio.to_thread(session.cancel_cwd, sync_id)
+            await _send_json(websocket, send_lock, {"type": "cwd_sync_cancelled", "request_id": sync_id, "cancelled": cancelled})
         elif message_type == "transfer_result":
             transfer_id = message.get("transfer_id", "")
             if not isinstance(transfer_id, str) or not transfer_id:
@@ -171,20 +212,21 @@ async def _handle_terminal_message(
             result_message = message.get("message")
             if result_message is not None and not isinstance(result_message, str):
                 raise AppError("INVALID_TRANSFER", "Terminal transfer message must be a string", 400)
+            output = await asyncio.to_thread(session.format_transfer_result, transfer_id, success, result_message)
             await _send_json(
                 websocket,
                 send_lock,
-                {"type": "output", "data": session.format_transfer_result(transfer_id, success, result_message)},
+                {"type": "output", "data": output},
             )
         else:
             raise AppError("INVALID_MESSAGE_TYPE", f"Unsupported terminal message type: {message_type}", 400)
     except AppError as exc:
-        await _send_json(websocket, send_lock, _error_message(exc))
+        await _send_json(websocket, send_lock, _error_message(exc, request_id))
     except Exception as exc:
         await _send_json(
             websocket,
             send_lock,
-            {"type": "error", "code": "TERMINAL_MESSAGE_FAILED", "message": str(exc)},
+            _error_message(AppError("TERMINAL_MESSAGE_FAILED", str(exc), 500), request_id),
         )
 
 
@@ -198,5 +240,6 @@ async def _send_bytes(websocket: WebSocket, send_lock: asyncio.Lock, payload: by
         await websocket.send_bytes(payload)
 
 
-def _error_message(exc: AppError) -> dict[str, Any]:
-    return {"type": "error", "code": exc.code, "message": exc.message}
+def _error_message(exc: AppError, request_id: int | None = None) -> dict[str, Any]:
+    payload = {"type": "error", "code": exc.code, "message": exc.message}
+    return {**payload, "request_id": request_id} if request_id is not None else payload

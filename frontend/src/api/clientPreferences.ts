@@ -1,3 +1,4 @@
+import { shallowRef } from 'vue'
 import { loadClientCache, saveClientPreferences as saveClientPreferencesRequest } from './clientCache'
 import {
   getCurrentWorkspaceScope,
@@ -14,12 +15,12 @@ export const DEFAULT_THEME_PREFERENCES: ThemePreferences = {
   glassBlur: false
 }
 
-let preferences: ClientPreferences = readLocalPreferences()
+const preferences = shallowRef(readLocalPreferences())
 let loadPromise: Promise<ClientPreferences> | null = null
 let saveTimer: number | undefined
 
 export function getClientPreferences() {
-  return preferences
+  return preferences.value
 }
 
 export function configureClientPreferencesScope(scope: WorkspaceScope) {
@@ -29,11 +30,11 @@ export function configureClientPreferencesScope(scope: WorkspaceScope) {
   saveTimer = undefined
   loadPromise = null
   setCurrentWorkspaceScope(scope)
-  preferences = readLocalPreferences()
+  preferences.value = readLocalPreferences()
 }
 
 export function clearLocalClientPreferences() {
-  preferences = defaultClientPreferences()
+  preferences.value = defaultClientPreferences()
   if (saveTimer) window.clearTimeout(saveTimer)
   saveTimer = undefined
   try {
@@ -49,24 +50,23 @@ export async function loadClientPreferencesState() {
   loadPromise = loadClientCache()
     .then(cache => {
       setClientPreferencesState(cache.preferences)
-      return preferences
+      return preferences.value
     })
-    .catch(() => preferences)
+    .catch(() => preferences.value)
   return loadPromise
 }
 
-export function setClientPreferencesState(next: ClientPreferences | null | undefined) {
+export function setClientPreferencesState(next: Partial<ClientPreferences> | null | undefined) {
   const patch = (next ?? { version: 1 }) as unknown as Record<string, unknown>
-  preferences = normalizeScopedPreferences(deepMerge(preferences as unknown as Record<string, unknown>, patch))
-  writeLocalPreferences(preferences)
+  preferences.value = normalizeScopedPreferences(deepMerge(preferences.value as unknown as Record<string, unknown>, patch))
+  writeLocalPreferences(preferences.value)
 }
 
 export async function saveClientPreferencesPatch(
   patch: Partial<ClientPreferences>,
   options: { immediate?: boolean } = {}
 ) {
-  preferences = normalizeScopedPreferences(deepMerge(preferences as unknown as Record<string, unknown>, patch as Record<string, unknown>))
-  writeLocalPreferences(preferences)
+  setClientPreferencesState(patch)
   if (saveTimer) window.clearTimeout(saveTimer)
   if (options.immediate) {
     await persistPreferences()
@@ -80,7 +80,7 @@ export async function saveClientPreferencesPatch(
 async function persistPreferences() {
   if (saveTimer) window.clearTimeout(saveTimer)
   saveTimer = undefined
-  await saveClientPreferencesRequest(preferences)
+  await saveClientPreferencesRequest(preferences.value)
 }
 
 export function normalizeClientPreferences(value: Partial<ClientPreferences> | Record<string, unknown> | null | undefined): ClientPreferences {

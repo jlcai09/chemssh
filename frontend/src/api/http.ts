@@ -1,5 +1,5 @@
 import { cachedRequest, dedupeRequest } from './requestCache'
-import { markBackendOnline, reportBackendUnreachable } from './backendHealth'
+import { isBackendOffline, markBackendOnline, probeBackendHealth } from './backendHealth'
 import { ElMessageBox } from 'element-plus'
 import { t } from '../i18n'
 
@@ -127,9 +127,11 @@ function isAbortError(error: unknown): boolean {
   )
 }
 
-function createBackendOfflineError(status?: number): ApiError {
-  reportBackendUnreachable()
-  return new ApiError(BACKEND_OFFLINE_CODE, t('service.stoppedMessage'), status)
+function createNetworkError(message: string, status?: number): ApiError {
+  if (typeof window !== 'undefined') void probeBackendHealth({ confirmOnFailure: true })
+  return isBackendOffline.value
+    ? new ApiError(BACKEND_OFFLINE_CODE, t('service.stoppedMessage'), status)
+    : new ApiError(status ? 'HTTP_ERROR' : 'NETWORK_ERROR', message, status)
 }
 
 export async function promptForAuthToken(message?: string): Promise<string> {
@@ -186,7 +188,7 @@ export async function fetchWithAuthRetry(
       })
     } catch (error) {
       if (isAbortError(error) || rest.signal?.aborted) throw error
-      throw createBackendOfflineError()
+      throw createNetworkError(error instanceof Error ? error.message : 'Network request failed')
     }
     if (!(await isAuthChallenge(response))) return response
     markBackendOnline()
@@ -217,7 +219,7 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
     const error = data?.error
     const hasBackendError = Boolean(error && (typeof error === 'string' || typeof error.code === 'string'))
     if (GATEWAY_UNAVAILABLE_STATUSES.has(response.status) && !hasBackendError) {
-      throw createBackendOfflineError(response.status)
+      throw createNetworkError(response.statusText, response.status)
     }
     markBackendOnline()
     const code = typeof error === 'string' ? 'HTTP_ERROR' : (error?.code ?? 'HTTP_ERROR')
@@ -267,7 +269,7 @@ export async function requestBlob(path: string, options: RequestInit = {}) {
       }
     }
     if (GATEWAY_UNAVAILABLE_STATUSES.has(response.status) && !hasBackendError) {
-      throw createBackendOfflineError(response.status)
+      throw createNetworkError(response.statusText, response.status)
     }
     markBackendOnline()
     throw new ApiError(code, message, response.status)

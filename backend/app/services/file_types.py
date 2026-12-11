@@ -20,11 +20,10 @@ STRUCTURE_EXTENSIONS = {
     ".cube": "cube",
     ".gen": "gen",
     ".db": "db",
-    ".lammps": "lammps",
+    ".lammps": "lammps-data",
     ".dump": "lammps-dump-text",
     ".gjf": "gaussian-in",
     ".com": "gaussian-in",
-    ".fdf": "fdf",
     ".pwi": "espresso-in",
 }
 
@@ -44,6 +43,7 @@ TEXT_EXTENSIONS = {
     ".csv",
     ".err",
     ".xml",
+    ".fdf",
 }
 
 TEXT_NAMES = {

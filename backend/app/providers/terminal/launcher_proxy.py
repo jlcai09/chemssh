@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from backend.app.core.errors import AppError
+from backend.app.providers.filesystem.local_fs import open_regular_file
+
 logger = logging.getLogger(__name__)
 
 BRIDGE_VERSION = 1
@@ -51,21 +54,20 @@ def load_launcher_proxy(
     """
     path = bridge_path(port, home)
     try:
-        size = path.stat().st_size
+        with open_regular_file(path) as handle:
+            payload = handle.read(MAX_BRIDGE_BYTES + 1)
     except FileNotFoundError:
         return None
-    except OSError as exc:
-        logger.warning("Ignoring launcher proxy bridge %s: %s", path, exc)
+    except (OSError, AppError):
+        logger.info("Ignoring launcher proxy bridge %s: unreadable or not a regular file", path)
         return None
-    if size > MAX_BRIDGE_BYTES:
-        logger.warning("Ignoring launcher proxy bridge %s: %d bytes exceeds the %d byte limit", path, size, MAX_BRIDGE_BYTES)
+    if len(payload) > MAX_BRIDGE_BYTES:
+        logger.info("Ignoring launcher proxy bridge %s: exceeds the %d byte limit", path, MAX_BRIDGE_BYTES)
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        logger.warning("Ignoring launcher proxy bridge %s: %s", path, exc)
+        raw = json.loads(payload.decode("utf-8"))
+    except (ValueError, RecursionError):
+        logger.info("Ignoring launcher proxy bridge %s: invalid UTF-8 or JSON", path)
         return None
     if not isinstance(raw, dict) or raw.get("version") != BRIDGE_VERSION:
         logger.info("Ignoring launcher proxy bridge %s: unsupported payload version", path)

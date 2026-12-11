@@ -65,9 +65,13 @@ export async function loadLauncherBridgeCapabilities(): Promise<LauncherBridgeCa
   }
 }
 
-export function launcherFileIconUrl(item: Pick<FileItem, 'name' | 'type'>, size = 16): string | null {
+export function launcherFileIconUrl(
+  item: Pick<FileItem, 'name' | 'type'> & { preview_type?: FileItem['preview_type'] },
+  size = 16
+): string | null {
   const endpoint = currentCapabilities?.endpoints.icon
   if (!currentCapabilities?.enabled || !currentCapabilities.features.system_icons || !endpoint) return null
+  if (item.type === 'directory' && item.preview_type === 'structure') return null
   const url = new URL(bridgeUrl(endpoint), window.location.href)
   url.searchParams.set('name', item.type === 'directory' ? 'folder' : item.name)
   url.searchParams.set('is_dir', item.type === 'directory' ? '1' : '0')

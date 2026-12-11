@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shlex
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -16,6 +15,14 @@ class TerminalProvider(ABC):
 
     def write_control(self, data: str) -> None:
         self.write(data)
+
+    def queue_cwd(self, path: str, request_id: int) -> bool:
+        """Queue a directory change without injecting bytes into the terminal."""
+        return False
+
+    def cancel_cwd(self, request_id: int) -> bool:
+        """Cancel a still-unclaimed directory request, if it matches."""
+        return False
 
     @abstractmethod
     def read(self, size: int = 4096) -> str:
@@ -37,9 +44,6 @@ class TerminalProvider(ABC):
     @abstractmethod
     def shell(self) -> str:
         raise NotImplementedError
-
-    def build_cd_command(self, path: str) -> str:
-        return f"cd -- {shlex.quote(path)}\n"
 
     def resolve_transfer_ack_path(self, raw_path: str) -> Path | None:
         return None

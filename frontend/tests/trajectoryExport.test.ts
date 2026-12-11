@@ -19,7 +19,10 @@ function browserExportHarness(window: Record<string, unknown>, encoder = TextEnc
   }).outputText, {
     exports, Blob, TextEncoder: encoder,
     window: { setTimeout: (callback: () => void) => callback(), ...window },
-    document: { createElement: () => ({ click: () => { downloads += 1 } }) },
+    document: {
+      body: { appendChild: () => {}, removeChild: () => {} },
+      createElement: () => ({ click: () => { downloads += 1 } })
+    },
     URL: {
       createObjectURL: () => { objectUrls += 1; return 'blob:test' },
       revokeObjectURL: () => { revoked += 1 }
@@ -36,6 +39,17 @@ function frame(index: number) {
     tags: [0], fixed_indices: [0], energy: -index, fmax: null
   }
 }
+
+test('text export leaves its blob URL available after the download starts', () => {
+  const pending: Array<() => void> = []
+  const harness = browserExportHarness({ setTimeout: (callback: () => void) => pending.push(callback) })
+  harness.api.downloadTextFile('structure', 'structure.xyz')
+  assert.equal(harness.downloads, 1)
+  assert.equal(harness.revoked, 0)
+  assert.equal(pending.length, 1)
+  pending[0]()
+  assert.equal(harness.revoked, 1)
+})
 
 test('XYZ exports sequentially without retaining all frames and preserves constraints', async () => {
   let produced = 0

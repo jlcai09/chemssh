@@ -195,6 +195,12 @@ export class ChemSSHStructureViewer {
     this.root.style.background = this.style.backgroundColor
 
     this.overlayCanvas = document.createElement('canvas')
+    const overlayContext = this.overlayCanvas.getContext('2d')
+    if (!overlayContext) {
+      throw new Error('Canvas2D overlay is not available')
+    }
+    this.overlayContext = overlayContext
+
     this.renderer = new ThreeStructureRenderer(this.root, this.style)
     this.renderer.setFixedMarkersVisible(this.fixedOptions.show)
     this.sceneCanvas = this.renderer.canvas
@@ -204,16 +210,15 @@ export class ChemSSHStructureViewer {
     this.overlayCanvas.style.height = '100%'
     this.overlayCanvas.style.pointerEvents = 'none'
 
-    const overlayContext = this.overlayCanvas.getContext('2d')
-    if (!overlayContext) {
-      throw new Error('Canvas2D overlay is not available')
-    }
-    this.overlayContext = overlayContext
-
     this.root.append(this.overlayCanvas)
     this.container.append(this.root)
-    this.installEvents()
-    this.resize()
+    try {
+      this.installEvents()
+      this.resize()
+    } catch (error) {
+      this.dispose()
+      throw error
+    }
   }
 
   setStructure(frame: StructureFrame, options: SetStructureOptions = {}) {

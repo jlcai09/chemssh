@@ -14,9 +14,12 @@ export const backendStatus = ref<BackendHealthStatus>('online')
 export const isBackendOffline = computed(() => backendStatus.value === 'offline')
 export const checkingBackendHealth = ref(false)
 
+type ProbeOptions = { timeoutMs: number; confirmOnFailure: boolean }
+
 let monitorActive = false
 let pollTimer: number | null = null
-let activeProbe: Promise<boolean> | null = null
+let activeProbe: { promise: Promise<boolean>; options: ProbeOptions } | null = null
+let visibleProbeCount = 0
 let onRecoveredCallback: (() => void) | null = null
 let visibilityHandler: (() => void) | null = null
 let onlineHandler: (() => void) | null = null
@@ -80,32 +83,53 @@ async function pingHealthOnce(timeoutMs: number): Promise<boolean> {
   }
 }
 
-export function probeBackendHealth(
+export async function probeBackendHealth(
   options: { timeoutMs?: number; confirmOnFailure?: boolean; showChecking?: boolean } = {}
 ): Promise<boolean> {
-  if (activeProbe) return activeProbe
-
   const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS
-  if (options.showChecking) checkingBackendHealth.value = true
+  if (options.showChecking) {
+    visibleProbeCount += 1
+    checkingBackendHealth.value = true
+  }
 
-  activeProbe = (async () => {
-    let alive = await pingHealthOnce(timeoutMs)
-    if (!alive && options.confirmOnFailure) {
-      await new Promise(resolve => window.setTimeout(resolve, FAILURE_CONFIRM_DELAY_MS))
-      alive = await pingHealthOnce(timeoutMs)
+  try {
+    while (activeProbe && activeProbe.options.timeoutMs !== timeoutMs) {
+      await activeProbe.promise
     }
-    if (alive) {
-      markBackendOnline()
-    } else {
-      reportBackendUnreachable()
+    if (activeProbe) {
+      if (options.confirmOnFailure) activeProbe.options.confirmOnFailure = true
+      return await activeProbe.promise
     }
-    return alive
-  })().finally(() => {
-    activeProbe = null
-    if (options.showChecking) checkingBackendHealth.value = false
-  })
 
-  return activeProbe
+    const probeOptions = { timeoutMs, confirmOnFailure: options.confirmOnFailure ?? false }
+    const probe = {
+      promise: runProbe(probeOptions).finally(() => {
+        activeProbe = null
+      }),
+      options: probeOptions
+    }
+    activeProbe = probe
+    return await probe.promise
+  } finally {
+    if (options.showChecking) {
+      visibleProbeCount -= 1
+      checkingBackendHealth.value = visibleProbeCount > 0
+    }
+  }
+}
+
+async function runProbe(options: ProbeOptions): Promise<boolean> {
+  let alive = await pingHealthOnce(options.timeoutMs)
+  if (!alive && options.confirmOnFailure) {
+    await new Promise(resolve => window.setTimeout(resolve, FAILURE_CONFIRM_DELAY_MS))
+    alive = await pingHealthOnce(options.timeoutMs)
+  }
+  if (alive) {
+    markBackendOnline()
+  } else {
+    reportBackendUnreachable()
+  }
+  return alive
 }
 
 export function startBackendHealthMonitor(options: { onRecovered?: () => void } = {}) {

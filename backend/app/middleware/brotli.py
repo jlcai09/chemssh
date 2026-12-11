@@ -20,6 +20,8 @@ COMPRESSIBLE_TYPES = {
 STREAMING_TYPES = {
     "text/event-stream",
 }
+IMMEDIATE_FLUSH_TYPES = STREAMING_TYPES | {"application/vnd.chemssh.structure+bin"}
+STREAM_FLUSH_BYTES = 256 * 1024
 
 
 class BrotliMiddleware:
@@ -69,6 +71,7 @@ class _BrotliResponder:
         self.initial_message: Message | None = None
         self.passthrough = False
         self.stream_compressor: Any | None = None
+        self.stream_pending_bytes: int | None = None
 
     async def __call__(self, scope: Scope, receive: Receive) -> None:
         await self.app(scope, receive, self.send_with_brotli)
@@ -112,6 +115,14 @@ class _BrotliResponder:
         self.stream_compressor = self.compressor_factory(quality=self.quality)
         self.initial_message = None
         headers = MutableHeaders(raw=list(start["headers"]))
+        content_type = headers.get("Content-Type", "").split(";", 1)[0].lower()
+        try:
+            content_length = int(headers.get("Content-Length", "0"))
+        except ValueError:
+            content_length = 0
+        if content_length >= STREAM_FLUSH_BYTES and content_type not in IMMEDIATE_FLUSH_TYPES:
+            # Send the first chunk promptly, then flush in batches for large known-size responses.
+            self.stream_pending_bytes = STREAM_FLUSH_BYTES
         headers["Content-Encoding"] = "br"
         if "Content-Length" in headers:
             del headers["Content-Length"]
@@ -126,12 +137,17 @@ class _BrotliResponder:
             return
 
         body = message.get("body", b"")
-        compressed = b""
-        if body:
-            compressed += compressor.process(body)
-            compressed += compressor.flush()
+        compressed = compressor.process(body) if body else b""
         if not message.get("more_body", False):
             compressed += compressor.finish()
+        elif body:
+            if self.stream_pending_bytes is None:
+                compressed += compressor.flush()
+            else:
+                self.stream_pending_bytes += len(body)
+                if self.stream_pending_bytes >= STREAM_FLUSH_BYTES:
+                    compressed += compressor.flush()
+                    self.stream_pending_bytes = 0
 
         await self.send({**message, "body": compressed})
 

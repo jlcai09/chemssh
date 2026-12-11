@@ -4,9 +4,12 @@ import threading
 import uuid
 import base64
 import json
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import monotonic
 from typing import Any
 
 from backend.app.core.config import Settings
@@ -15,12 +18,13 @@ from backend.app.core.security import WorkspaceSecurity
 from backend.app.models.terminal import TerminalSessionResponse
 from backend.app.providers.terminal.base import TerminalProvider
 from backend.app.providers.terminal.launcher_proxy import load_launcher_proxy
-from backend.app.providers.terminal.local_pty import LocalPtyTerminalProvider
+from backend.app.providers.terminal.local_pty import TRANSFER_TIMEOUT_SECONDS, LocalPtyTerminalProvider
 
 
 CWD_MARKER_PREFIX = "\x1b]633;P;Cwd="
+CWD_SYNC_MARKER_PREFIX = "\x1b]777;chemssh-cwd-sync;"
 TRANSFER_MARKER_PREFIX = "\x1b]777;chemssh-transfer;"
-CONTROL_MARKER_PREFIXES = (CWD_MARKER_PREFIX, TRANSFER_MARKER_PREFIX)
+CONTROL_MARKER_PREFIXES = (CWD_MARKER_PREFIX, CWD_SYNC_MARKER_PREFIX, TRANSFER_MARKER_PREFIX)
 ZMODEM_SIGNATURES = (
     "rz waiting to receive",
     "**B00000000000000",
@@ -28,6 +32,7 @@ ZMODEM_SIGNATURES = (
     "**\x18B00000000000000",
     "**\x18B0100",
 )
+logger = logging.getLogger(__name__)
 
 
 def utc_now() -> datetime:
@@ -43,6 +48,7 @@ class TerminalTransferRequest:
     paths: list[str] = field(default_factory=list)
     ack_path: str | None = None
     error: str | None = None
+    deadline: float = field(default_factory=lambda: monotonic() + TRANSFER_TIMEOUT_SECONDS)
 
     def to_message(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -60,15 +66,6 @@ class TerminalTransferRequest:
 
 
 @dataclass
-class TerminalCommandDone:
-    seq: int
-    cwd: str
-
-    def to_message(self) -> dict[str, Any]:
-        return {"type": "command_done", "seq": self.seq, "path": self.cwd}
-
-
-@dataclass
 class TerminalSession:
     session_id: str
     client_id: str
@@ -79,8 +76,7 @@ class TerminalSession:
     security: WorkspaceSecurity
     allow_sync_cwd: bool
     clients: int = 0
-    _pending_cwd: str | None = field(default=None, init=False, repr=False)
-    _pending_command_done: list[TerminalCommandDone] = field(default_factory=list, init=False, repr=False)
+    _prompt_events: list[dict[str, Any]] = field(default_factory=list, init=False, repr=False)
     _command_done_seq: int = field(default=0, init=False, repr=False)
     _entered_command_count: int = field(default=0, init=False, repr=False)
     _shell_prompt_ready: bool = field(default=True, init=False, repr=False)
@@ -89,28 +85,39 @@ class TerminalSession:
     _native_zmodem_intercepted: bool = field(default=False, init=False, repr=False)
     _pending_transfers: list[TerminalTransferRequest] = field(default_factory=list, init=False, repr=False)
     _active_transfers: dict[str, TerminalTransferRequest] = field(default_factory=dict, init=False, repr=False)
+    _state_lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
+    _transfer_lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
     def shell(self) -> str:
         return self.provider.shell
 
     def read(self, size: int = 4096) -> str:
+        return self.read_output(size)[1]
+
+    def read_output(self, size: int = 4096) -> tuple[bool, str]:
         data = self.provider.read(size)
-        if data:
-            self.touch()
-            return self._extract_control_markers(data)
-        return self._extract_control_markers("")
+        with self._state_lock:
+            if data:
+                self.touch()
+            output = self._extract_control_markers(data)
+        self._expire_transfers()
+        return bool(data), output
 
     def write(self, data: str) -> None:
-        self._note_user_input(data)
         self.provider.write(data)
-        self.touch()
+        with self._state_lock:
+            self._note_user_input(data)
+            self.touch()
+
+    def cancel_cwd(self, request_id: int) -> bool:
+        return self.provider.cancel_cwd(request_id)
 
     def resize(self, rows: int, cols: int) -> None:
         self.provider.resize(rows, cols)
         self.touch()
 
-    def sync_cwd(self, raw_path: str) -> None:
+    def sync_cwd(self, raw_path: str, request_id: int = 0) -> None:
         if not self.allow_sync_cwd:
             raise AppError("TERMINAL_SYNC_DISABLED", "Terminal cwd sync is disabled", 403)
 
@@ -118,35 +125,51 @@ class TerminalSession:
         if not path.exists() or not path.is_dir():
             raise AppError("NOT_A_DIRECTORY", f"Terminal cwd is not a directory: {path}", 400)
 
-        self.provider.write_control(self.provider.build_cd_command(str(path)))
-        self.cwd = str(path)
+        if not self.provider.queue_cwd(str(path), request_id):
+            raise AppError(
+                "TERMINAL_SYNC_UNSUPPORTED",
+                "Safe terminal cwd sync is supported only for Bash and fish sessions",
+                400,
+            )
         self.touch()
 
-    def consume_cwd_update(self) -> str | None:
-        cwd = self._pending_cwd
-        self._pending_cwd = None
-        return cwd
-
-    def consume_command_done(self) -> list[TerminalCommandDone]:
-        events = self._pending_command_done
-        self._pending_command_done = []
+    def consume_prompt_events(self) -> list[dict[str, Any]]:
+        events = self._prompt_events
+        self._prompt_events = []
         return events
 
     def consume_transfer_requests(self) -> list[TerminalTransferRequest]:
         transfers = self._pending_transfers
         self._pending_transfers = []
-        for transfer in transfers:
-            self._active_transfers[transfer.transfer_id] = transfer
+        with self._transfer_lock:
+            for transfer in transfers:
+                self._active_transfers[transfer.transfer_id] = transfer
         return transfers
 
     def format_transfer_result(self, transfer_id: str, success: bool, message: str | None = None) -> str:
-        transfer = self._active_transfers.pop(transfer_id, None)
-        if transfer and transfer.ack_path:
-            self._write_transfer_ack(transfer.ack_path, success, message)
+        with self._transfer_lock:
+            transfer = self._active_transfers.get(transfer_id)
+            if transfer is None or transfer.deadline <= monotonic():
+                raise AppError("TERMINAL_TRANSFER_NOT_FOUND", "Terminal transfer is unknown or expired", 404)
+            if transfer.ack_path:
+                self._write_transfer_ack(transfer.ack_path, success, message)
+            del self._active_transfers[transfer_id]
         status = "complete" if success else "failed"
         suffix = f": {message}" if message else ""
         self.touch()
         return f"\r\nchemssh transfer {status} ({transfer_id}){suffix}\r\n"
+
+    def _expire_transfers(self, *, closing: bool = False) -> None:
+        now = monotonic()
+        with self._transfer_lock:
+            expired = [key for key, transfer in self._active_transfers.items() if closing or transfer.deadline <= now]
+            for key in expired:
+                transfer = self._active_transfers.pop(key)
+                if transfer.ack_path:
+                    try:
+                        self._write_transfer_ack(transfer.ack_path, False, "Terminal transfer cancelled" if closing else "Terminal transfer timed out")
+                    except (AppError, OSError):
+                        logger.debug("Could not acknowledge ended terminal transfer", exc_info=True)
 
     def _extract_control_markers(self, data: str) -> str:
         if not data and not self._control_marker_buffer:
@@ -177,6 +200,8 @@ class TerminalSession:
             value = text[value_start:end]
             if prefix == CWD_MARKER_PREFIX:
                 self._accept_cwd_marker(value)
+            elif prefix == CWD_SYNC_MARKER_PREFIX:
+                self._accept_cwd_sync_marker(value)
             elif prefix == TRANSFER_MARKER_PREFIX:
                 self._accept_transfer_marker(value)
             index = end + terminator_length
@@ -184,23 +209,52 @@ class TerminalSession:
         return self._filter_native_zmodem("".join(parts))
 
     def _accept_cwd_marker(self, raw_path: str) -> None:
-        try:
-            path = self.security.resolve_path(raw_path)
-        except AppError:
+        normalized = self._resolve_reported_cwd(raw_path)
+        if normalized is None:
             return
-        if not path.exists() or not path.is_dir():
-            return
-        normalized = str(path)
-        if self._entered_command_count > 0:
-            self._entered_command_count -= 1
-            self._command_done_seq += 1
-            self._pending_command_done.append(TerminalCommandDone(seq=self._command_done_seq, cwd=normalized))
-            self.touch()
         self._shell_prompt_ready = True
         if normalized != self.cwd:
             self.cwd = normalized
-            self._pending_cwd = normalized
+            self._prompt_events.append({"type": "cwd", "path": normalized})
             self.touch()
+        if self._entered_command_count > 0:
+            self._entered_command_count -= 1
+            self._command_done_seq += 1
+            self._prompt_events.append({"type": "command_done", "seq": self._command_done_seq, "path": normalized})
+            self.touch()
+
+    def _accept_cwd_sync_marker(self, value: str) -> None:
+        parts = value.split(";", 2)
+        if len(parts) != 3:
+            return
+        raw_id, result, raw_path = parts
+        if not (1 <= len(raw_id) <= 16 and raw_id.isascii() and raw_id.isdecimal()):
+            return
+        if result not in {"applied", "failed"}:
+            return
+        request_id = int(raw_id)
+        if request_id > 2**53 - 1:
+            return
+        if request_id:
+            self.provider.cancel_cwd(request_id)
+        path = self._resolve_reported_cwd(raw_path) if result == "applied" else None
+        if path is not None:
+            self.cwd = path
+            self.touch()
+        if request_id == 0:
+            if path is not None:
+                self._prompt_events.append({"type": "cwd", "path": path})
+            return
+        self._prompt_events.append({"type": "cwd_sync_result", "request_id": request_id, "path": path})
+
+    def _resolve_reported_cwd(self, raw_path: str) -> str | None:
+        if not raw_path.strip():
+            return None
+        try:
+            path = self.security.resolve_path(raw_path)
+            return str(path) if path.is_dir() else None
+        except (AppError, OSError, ValueError):
+            return None
 
     def _note_user_input(self, data: str) -> None:
         if not data or not self._shell_prompt_ready:
@@ -266,10 +320,18 @@ class TerminalSession:
     def _write_transfer_ack(self, raw_ack_path: str, success: bool, message: str | None) -> None:
         ack_path = self.provider.resolve_transfer_ack_path(raw_ack_path)
         if ack_path is None:
-            return
-        ack_path.parent.mkdir(parents=True, exist_ok=True)
+            raise AppError("TERMINAL_TRANSFER_NOT_FOUND", "Terminal transfer acknowledgement is unavailable", 404)
         payload = {"success": success, "message": message or ""}
-        ack_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        ack_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=ack_path.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+                json.dump(payload, handle, ensure_ascii=False)
+            temporary.replace(ack_path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _filter_native_zmodem(self, data: str) -> str:
         if not data:
@@ -282,7 +344,15 @@ class TerminalSession:
             return data
 
         self._native_zmodem_intercepted = True
-        self.provider.write_control("\x03")
+        try:
+            self.provider.write_control("\x03")
+        except TimeoutError:
+            self._prompt_events.append({
+                "type": "error",
+                "code": "TERMINAL_WRITE_TIMEOUT",
+                "message": "Terminal interrupt timed out; session remains active",
+            })
+            return ""
         if "rz waiting to receive" in lowered_probe:
             self._pending_transfers.append(
                 TerminalTransferRequest(
@@ -329,8 +399,11 @@ class TerminalSession:
         return paths
 
     def close(self) -> None:
-        self.provider.terminate()
-        self.touch()
+        try:
+            self._expire_transfers(closing=True)
+        finally:
+            self.provider.terminate()
+            self.touch()
 
     def attach_client(self) -> None:
         self.clients += 1
@@ -363,6 +436,7 @@ class TerminalManager:
     def __init__(self) -> None:
         self.sessions: dict[str, TerminalSession] = {}
         self._lock = threading.RLock()
+        self._starting: dict[str, int] = {}
 
     def create_session(
         self,
@@ -382,19 +456,20 @@ class TerminalManager:
         launcher_proxy = load_launcher_proxy(settings.server.port)
         launcher_proxy_env = launcher_proxy.env if launcher_proxy else {}
 
+        security = WorkspaceSecurity(settings.workspace.root, allow_outside_root=settings.workspace.allow_outside_root)
+        safe_cwd = security.resolve_path(cwd)
+        if not safe_cwd.is_dir():
+            raise AppError("NOT_A_DIRECTORY", f"Terminal cwd is not a directory: {safe_cwd}", 400)
+
+        self._prune_closed_sessions()
         with self._lock:
-            self._prune_closed_sessions()
-            if self._alive_count(client_id) >= settings.terminal.max_sessions:
+            starting = self._starting.get(client_id, 0)
+            owned = sum(session.client_id == client_id for session in self.sessions.values())
+            if starting + owned >= settings.terminal.max_sessions:
                 raise AppError("TERMINAL_LIMIT_REACHED", "Terminal session limit reached", 429)
+            self._starting[client_id] = starting + 1
 
-            security = WorkspaceSecurity(
-                settings.workspace.root,
-                allow_outside_root=settings.workspace.allow_outside_root,
-            )
-            safe_cwd = security.resolve_path(cwd)
-            if not safe_cwd.exists() or not safe_cwd.is_dir():
-                raise AppError("NOT_A_DIRECTORY", f"Terminal cwd is not a directory: {safe_cwd}", 400)
-
+        try:
             provider = LocalPtyTerminalProvider()
             provider.vim_compatibility = vim_compatibility
             provider.launcher_proxy_env = launcher_proxy_env
@@ -408,8 +483,10 @@ class TerminalManager:
                     shell or settings.terminal.shell,
                 )
             except ImportError as exc:
+                provider.terminate()
                 raise AppError("TERMINAL_DEPENDENCY_MISSING", "ptyprocess is required for terminal support", 500) from exc
             except FileNotFoundError as exc:
+                provider.terminate()
                 raise AppError("TERMINAL_SHELL_NOT_FOUND", f"Terminal shell not found: {shell}", 400) from exc
             except Exception as exc:
                 provider.terminate()
@@ -425,8 +502,16 @@ class TerminalManager:
                 security=security,
                 allow_sync_cwd=settings.terminal.allow_sync_cwd,
             )
-            self.sessions[session_id] = session
+            with self._lock:
+                self.sessions[session_id] = session
             return session
+        finally:
+            with self._lock:
+                remaining = self._starting[client_id] - 1
+                if remaining:
+                    self._starting[client_id] = remaining
+                else:
+                    del self._starting[client_id]
 
     def get_session(self, session_id: str, client_id: str) -> TerminalSession:
         with self._lock:
@@ -442,6 +527,8 @@ class TerminalManager:
     def attach_client(self, session_id: str, client_id: str) -> TerminalSession:
         with self._lock:
             session = self._get_owned_session(session_id, client_id)
+            if session.clients:
+                raise AppError("TERMINAL_SESSION_ATTACHED", "Terminal session already has a WebSocket client", 409)
             session.attach_client()
             return session
 
@@ -470,13 +557,17 @@ class TerminalManager:
             raise AppError("TERMINAL_SESSION_NOT_FOUND", f"Terminal session not found: {session_id}", 404)
         return session
 
-    def _alive_count(self, client_id: str) -> int:
-        return sum(1 for session in self.sessions.values() if session.client_id == client_id and session.is_alive())
-
     def _prune_closed_sessions(self) -> None:
-        closed = [session_id for session_id, session in self.sessions.items() if not session.is_alive()]
-        for session_id in closed:
-            self.sessions.pop(session_id, None)
+        with self._lock:
+            candidates = tuple(session for session in self.sessions.values() if not session.clients)
+        for session in candidates:
+            if session.is_alive():
+                continue
+            with self._lock:
+                if self.sessions.get(session.session_id) is not session or session.clients:
+                    continue
+                del self.sessions[session.session_id]
+            session.close()
 
 
 terminal_manager = TerminalManager()

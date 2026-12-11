@@ -20,7 +20,6 @@ const STRUCTURE_FALLBACK_EXTENSIONS = new Set([
   '.dump',
   '.gjf',
   '.com',
-  '.fdf',
   '.pwi',
   '.ftraj'
 ])

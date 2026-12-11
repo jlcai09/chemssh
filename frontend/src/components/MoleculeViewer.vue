@@ -1513,7 +1513,9 @@ function exportPng() {
   const link = document.createElement('a')
   link.href = uri
   link.download = `structure-${Date.now()}.png`
+  document.body.appendChild(link)
   link.click()
+  link.remove()
 }
 
 function formatMetric(value: number | null | undefined, unit: string) {
@@ -2352,7 +2354,7 @@ function filledFloatArray(length: number) {
 }
 
 function writeFrameToStore(store: TrajectoryStore, frame: StructureFrame) {
-  if (frame.frameIndex < 0 || frame.frameIndex >= store.nFrames) return
+  if (!Number.isSafeInteger(frame.frameIndex) || frame.frameIndex < 0 || frame.frameIndex >= store.nFrames) return
   const atomOffset = frame.frameIndex * store.nAtoms
   const positionOffset = atomOffset * 3
   const positions = frame.positions instanceof Float32Array ? frame.positions : flattenPositions(frame.positions, store.nAtoms)
@@ -2408,15 +2410,15 @@ function writeFrameToStore(store: TrajectoryStore, frame: StructureFrame) {
 function writeChunkToStore(chunk: AseFrameChunk) {
   if (!trajectoryStore) return
   const start = chunk.header.start
-  const count = chunk.header.count
+  const chunkCount = chunk.header.count
   const nAtoms = chunk.header.n_atoms
-  if (nAtoms !== trajectoryStore.nAtoms) return
+  if (nAtoms !== trajectoryStore.nAtoms || !Number.isSafeInteger(chunkCount) || chunkCount <= 0) return
 
   const currentIndex = currentFrame.value.frame_index
   const currentWasAvailable = isStoreFrameAvailable(trajectoryStore, currentIndex)
 
   const indices = chunk.frameIndices
-  if (indices?.length === count) {
+  if (indices?.length === chunkCount) {
     const store = trajectoryStore
     const positionWidth = nAtoms * 3
     if (chunk.tags) store.tags ??= new Int32Array(store.nFrames * nAtoms)
@@ -2424,7 +2426,7 @@ function writeChunkToStore(chunk: AseFrameChunk) {
     store.symbols = chunk.header.symbols
     store.numbers = chunk.header.numbers
     store.pbc = chunk.header.pbc
-    for (let localIndex = 0; localIndex < count; localIndex += 1) {
+    for (let localIndex = 0; localIndex < chunkCount; localIndex += 1) {
       const index = indices[localIndex]
       if (index < 0 || index >= store.nFrames) continue
       store.positions.set(chunk.positions.subarray(localIndex * positionWidth, (localIndex + 1) * positionWidth), index * positionWidth)
@@ -2454,20 +2456,22 @@ function writeChunkToStore(chunk: AseFrameChunk) {
     return
   }
 
-  trajectoryStore.positions.set(chunk.positions, start * nAtoms * 3)
-  if (trajectoryStore.cells && chunk.cells) trajectoryStore.cells.set(chunk.cells, start * 9)
+  if (!Number.isSafeInteger(start) || start < 0 || start >= trajectoryStore.nFrames) return
+  const count = Math.min(chunkCount, trajectoryStore.nFrames - start)
+  trajectoryStore.positions.set(chunk.positions.subarray(0, count * nAtoms * 3), start * nAtoms * 3)
+  if (trajectoryStore.cells && chunk.cells) trajectoryStore.cells.set(chunk.cells.subarray(0, count * 9), start * 9)
   if (chunk.tags) {
     trajectoryStore.tags ??= new Int32Array(trajectoryStore.nFrames * nAtoms)
-    trajectoryStore.tags.set(chunk.tags, start * nAtoms)
+    trajectoryStore.tags.set(chunk.tags.subarray(0, count * nAtoms), start * nAtoms)
   }
   if (chunk.fixedMask) {
     trajectoryStore.fixedMask ??= new Uint8Array(trajectoryStore.nFrames * nAtoms)
-    trajectoryStore.fixedMask.set(chunk.fixedMask, start * nAtoms)
+    trajectoryStore.fixedMask.set(chunk.fixedMask.subarray(0, count * nAtoms), start * nAtoms)
   }
   if (trajectoryStore.energy && chunk.energy) {
-    trajectoryStore.energy.set(chunk.energy, start)
+    trajectoryStore.energy.set(chunk.energy.subarray(0, count), start)
     if (!storeHasEnergyMetrics) {
-      for (let i = 0; i < chunk.energy.length; i += 1) {
+      for (let i = 0; i < count; i += 1) {
         if (Number.isFinite(chunk.energy[i])) {
           storeHasEnergyMetrics = true
           break
@@ -2476,9 +2480,9 @@ function writeChunkToStore(chunk: AseFrameChunk) {
     }
   }
   if (trajectoryStore.fmax && chunk.fmax) {
-    trajectoryStore.fmax.set(chunk.fmax, start)
+    trajectoryStore.fmax.set(chunk.fmax.subarray(0, count), start)
     if (!storeHasFmaxMetrics) {
-      for (let i = 0; i < chunk.fmax.length; i += 1) {
+      for (let i = 0; i < count; i += 1) {
         if (Number.isFinite(chunk.fmax[i])) {
           storeHasFmaxMetrics = true
           break

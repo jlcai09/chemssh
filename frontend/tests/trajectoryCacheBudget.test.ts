@@ -227,6 +227,29 @@ test('oversized frame is not cached but remains displayable by reference', () =>
   assert.deepEqual(currentFrame.positions, [[4, 0, 0]])
 })
 
+test('failed replacement keeps the existing frame and its accounting', () => {
+  const budget = new TrajectoryCacheBudget(frameBytes, frameBytes)
+  let changes = 0
+  const cache = budget.registerViewer(() => { changes += 1 })
+  const original = frame(4)
+  assert.equal(cache.set(original), true)
+  assert.equal(cache.set({ ...original, positions: [[0, 0, 0], [1, 1, 1]] }), false)
+  assert.equal(cache.get(4), original)
+  assert.equal(budget.totalBytes, frameBytes)
+  assert.equal(changes, 1)
+})
+
+test('cross-viewer eviction reports the final cache state', () => {
+  const budget = new TrajectoryCacheBudget(frameBytes, frameBytes)
+  const second = budget.registerViewer()
+  const snapshots: Array<{ bytes: number; inserted: boolean }> = []
+  const first = budget.registerViewer(() => snapshots.push({ bytes: budget.totalBytes, inserted: second.has(2) }))
+  assert.equal(first.set(frame(1)), true)
+  assert.equal(second.set(frame(2)), true)
+  assert.deepEqual(snapshots, [{ bytes: frameBytes, inserted: false }, { bytes: frameBytes, inserted: true }])
+  assert.equal(first.has(1), false)
+})
+
 test('taking the current frame out of the cache protects its reference from eviction', () => {
   const budget = new TrajectoryCacheBudget(frameBytes, frameBytes)
   const cache = budget.registerViewer()

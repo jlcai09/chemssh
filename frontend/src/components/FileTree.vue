@@ -1113,6 +1113,7 @@ function isPreviewableItem(item: FileItem) {
 
 function systemIconUrl(item: FileItem | null) {
   if (!item || !props.systemIconProvider?.enabled) return null
+  if (item.type === 'directory' && isPreviewableItem(item)) return null
   if (failedSystemIconKeys.value.has(launcherBridgeIconFailureKey(item))) return null
   return props.systemIconProvider.iconUrl(item)
 }

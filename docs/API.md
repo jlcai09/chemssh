@@ -88,7 +88,7 @@ security:
 约定：
 
 - 不需要 Token 认证（`TokenAuthMiddleware` 放行 `GET/HEAD /api/system/health`），避免后台探活触发认证弹窗。
-- 不刷新空闲退出计时器（`IdleShutdownMiddleware` 忽略 `/api/system/health`），避免打开的空闲标签页阻止 `server.idle_shutdown_seconds` 自动关闭。
+- `GET` 和 `HEAD` 探活不刷新空闲退出计时器（含带 ASGI `root_path` 的部署），避免打开的空闲标签页阻止 `server.idle_shutdown_seconds` 自动关闭。
 - 前端封装：`frontend/src/api/backendHealth.ts`（`probeBackendHealth`、`startBackendHealthMonitor`、`isBackendOffline`）与 `frontend/src/api/http.ts`（`BACKEND_OFFLINE_CODE`、`isBackendOfflineError`）。网络断开或反代返回非 ChemSSH JSON 的 `502/503/504` 时，前端自动切换到“ChemSSH 服务已停止，请重新启动”提示横幅并暂停后台自动刷新报错刷屏；后端重启后自动探测恢复。
 
 ### `GET /api/system/identity`
@@ -155,9 +155,9 @@ CLI 参数：
 符号链接字段：
 
 - `is_symlink`：该条目本身是符号链接。前端在图标右下角显示链接徽标，`title` 展示 `link_target`。
-- `link_target`：`os.readlink()` 读到的原始目标字符串，读不到时为 `null`。
+- `link_target`：`os.readlink()` 读到的原始目标字符串。目标无法解析或超出当前工作区允许范围时返回 `null`。
 - `link_broken`：目标不存在（`stat()` 失败但 `lstat()` 成功）。这类条目不再被列表跳过，`size` 为 `null`、`type` 记为 `file`，前端用红色徽标和「链接目标不存在」提示。
-- 指向目录的链接仍按目录列出，双击可进入，`type` 为 `directory`。
+- 指向目录的链接仍按目录列出（`type` 为 `directory`）；进入时仍检查目标是否在允许范围内。`workspace.allow_outside_root` 默认关闭；显式开启会解除工作区根目录限制，只适用于确实需要访问工作区外路径的部署。
 
 ### `GET /api/files/read?path=/workspace/project/input.inp&force=false`
 
@@ -178,15 +178,16 @@ CLI 参数：
 
 ### 压缩与解压
 
-后端用 `backend/app/services/archive_service.py` 生成命令计划，`FileService` 负责校验路径并在文件所在目录里执行。工具能力由 `shutil.which` 探测（`tar` / `zstd` / `gzip` / `xz` / `zip` / `unzip` / `7z`），只有探测到的工具才会出现在右键菜单里。
+后端用 `backend/app/services/archive_service.py` 生成压缩命令计划，并使用 Python 标准库及安全读取器处理解压；`FileService` 负责校验路径及隔离暂存。压缩工具能力由 `shutil.which` 探测（`tar` / `zstd` / `gzip` / `xz` / `zip` / `unzip` / `7z`），只有探测到的工具才会出现在压缩菜单里。
 
-- `GET /api/files/archive-tools`：返回 `{"tar":true,"zstd":true,"gzip":false,"xz":false,"zip":true,"unzip":true,"seven_zip":false,"formats":["tar.zst","tar","zip"]}`；`formats` 是可直接使用的压缩格式。`zip` 表示打包工具、`unzip` 表示解压 `.zip` 的工具，`seven_zip` 对应 `7z`（打包与解压共用）。
+- `GET /api/files/archive-tools`：`formats` 列出可使用的压缩格式，工具布尔值表示对应命令是否安装（`seven_zip` 对应 `7z`）。`extract_suffixes` 单独列出当前后端能安全解压的后缀（含前导点），不依赖压缩命令是否安装。
 - `POST /api/files/compress`：`{"paths":[...],"target_directory":"/workspace/project","format":"tar.zst"}`。所有路径必须是当前目录的直接子项；只选单个文件或文件夹时，压缩包以原始名称加格式后缀命名（如 `notes.txt.tar.zst`、`data.zip`）；选中多个时使用 `archive.<format>`。已存在时依次追加 `_new`（`notes.txt_new.tar.zst`、`archive_new.zip`……），绝不覆盖。`tar.zst` 走两步：先 `tar -cf` 生成临时 tar（`.chemssh-archive-<token>.tar`），再 `zstd -1 -f` 压缩，最后删除临时文件；`-1` 是最低压缩档。`tar.gz` / `tar.xz` / `tar` 各用一条 `tar` 命令；`zip` 用 `zip -r`，`7z` 用 `7z a -y`。
-- `POST /api/files/extract`：`{"path":"/workspace/project/archive.tar.zst","target_directory":"/workspace/project"}`。按后缀判断格式（`.tar.zst`/`.tzst`/`.tar.gz`/`.tgz`/`.tar.xz`/`.txz`/`.tar`/`.zst`/`.gz`/`.xz`/`.zip`/`.7z`，最长后缀优先），缺少对应工具时返回 `ARCHIVE_FORMAT_UNAVAILABLE`；`target_directory` 省略时解压到压缩包所在目录。单文件格式（`.gz`/`.xz`/`.zst`）解压结果写在压缩包旁边。`.zip` 用 `unzip -o`，`.7z` 用 `7z x -y`。
+- 压缩工具在目标目录内的私有临时子目录生成归档；命令全部成功后才以不覆盖的原子操作发布。优先用硬链接发布；文件系统不支持硬链接时，回退到同目录的不覆盖原子重命名。若最终文件名在执行期间被占用，返回 `PATH_EXISTS`（409）；如果硬链接和排他重命名均不可用，返回 `ARCHIVE_PUBLISH_UNSUPPORTED`（500），不以可能覆盖目标的方式发布。失败时清理临时文件。传给归档命令的选择项统一加 `./` 前缀，避免 `-` 开头的名称被 zip/7z 等工具当作选项。外部归档命令超时返回 `ARCHIVE_TIMEOUT`（504），POSIX 上同时终止该命令所在的进程组。
+- `POST /api/files/extract`：`{"path":"/workspace/project/archive.tar.zst","target_directory":"/workspace/project"}`。支持 ZIP、TAR 及其 gzip/XZ/Zstandard 变体、单流 `.gz`/`.xz`/`.zst` 和具备 `py7zr` 安全读取依赖时的 `.7z`。单流仅生成一个去掉压缩后缀的文件。仅接受普通归档文件，不跟随最终符号链接；归档成员仅允许相对路径下的普通文件或目录，拒绝绝对路径、`..`、链接及特殊文件。每个归档最多 100,000 项、展开总量最多 10 GiB、路径深度最多 64。内容在隔离目录中全部校验后才发布；遇到同名目标返回 `PATH_EXISTS`（409），不覆盖已有文件。不支持的格式返回 `ARCHIVE_FORMAT_UNAVAILABLE`。`target_directory` 省略时解压到压缩包所在目录。
 
 执行失败返回 `ARCHIVE_FAILED`，正文带上命令与该命令 stderr 的前 500 字节；超时上限 600 秒（`ARCHIVE_TIMEOUT`）。命令一律以 argv 形式执行，不经过 shell，因此文件名里的空格和符号不会被解释。
 
-前端封装：`getArchiveTools()`、`compressPaths(paths, targetDirectory, format)`、`extractArchive(path, targetDirectory)`，`canExtractName(name, tools)` 判断某个文件是否可解压。
+前端封装：`getArchiveTools()`、`compressPaths(paths, targetDirectory, format)`、`extractArchive(path, targetDirectory)`；`canExtractName(name, tools)` 根据响应的 `extract_suffixes` 判断是否可解压。低于 Python 3.14 时使用 `backports.zstd`，`.7z` 安全读取使用 `py7zr`；两项依赖均由项目安装配置提供。解压可用后缀独立于本机压缩命令，`extract_suffixes` 不含 `.7z` 表示安全读取器不可用。
 
 ### `POST /api/files/mkdir`
 
@@ -296,7 +297,7 @@ CLI 参数：
 }
 ```
 
-失败响应沿用统一的 `{ "error": { "code": "...", "message": "..." } }` 格式。移动接口的 `message` 会给出中文详细原因，常见错误码包括 `PATH_NOT_FOUND`（源路径不存在）、`DIRECTORY_NOT_FOUND`（目标文件夹不存在）、`PATH_EXISTS`（目标已有同名项目）、`MOVE_INTO_SELF`（移动到自身或子目录）、`MOVE_TYPE_CONFLICT`（文件和文件夹类型冲突）和 `MOVE_FAILED`（底层 `mv` 或文件系统移动失败）。前端文件管理器会优先展示后端返回的中文详情；如果只拿到旧版英文或错误码，则兜底转换为中文提示。
+批量移动按确切目标路径执行，同名链接按链接本身处理。操作失败时按逆序恢复已移动项目和被替换的目标。若文件系统错误或并发改动妨碍恢复，返回 `MOVE_ROLLBACK_FAILED`（500），并在有备份时给出保留备份的目录。源和目标重叠的批次会在执行前返回 `MOVE_PATH_OVERLAP`（409）。其它常见错误码包括 `PATH_NOT_FOUND`、`DIRECTORY_NOT_FOUND`、`PATH_EXISTS`、`MOVE_INTO_SELF`、`MOVE_TYPE_CONFLICT` 和 `MOVE_FAILED`。失败响应使用统一的 `{ "error": { "code": "...", "message": "..." } }` 格式。
 
 ### `POST /api/files/copy`
 
@@ -609,7 +610,7 @@ XSD 周期结构会优先走后端快速解析器。解析器读取 `Atom3d XYZ`
 
 如坐标非有限、量化值超出 int32 或任一差分绝对值大于 32767，整个块回退到 `positions` float32，并省略 `positions_encoding`；单帧及可变拓扑块也使用原编码。
 
-后端使用单槽位异步预取流水线（发送当前块时在后台工作线程准备下一块，包括可选的 Brotli-1 流式压缩），并在客户端断连时取消后台预取任务。前端封装为 `frontend/src/api/structures.ts` 中的 `streamStructureFramesBinary()`（基于 `fetch` + `ReadableStream` 与增量单拷贝 `createCws1StreamParser()`），第九个参数可传 `{ start, codec, stride, onWireChunk }`；`onWireChunk` 提供每次读取的字节数及从请求开始的时间，Brotli 下该字节数为解压后大小。旧后端或插件返回 HTTP `404`/`405` 时自动回退到原有 SSE `streamStructureFrames()`，不传递新增查询参数。
+后端使用单槽位异步预取流水线（发送当前块时在后台工作线程准备下一块，包括可选的 Brotli-1 流式压缩），并在客户端断连时取消后台预取任务。前端封装为 `frontend/src/api/structures.ts` 中的 `streamStructureFramesBinary()`（基于 `fetch` + `ReadableStream` 与增量单拷贝 `createCws1StreamParser()`），第九个参数可传 `{ start, codec, stride, onWireChunk }`；`onWireChunk` 提供每次读取的字节数及从请求开始的时间，Brotli 下该字节数为解压后大小。二进制流返回 HTTP `404`/`405` 时自动回退到 SSE `streamStructureFrames()`，保留 `start`、`stride`、`codec` 参数。
 
 内置查看器按会话估计带宽（不依赖 hostname，适用于 SSH 端口转发）：没有估计时先用 `raw` 探测首个足够大的块，≥80 MiB/s 保持原连接；5–80 MiB/s 切换到 `qdelta16`，从首个缺失帧续传；低于 5 MiB/s 或首块超过 900 ms 未完成，改用 `qdelta16` 加稀疏步长（约 256 帧，包含末帧），其余帧按需读取。单块即可完成的小轨迹不进行中途切换。后续加载使用会话 EWMA 估计选档；浏览器无法直接读取压缩后的线上字节数，压缩样本使用近似压缩比估算。
 
@@ -624,6 +625,7 @@ SSE (Server-Sent Events) 长连接端点，后端持续推送二进制帧块，�
   - `format` (可选): 文件格式
   - `force` (可选, 默认 `false`): 跳过大文件保护
   - `chunk` (可选, 默认 `32`, 范围 1–512): 每个事件请求的帧数上限，实际数量还受配置和字节预算限制
+  - `start`（默认 `0`）、`stride`（默认 `1`，范围 1–10000）、`codec`（默认 `raw`，也支持 `qdelta16`）：与二进制流使用相同的采样和坐标编码规则，稀疏模式包含末帧。`done.n_frames` 始终报告全轨迹帧数。
 - **响应头**:
   - `Cache-Control: no-cache`
   - `X-Accel-Buffering: no`（防止反向代理缓冲）
@@ -632,7 +634,7 @@ SSE 事件类型：
 
 | 事件类型 | data 格式 | 说明 |
 |---------|----------|------|
-| `chunk` | base64 编码的 CWB1 二进制载荷 | 与 `/frames.bin` 返回的格式完全一致，仅多一层 base64 编码 |
+| `chunk` | base64 编码的 CWB1 二进制载荷 | 相同的帧块封装，可选差分编码和稀疏帧索引 |
 | `done` | `{"n_frames": <int>}` | 所有帧块已发送完毕 |
 | `error` | `{"code": "<str>", "message": "<str>"}` | 发生错误，可能的 code: `RESOLVE_FAILED`、`SCAN_FAILED`、`CHUNK_FAILED` |
 
@@ -643,9 +645,9 @@ Debug 诊断事件类型仅在后端以 `--debug` 启动，或配置 `server.deb
 | `ready` | `{"t_resolve_ms": <number>, "t_scan_ms": <number>, "total_frames": <int>, "chunk_size": <int>, "server_emit_ms": <number>}` | 轨迹解析前置统计和总帧数 |
 | `meta` | `{"start": <int>, "count": <int>, "t_pack_ms": <number>, "t_b64_ms": <number>, "server_emit_ms": <number>, "size_b64": <int>, "profile": <object>}` | 紧跟在每个 `chunk` 前，包含后端打包和 profiling 明细 |
 
-后端按每块实际返回的 count 连续推进；空块、错位块或打包错误发送 `error` 后结束，不再发送 `done`。Debug 的 `ready.chunk_size` 是预算裁剪后的上限，`meta.count` 是该块实际帧数。客户端断连后停止安排后续块，并在生成器退出时取消、等待断连监视任务；当前已经开始的同步解析需要完成或到达协作式取消检查点，并非强行终止线程。
+后端按实际返回的帧索引推进；空块、错位块或打包错误发送 `error` 后结束，不再发送 `done`。Debug 的 `ready.chunk_size` 是预算裁剪后的上限，`meta.count` 是该块实际帧数。客户端断连后停止安排后续块，并在生成器退出时取消、等待断连监视任务；当前已经开始的同步解析需要完成或到达协作式取消检查点，并非强行终止线程。
 
-当客户端接受 `br` 时，BrotliMiddleware 对 SSE 及其他可压缩的多块响应逐块 `process()` / `flush()`，删除 `Content-Length`；普通单体响应保留压缩后的准确长度。ZIP、不可压缩类型、已有 `Content-Encoding`、204/206/304 直接透传原始消息，不累积完整内容；HEAD 或拒绝 Brotli 的请求不改变响应。
+当客户端接受 `br` 时，BrotliMiddleware 保留 SSE 和其它低延迟流的逐块输出。大型、已知长度的普通流立即发送首块，后续按 256 KiB 阈值合并刷新，末块直接结束压缩；多块响应删除 `Content-Length`，单体响应使用压缩后的准确长度。ZIP、不可压缩类型、已有 `Content-Encoding`、204/206/304 直接透传；HEAD 或拒绝 Brotli 的请求不改变响应。
 
 `meta.profile` 用于开发 profiling，字段可能按实现扩展；当前包含 `read_frame_range_ms`、`build_payload_total_ms`、`normalize_frame_data_ms`、`normalize_atoms_ms`、`topology_check_ms`、`array_fill_ms`、`add_array_tobytes_ms`、`header_json_ms`、`payload_join_ms`、`payload_bytes`、`safe_count`、`read_path`、`topology`。业务前端不应依赖这些字段做渲染逻辑，开发测试页可用它们定位后端瓶颈。
 
@@ -890,7 +892,7 @@ Debug 诊断事件类型仅在后端以 `--debug` 启动，或配置 `server.deb
 ```
 
 - `status`：`ok` / `missing`（目录内没有 OUTCAR 和 optimized.traj）/ `error`（路径越界、解析失败等，`message` 给出原因）。
-- 数据来源优先级：优先读取目录下的 `optimized.traj`（ASE 轨迹，仅提供帧数；`.traj` 默认不保存力，只有帧内带 `forces` 数组或计算器结果时才提供 fmax），缺失的部分回退到 `OUTCAR` 的内置快速解析器。`steps_source` / `fmax_source` 标明实际来源（`traj` / `outcar`）。
+- 数据来源优先级：优先读取 `OUTCAR`；解析失败或单个字段缺失时，回退到 `optimized.traj`。轨迹必须含有力数据才能提供 fmax。`steps_source` / `fmax_source` 分别标明实际来源（`traj` / `outcar`）。
 - `fmax` 单位为 eV/Å，只统计非固定原子：OUTCAR 的固定原子来自同目录 POSCAR/CONTCAR 的 Selective Dynamics 标记；traj 读取 ASE `FixAtoms` 约束。
 - 后端复用结构预览的 OUTCAR 快速解析与摘要缓存（按路径、大小、mtime），自动刷新时未变化的文件不会重复扫描；该接口不受 `viewer.ase.enabled` 和预览文件大小限制约束。
 
@@ -944,8 +946,11 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 /api/terminal/ws/{session_id}?client_id=client_xxx&binary=1&token=...
 ```
 
-- 传入 `binary=1` 时，服务端终端普通输出直接以 Binary WebSocket 帧（原始 UTF-8 字节）发送，控制消息（`cwd`、`command_done`、`transfer_request`、`error`、`exit`）仍以 JSON Text 帧发送；不传 `binary=1` 时保持原有 JSON `{"type": "output", "data": ...}` 文本帧格式，向后兼容。
+- 传入 `binary=1` 时，服务端终端普通输出直接以 Binary WebSocket 帧（原始 UTF-8 字节）发送，控制消息（`cwd`、`command_done`、`cwd_sync_result`、`transfer_request`、`error`、`exit`）仍以 JSON Text 帧发送；不传 `binary=1` 时保持原有 JSON `{"type": "output", "data": ...}` 文本帧格式，向后兼容。
 - 客户端发送 Binary 帧时，服务端直接按 UTF-8 解码写入 PTY（零 JSON 序列化）；仍兼容原有 JSON `{"type": "input", "data": ...}` 消息。
+- 两种输入帧在 PTY 写入超时后均收到 `{"type":"error","code":"TERMINAL_WRITE_TIMEOUT","message":"..."}`，原 WebSocket 和会话继续工作。勿自动重放输入，因为部分数据可能已经写入。
+- 客户端可请求 `chemssh-terminal-ready` 子协议。协商成功时，服务端完成会话附加后先发送 `{"type":"ready"}`，客户端此时可恢复目录同步。同一会话已有 WebSocket 附加时，新连接收到 `TERMINAL_SESSION_ATTACHED` 后以 `1013` 关闭。前端有限次重试原会话 ID，并保留终端输出和待处理的目录同步。
+- Windows WinPTY 和子进程输入有 2 秒写入超时。原生 ZMODEM 自动中断写入超时时返回 `TERMINAL_WRITE_TIMEOUT`，终端继续读取输出。
 
 后端只会列出、关闭、连接当前 client id 拥有的终端会话。`terminal.max_sessions` 是每个 client id 的上限，不是全局上限。client id 只用于会话隔离，不代表用户身份或安全认证。
 
@@ -1031,9 +1036,11 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 - 创建终端会带上当前文件管理器目录作为 `cwd`。
 - 创建终端可传 `vim_compatibility` 布尔值，默认 `true`。前端终端设置中的“Vim 兼容模式”会保存到 `localStorage` 并随新建会话发送；关闭后只影响之后新建的终端会话。
 - 前端终端设置提供“自动复制选中文字”开关，默认关闭，保存到 `localStorage`。开启后，xterm 选区变化会把非空选中文本写入系统剪贴板；终端同时加载官方 `@xterm/addon-clipboard` 以支持 OSC 52 剪贴板访问。
-- 前端终端设置提供“同步时命令后刷新文件”开关，默认开启，保存到 client preferences 和 `localStorage` 兜底。开启后，处于 `follow` 或 `bidirectional` 同步模式的终端标签页收到命令完成事件时，会让关联文件管理器用 `listFiles(path, { refresh: true })` 绕过缓存刷新；工作台刷新左侧文件管理器，画板刷新绑定的 `file-manager` 窗口并递增该窗口的 `refreshToken`。
+- 前端终端设置提供“同步时命令后刷新文件”开关，默认关闭，已有显式设置继续生效。开启后，处于 `follow` 或 `bidirectional` 同步模式的终端标签页收到命令完成事件时，会让关联文件管理器用 `listFiles(path, { refresh: true })` 绕过缓存刷新；工作台刷新左侧文件管理器，画板刷新绑定的 `file-manager` 窗口并递增该窗口的 `refreshToken`。
+- 前端终端设置提供“静默 CD 模式”开关，默认关闭。开启时目录联动使用下方描述的排队 CWD 协议，在安全的 Shell 提示符处应用切换；关闭时为兼容旧行为，向终端发送带 shell 单引号转义的 `cd -- '<path>'` 命令并换行执行。
 - 终端工具按钮位于“新建终端”和“终端设置”之间。当前工具菜单只包含“搜索”；搜索浮窗输入内容后会扫描当前 xterm buffer，并在可见行上叠加高亮元素标记全部匹配项和当前匹配。点击“查找下一个”或“上一个”会切换当前匹配并滚动到可见区域；终端输出、滚动或点击后会重新渲染可见区域高亮。
 - 文件管理器与终端支持目录同步：`follow` 表示终端跟随文件管理器，`bidirectional` 表示终端 cwd 变化也会反向打开文件管理器目录。
+- 目录同步不向 PTY 注入 `cd`、按键或信号。仅 Linux Bash 5.2 / GNU Readline 8.2 可用本机 `cc` 编译并加载可选钩子，在安全的空白主提示符应用切换，并仅在简单、单行、含 `\\w`/`\\W` 且无动态展开的提示符上尝试安全重绘；复杂或自定义动态提示符不重绘。钩子不可用时，Bash 和 fish 在下一次正常生成主提示符时切换，空白时可按一次 Enter；fish 的 `fish_prompt` 事件早于用户自定义 prompt 函数，因此包含嵌套 `read` 的自定义 prompt 中，请求可能在该 `read` 等待期间应用。两条路径都只取该会话最新的待处理目标；草稿不被清除或自动提交，前台程序退出前不切换。前端在切换确认后显示 Shell 实际目录，提示符未重绘时仍可对照该目录。其他 Shell 返回 `TERMINAL_SYNC_UNSUPPORTED`。
 - 终端接收文件拖放时，会向当前活跃 tab 写入输入数据。当前约定是路径串前置一个空格，多个绝对路径用空格连接，例如 ` /abs/a /abs/b`。
 - 终端支持“中键粘贴当前终端选区文本”。该行为依赖宿主环境放行中键事件；常规浏览器通常会拦截为自动滚屏，自定义 WebView2 启动器可通过关闭默认中键滚轮后启用。
 - 终端启动时会清理 ChemSSH 服务进程继承来的 Python/Conda 激活状态：移除 `VIRTUAL_ENV`、`CONDA_*`、`PYTHONHOME` 以及这些环境对应的 `PATH` 片段，避免服务运行在 `.venv` 时污染 Web Terminal。清理发生在 shell 启动前；用户自己的 `/etc/profile`、`~/.bash_profile`、`~/.profile`，以及它们加载的 `.bashrc` 后续主动激活环境时不受影响，行为应与普通 SSH 登录保持一致。
@@ -1047,7 +1054,7 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 }
 ```
 
-后端会吞掉 shell prompt 中的 ChemSSH OSC cwd 标记，并在用户通过终端输入回车后、下一次 prompt 到达时发送命令完成消息。初始 prompt 不会产生该消息。前端用它驱动同步文件管理器刷新，不应从终端显示文本中猜测命令结束：
+后端会吞掉 shell prompt 中的 ChemSSH OSC cwd 标记，并在用户通过终端输入回车后、下一次 prompt 到达时发送命令完成消息。Bash 使用 `PROMPT_COMMAND`，fish 监听 `fish_prompt` 事件，不替换用户的提示符；同一提示符钩子会在安全边界应用最新待处理目录请求。初始 prompt 不会产生命令完成消息。前端用它驱动同步文件管理器刷新，不应从终端显示文本中猜测命令结束：
 
 ```json
 {
@@ -1056,6 +1063,25 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
   "path": "/workspace/project"
 }
 ```
+
+### WebSocket 目录同步
+
+工作台和画板共用 `TerminalPanel`。客户端提交请求：
+
+```json
+{"type":"queue_cwd","request_id":42,"path":"/workspace/next"}
+```
+
+`request_id` 是客户端分配的正安全整数。服务端先校验工作区权限和目录，再将请求排入对应的终端会话。未被覆盖的请求实际处理后，服务端回复：
+
+```json
+{"type":"cwd_sync_result","request_id":42,"path":"/workspace/next"}
+```
+
+- `path` 是 Shell 回报并经后端校验的实际目录；切换失败（如排队期间目录被移除）时为 `null`。入队失败则返回带相同 `request_id` 的 `error`。被更新请求覆盖的旧请求不会逐个确认。
+- 终端面板底部在等待时显示待处理目标，在收到成功回报后显示 `cd` 和实际目录；此显示不是输入或 Shell 历史。空白 Bash 提示符自动切换不会产生 `command_done`。
+- 同一个提示符中，`command_done.path` 报告自动切换**前**的 Shell 目录，随后才发出 `cwd_sync_result`。不要在发出请求时提前更新终端 cwd，也不要让待处理期间旧的 cwd 回报改变文件管理器的最新导航目标。
+- 兼容发送 `sync_cwd` 且未带 `request_id` 的旧客户端：仍走同一排队机制，成功后收到普通 `cwd` 消息。新前端仅发送 `queue_cwd`，即使连到旧服务也不会触发旧版 PTY 按键注入。
 
 ### 终端 `rz` / `sz` 接管
 
@@ -1228,8 +1254,11 @@ X-ChemSSH-Client-Id: client_xxx
 - `workspace.currentPath`：工作台当前目录。
 - `workspace.showHiddenFiles`：是否显示隐藏文件。
 - `workspace.activeWorkPanelId`：工作台右侧活跃面板。
+- 文件上传会将文件名和相对路径中的空格、中文及其他不支持字符自动替换为下划线；空名称使用 `item`，并保留目录层级。自动修复后的完整目标路径仍走现有名称冲突确认流程，上传提示会报告修复路径数。
 - `preview.autoOpen`：工作台预览面板的切换目录自动打开设置。`enabled` 为开关；`source` 为 `file-manager`、`active-terminal` 或 `terminal`；`terminalTabId` 在绑定指定终端时使用；`filenames` 为按优先级排列的文件名列表，默认 `optimized.traj`、`OUTCAR`。
-- `terminal.refreshFileManagerAfterCommand`：终端处于目录同步模式时，命令完成后是否刷新关联文件管理器，默认开启。
+- `terminal.silentCdMode`：终端目录联动方式；默认 `false` 时发送普通 `cd` 命令，设为 `true` 时使用安全提示符边界的静默 CWD 队列协议。
+- `terminal.autoCopySelection`：选中终端文本时自动复制，默认关闭。
+- `terminal.refreshFileManagerAfterCommand`：终端处于目录同步模式时，命令完成后是否刷新关联文件管理器，默认关闭。
 - `logs.tailLines`：tail 行数。
 - `logs.tailCollapsed`：工作台 tail 窗口是否收起，默认展开。
 - `queue.refreshSeconds`：队列窗口自动刷新间隔（秒），默认 60。
@@ -1237,6 +1266,8 @@ X-ChemSSH-Client-Id: client_xxx
 - `queue.search`：队列窗口搜索框内容，默认空字符串；刷新页面、重启后恢复。
 - `theme.animatedBackdrop`：是否启用全屏动态背景。
 - `theme.glassBlur`：是否启用毛玻璃背景模糊。
+
+上述两个终端开关在客户端偏好异步恢复后会自动更新已挂载的终端；恢复不会触发服务端保存，用户切换开关才写回。
 
 ### `PUT /api/client-cache/boards`
 
@@ -1320,12 +1351,12 @@ X-ChemSSH-Client-Id: client_xxx
 
 工作台多终端与文件管理器伴生上下文约定（`Workspace.vue` + `useWorkspaceFilePanes.ts` + `TerminalPanel.vue` `workspaceMode`）：
 
-- 工作台中的 `TerminalPanel` 开启 `workspaceMode`：每个终端标签页拥有独立的伴生文件上下文（`FilePaneContext`，独立维护路径、后退历史、目录缓存、选中项、滚动位置和 `linked` 状态），切终端标签时左侧伴生视图即时切换并恢复选中与滚动位置，操作左侧目录仅同步当前激活且处于联动状态的终端（终端处于 altScreen 如 `vim`/`top` 时不强行发送 `sync_cwd`），不会影响后台终端。
+- 工作台中的 `TerminalPanel` 开启 `workspaceMode`：每个终端标签页拥有独立的伴生文件上下文（`FilePaneContext`，独立维护路径、后退历史、目录缓存、选中项、滚动位置和 `linked` 状态），切终端标签时左侧伴生视图即时切换并恢复选中与滚动位置。操作伴生目录只给对应联动终端提交切换请求；`vim`、`top` 等前台程序无需手动避开，请求等原 Shell 再次生成主提示符后才会执行。
 - 左侧文件栏顶部提供轻量文件标签栏：首项为当前终端伴生标签，可通过固定按钮、`+` 按钮、目录右键或终端标签右键打开独立固定文件标签（持久化到 `preferences.workspace.pinnedFileTabs` / `activeFileTabId`，终端伴生状态持久化到 `preferences.terminal.tabs[].filePanePath` / `filePaneLinked` / `customTitle`）。
 - 路径栏默认为可点击分段面包屑（点击空白/编辑图标或非输入态按 `Ctrl+L` 切换路径输入），右侧提供两态联动开关（已联动 / 独立浏览）及一键对齐按钮（回到终端目录 / 终端切到此目录）。
 - 支持跨标签文件拖拽：文件拖到其他文件标签上松手直接移动到目标目录；文件拖到非激活终端标签上悬停 350ms 自动切换标签，直接松手向该终端插入绝对路径。工作台支持 `Alt+1`–`Alt+9` 切换终端标签。
 - 工作台与画板交互扩展：
-  - 预览区支持多文件标签（保留各文本标签未保存草稿、关闭前二次确认、3D 复用单 WebGL 上下文）、标题展示相对父目录路径、双击正文进入编辑态、以及一键「定位到文件管理器」和「发送到画板」。
+  - 预览区支持多文件标签（保留各文本标签未保存草稿、关闭前二次确认、3D 复用单 WebGL 上下文）、标题展示相对父目录路径、双击正文进入编辑态、以及一键「定位到文件管理器」和「发送到画板」。文件管理器再次双击已打开文件时会刷新该文件所在目录的元数据；若 `mtime` 或大小变化且该预览标签没有未保存编辑，则自动重载文本或结构预览，未保存草稿不会被覆盖。
   - Tail 面板（`LogViewer.vue`）支持锁定当前日志文件（不再跟随文件选择）、自动追底（上滚自动暂停并显示回底按钮）与关键词行过滤。
   - 文件工具栏支持目录内即时筛选（非输入态按 `/` 聚焦）与工作区常用目录收藏（`preferences.workspace.favoritePaths`，在工作台路径栏和画板工具栏共享）。
   - 队列面板（`QueueStatus.vue`）在工作台模式下提供右键直达「在新终端打开目录」「在独立文件标签打开」「在 Tail 锁定作业日志」，右侧队列标签显示运行/排队计数徽章并在活跃作业结束时给出一键提示。

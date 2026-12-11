@@ -65,6 +65,7 @@ def test_health_endpoint_ignores_idle_shutdown_and_token_auth(tmp_path: Path) ->
         health_response = client.get("/api/system/health")
         assert health_response.status_code == 200
         assert health_response.json() == {"status": "ok"}
+        assert client.head("/api/system/health").status_code == 200
         # Health check must not refresh idle activity timestamp.
         assert app.state.idle_shutdown._last_activity_at == before - 30.0
 
@@ -84,10 +85,15 @@ def test_idle_shutdown_middleware_ignores_health_path() -> None:
         middleware = IdleShutdownMiddleware(dummy_app, manager=manager)
 
         now = 105.0
-        await middleware({"type": "http", "path": "/api/system/health"}, None, None)  # type: ignore[arg-type]
+        health_probe = {"type": "http", "method": "GET", "path": "/chemssh/api/system/health", "root_path": "/chemssh"}
+        await middleware(health_probe, None, None)  # type: ignore[arg-type]
         assert manager._last_activity_at == 100.0
 
-        await middleware({"type": "http", "path": "/api/system/info"}, None, None)  # type: ignore[arg-type]
+        await middleware({**health_probe, "method": "POST"}, None, None)  # type: ignore[arg-type]
         assert manager._last_activity_at == 105.0
+
+        now = 107.0
+        await middleware({"type": "websocket", "path": "/api/system/health"}, None, None)  # type: ignore[arg-type]
+        assert manager._last_activity_at == 107.0
 
     asyncio.run(run())

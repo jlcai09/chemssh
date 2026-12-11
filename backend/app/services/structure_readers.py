@@ -638,7 +638,9 @@ class StructureReaderPool:
         refresh: Callable[[_ReaderT], None] | None = None,
     ) -> Iterator[_ReaderT]:
         _, path, _ = key
-        while True:
+        # Eviction or file changes can invalidate a reservation while waiting
+        # for the entry lock. Don't spin indefinitely under sustained churn.
+        for _ in range(4):
             entry = self._reserve(key)
             try:
                 with entry.lock:
@@ -701,6 +703,7 @@ class StructureReaderPool:
                     return
             finally:
                 self._release(key, entry)
+        raise OSError(f"Structure reader could not be acquired after repeated invalidation: {path.name}")
 
     def acquire_traj(self, path: str | Path) -> AbstractContextManager[UlmTrajectoryHandle]:
         path = Path(path).absolute()

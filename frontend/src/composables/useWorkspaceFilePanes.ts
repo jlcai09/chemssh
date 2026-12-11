@@ -264,7 +264,10 @@ export function useWorkspaceFilePanes(defaultPath: Ref<string>) {
     }
   }
 
-  function openPinnedTab(path: string, options: { title?: string; activate?: boolean; id?: string } = {}) {
+  function openPinnedTab(
+    path: string,
+    options: { title?: string; activate?: boolean; id?: string; insertAfterId?: string } = {}
+  ) {
     const normalized = normalizeComparablePath(path)
     const existing = !options.id
       ? pinnedPanes.value.find(pane => normalizeComparablePath(pane.path) === normalized)
@@ -278,7 +281,20 @@ export function useWorkspaceFilePanes(defaultPath: Ref<string>) {
     }
     const id = options.id || `pinned_${newIdToken()}`
     const pane = createPane(id, 'pinned', null, path || defaultPath.value || '', false, options.title)
-    pinnedPanes.value = [...pinnedPanes.value, pane]
+    const next = [...pinnedPanes.value]
+    if (options.insertAfterId === COMPANION_TAB_ID) {
+      next.unshift(pane)
+    } else if (options.insertAfterId) {
+      const insertIndex = next.findIndex(item => item.id === options.insertAfterId)
+      if (insertIndex >= 0) {
+        next.splice(insertIndex + 1, 0, pane)
+      } else {
+        next.push(pane)
+      }
+    } else {
+      next.push(pane)
+    }
+    pinnedPanes.value = next
     if (options.activate !== false) {
       activeFileTabId.value = pane.id
       syncActiveMirrorsFromPane(pane)
@@ -287,19 +303,38 @@ export function useWorkspaceFilePanes(defaultPath: Ref<string>) {
   }
 
   function closePinnedTab(id: string) {
-    const index = pinnedPanes.value.findIndex(pane => pane.id === id)
-    if (index < 0) return null
-    const next = [...pinnedPanes.value]
-    next.splice(index, 1)
+    return closePinnedTabs([id])
+  }
+
+  function closePinnedTabs(ids: string[]) {
+    const removeSet = new Set(ids)
+    if (removeSet.size === 0) return null
+    const previousActiveIndex = pinnedPanes.value.findIndex(pane => pane.id === activeFileTabId.value)
+    const next = pinnedPanes.value.filter(pane => !removeSet.has(pane.id))
+    if (next.length === pinnedPanes.value.length) return null
+    for (const id of removeSet) {
+      paneRequestSerials.delete(id)
+    }
     pinnedPanes.value = next
-    paneRequestSerials.delete(id)
-    if (activeFileTabId.value === id) {
-      const replacement = next[index] ?? next[index - 1]
+    if (removeSet.has(activeFileTabId.value)) {
+      const replacement = next[previousActiveIndex] ?? next[previousActiveIndex - 1]
       activeFileTabId.value = replacement ? replacement.id : COMPANION_TAB_ID
       syncActiveMirrorsFromPane(activePane.value)
       return activePane.value
     }
     return null
+  }
+
+  function reorderPinnedTab(sourceId: string, targetId: string) {
+    if (!sourceId || !targetId || sourceId === targetId) return false
+    const fromIndex = pinnedPanes.value.findIndex(pane => pane.id === sourceId)
+    const toIndex = pinnedPanes.value.findIndex(pane => pane.id === targetId)
+    if (fromIndex < 0 || toIndex < 0) return false
+    const next = [...pinnedPanes.value]
+    const [moved] = next.splice(fromIndex, 1)
+    next.splice(toIndex, 0, moved)
+    pinnedPanes.value = next
+    return true
   }
 
   function selectFileTab(id: string, currentScrollTop?: number) {
@@ -377,6 +412,8 @@ export function useWorkspaceFilePanes(defaultPath: Ref<string>) {
     markPathStale,
     openPinnedTab,
     closePinnedTab,
+    closePinnedTabs,
+    reorderPinnedTab,
     selectFileTab,
     pruneCompanionPanes,
     hydratePinnedTabs,

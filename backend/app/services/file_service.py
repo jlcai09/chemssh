@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import os
+import errno
+import signal
+import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -19,14 +24,18 @@ from backend.app.models.file import (
     MoveItemRequest,
     TailResponse,
 )
-from backend.app.providers.filesystem.local_fs import LocalFileSystemProvider
+from backend.app.providers.filesystem.local_fs import LocalFileSystemProvider, open_regular_file, rename_exact
 from backend.app.services.archive_service import (
+    ARCHIVE_READ_ERRORS,
+    ArchiveFormatUnavailable,
     ArchivePlan,
     archive_name,
+    available_extract_suffixes,
     available_formats,
     compress_plan,
-    extract_plan,
+    extract_suffix,
     probe_tools,
+    safe_extract_archive,
 )
 from backend.app.services.file_types import detect_preview
 
@@ -46,6 +55,14 @@ class FileService:
         path = self.security.resolve_path(raw_path)
         listing = self.provider.list_dir(path)
         listing.parent = self._safe_parent(path)
+        for item in listing.items:
+            if item.link_target is not None:
+                try:
+                    if self.security.is_allowed(path / item.link_target):
+                        continue
+                except (OSError, RuntimeError):
+                    pass
+                item.link_target = None
         return listing
 
     def read_file(self, raw_path: str, *, force: bool = False) -> FileReadResponse:
@@ -152,11 +169,11 @@ class FileService:
             seen_paths.add(path)
             moves.append((path, destination, overwrite))
 
-        if all(destination.parent == target_directory and destination.name == path.name and not overwrite for path, destination, overwrite in moves):
-            self.provider.move_paths([path for path, _, _ in moves], target_directory)
-        else:
-            for path, destination, overwrite in moves:
-                self.provider.move_path_to(path, destination, overwrite=overwrite)
+        destinations = {destination for _, destination, _ in moves}
+        for path, _, _ in moves:
+            if path in destinations or any(parent in seen_paths or parent in destinations for parent in path.parents):
+                raise AppError("MOVE_PATH_OVERLAP", f"移动失败：源项目之间或源项目与目标之间存在重叠：{path}", 409)
+        self.provider.move_entries(moves, target_directory)
         return FileOperationResponse(path=str(target_directory), message="Paths moved")
 
     def copy_paths(
@@ -180,14 +197,15 @@ class FileService:
         seen_paths: set[Path] = set()
         destination_names: set[str] = set()
         for item in raw_items:
-            path = self.security.resolve_path(item.path)
-            if not path.exists():
+            path = self.security.resolve_path(item.path, follow_final_symlink=False)
+            if not os.path.lexists(path):
                 raise AppError("PATH_NOT_FOUND", f"复制失败：源路径不存在：{path}", 404)
             if path == self.security.root:
                 raise AppError("COPY_WORKSPACE_ROOT", f"复制失败：不能复制工作区根目录：{path}", 400)
             if path in seen_paths:
                 continue
-            if path.is_dir() and self._path_contains(path, target_directory):
+            is_source_dir = not path.is_symlink() and path.is_dir()
+            if is_source_dir and self._path_contains(path, target_directory):
                 raise AppError("COPY_INTO_SELF", f"复制失败：不能把文件夹复制到它自身或它的子文件夹中。源路径：{path}；目标文件夹：{target_directory}", 400)
 
             target_name = self.security.validate_child_name(item.target_name or path.name, field="target name")
@@ -196,14 +214,16 @@ class FileService:
                 raise AppError("FORBIDDEN_PATH", f"复制失败：目标路径超出了工作区范围：{destination}", 403)
             if path == destination:
                 raise AppError("COPY_SAME_PATH", f"复制失败：源位置和目标位置相同：{path}", 400)
-            if path.is_dir() and self._path_contains(path, destination):
+            if is_source_dir and self._path_contains(path, destination):
                 raise AppError("COPY_INTO_SELF", f"复制失败：不能把文件夹复制到它自身或它的子文件夹中。源路径：{path}；目标路径：{destination}", 400)
             if target_name in destination_names:
                 raise AppError("PATH_EXISTS", f"复制失败：多个源项目会复制成同一个目标名称：{target_name}", 409)
-            if destination.exists() and not item.overwrite:
+            destination_exists = os.path.lexists(destination)
+            if destination_exists and not item.overwrite:
                 raise AppError("PATH_EXISTS", f"复制失败：目标位置已存在同名项目：{destination}", 409)
-            overwrite = item.overwrite and destination.exists()
-            if overwrite and path.is_dir() != destination.is_dir():
+            overwrite = item.overwrite and destination_exists
+            is_dest_dir = not destination.is_symlink() and destination.is_dir()
+            if overwrite and is_source_dir != is_dest_dir:
                 raise AppError("COPY_TYPE_CONFLICT", f"复制失败：同名项目类型不同，不能覆盖：{destination}", 409)
 
             destination_names.add(target_name)
@@ -229,14 +249,14 @@ class FileService:
 
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("wb") as handle:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o666)
+            with os.fdopen(fd, "wb") as handle:
                 while True:
                     chunk = await upload.read(1024 * 1024)
                     if not chunk:
                         break
                     total += len(chunk)
                     if total > max_bytes:
-                        handle.close()
                         target.unlink(missing_ok=True)
                         raise AppError(
                             "UPLOAD_TOO_LARGE",
@@ -273,10 +293,12 @@ class FileService:
 
     def resolve_download(self, raw_path: str) -> Path:
         path = self.security.resolve_path(raw_path)
-        if not path.exists():
+        if not os.path.lexists(path):
             raise AppError("FILE_NOT_FOUND", f"File not found: {path}", 404)
         if not path.is_file():
             raise AppError("NOT_A_FILE", f"Path is not a file: {path}", 400)
+        if path.is_symlink():
+            raise AppError("UNSUPPORTED_TYPE", f"Cannot download a link: {path}", 400)
         return path
 
     def create_download_archive(self, raw_paths: list[str]) -> Path:
@@ -286,9 +308,11 @@ class FileService:
         paths: list[Path] = []
         seen_paths: set[Path] = set()
         for raw_path in raw_paths:
-            path = self.security.resolve_path(raw_path)
-            if not path.exists():
+            path = self.security.resolve_path(raw_path, follow_final_symlink=False)
+            if not os.path.lexists(path):
                 raise AppError("PATH_NOT_FOUND", f"Path not found: {path}", 404)
+            if path.is_symlink():
+                continue
             if path in seen_paths:
                 continue
             seen_paths.add(path)
@@ -319,15 +343,20 @@ class FileService:
             added_entries.add(arcname)
 
         def add_file(archive: zipfile.ZipFile, file_path: Path) -> None:
+            if file_path.is_symlink() or not file_path.is_file():
+                return
             arcname = archive_entry_name(file_path)
             if arcname in added_entries:
                 return
-            archive.write(file_path, arcname)
+            with open_regular_file(file_path) as source, archive.open(arcname, mode="w") as destination:
+                shutil.copyfileobj(source, destination, length=1024 * 1024)
             added_entries.add(arcname)
 
         try:
             with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
                 for path in paths:
+                    if path.is_symlink():
+                        continue
                     if path.is_file():
                         add_file(archive, path)
                         continue
@@ -335,6 +364,8 @@ class FileService:
                     descendants = sorted(path.rglob("*"), key=lambda item: item.as_posix())
                     add_directory(archive, path)
                     for descendant in descendants:
+                        if descendant.is_symlink():
+                            continue
                         if descendant.is_dir():
                             add_directory(archive, descendant)
                         elif descendant.is_file():
@@ -356,6 +387,7 @@ class FileService:
             unzip=tools["unzip"],
             seven_zip=tools["7z"],
             formats=available_formats(tools),
+            extract_suffixes=available_extract_suffixes(),
         )
 
     def compress_paths(self, raw_paths: list[str], raw_target_directory: str, fmt: str) -> FileOperationResponse:
@@ -383,26 +415,74 @@ class FileService:
             names.append(path.name)
 
         archive = archive_name(target_directory, fmt, names)
-        plan = compress_plan(fmt, archive, names, uuid.uuid4().hex[:12])
-        self._run_archive_plan(plan, target_directory)
+        try:
+            with tempfile.TemporaryDirectory(prefix=".chemssh-pack-", dir=target_directory) as scratch:
+                plan = compress_plan(fmt, archive, names, uuid.uuid4().hex[:12], Path(scratch).name)
+                self._run_archive_plan(plan, target_directory)
+        except OSError as exc:
+            raise AppError("ARCHIVE_FAILED", "无法创建或发布压缩包", 500) from exc
         return FileOperationResponse(path=str(target_directory / archive), message="Archive created")
 
     def extract_archive(self, raw_path: str, raw_target_directory: str | None = None) -> FileOperationResponse:
-        path = self.security.resolve_path(raw_path)
-        if not path.exists():
+        path = self.security.resolve_path(raw_path, follow_final_symlink=False)
+        if not os.path.lexists(path):
             raise AppError("FILE_NOT_FOUND", f"文件不存在：{path}", 404)
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             raise AppError("NOT_A_FILE", f"只能解压文件：{path}", 400)
-
-        plan = extract_plan(path.name, probe_tools(), str(path), uuid.uuid4().hex[:12])
-        if plan is None:
-            raise AppError("ARCHIVE_FORMAT_UNAVAILABLE", f"没有可用的解压工具处理：{path.name}", 400)
-
         target_directory = (
             self._resolve_directory(raw_target_directory) if raw_target_directory else path.parent
         )
-        self._run_archive_plan(plan, target_directory)
+        suffix = extract_suffix(path.name)
+        if suffix is None:
+            raise AppError("ARCHIVE_FORMAT_UNAVAILABLE", f"当前暂不支持安全解压：{path.name}", 400)
+        try:
+            with tempfile.TemporaryDirectory(prefix=".chemssh-extract-", dir=target_directory) as scratch:
+                stage = Path(scratch)
+                contents = stage / "contents"
+                contents.mkdir()
+                safe_extract_archive(path, stage, contents, suffix)
+                self._publish_staged_tree(contents, target_directory)
+        except ArchiveFormatUnavailable as exc:
+            raise AppError("ARCHIVE_FORMAT_UNAVAILABLE", f"没有安全可用的解压工具处理：{path.name}", 400) from exc
+        except ARCHIVE_READ_ERRORS as exc:
+            raise AppError("ARCHIVE_FAILED", f"无法安全解压：{path.name}。原因：{str(exc)[:300]}", 400) from exc
         return FileOperationResponse(path=str(target_directory), message="Archive extracted")
+
+    def _publish_staged_tree(self, source: Path, destination: Path) -> list[Path]:
+        items = sorted(source.iterdir(), key=lambda path: path.name)
+        for item in items:
+            target = destination / item.name
+            if os.path.lexists(target):
+                raise AppError("PATH_EXISTS", f"解压目标已存在：{target}", 409)
+            if item.is_symlink():
+                raise AppError("ARCHIVE_FAILED", f"解压内容包含链接：{item.name}", 400)
+        moved: list[Path] = []
+        try:
+            for item in items:
+                target = destination / item.name
+                try:
+                    rename_exact(item, target)
+                except FileExistsError as exc:
+                    raise AppError("PATH_EXISTS", f"解压目标已存在：{target}", 409) from exc
+                moved.append(target)
+        except Exception as publish_error:
+            rollback_errors: list[tuple[Path, OSError]] = []
+            for target in reversed(moved):
+                try:
+                    rename_exact(target, source / target.name)
+                except OSError as rollback_error:
+                    rollback_errors.append((target, rollback_error))
+            if rollback_errors:
+                details = "; ".join(
+                    f"{target.name}: {error}" for target, error in rollback_errors
+                )
+                raise AppError(
+                    "ARCHIVE_ROLLBACK_FAILED",
+                    f"解压发布失败且回滚不完整；仍留在目标目录的项目：{details[:500]}",
+                    500,
+                ) from publish_error
+            raise
+        return moved
 
     def _resolve_directory(self, raw_path: str) -> Path:
         directory = self.security.resolve_path(raw_path)
@@ -413,32 +493,88 @@ class FileService:
         return directory
 
     def _run_archive_plan(self, plan: ArchivePlan, working_directory: Path) -> None:
+        output: str | None = None
+        for step in plan.steps:
+            self._run_archive_command(step.argv, working_directory)
+            if step.output:
+                output = step.output
+        if output is None or plan.final_name is None:
+            raise AppError("ARCHIVE_FAILED", "压缩计划未生成输出文件", 500)
+        source = working_directory / output
+        if source.is_symlink() or not source.is_file():
+            raise AppError("ARCHIVE_FAILED", "压缩工具未生成普通文件", 500)
+        target = working_directory / plan.final_name
         try:
-            for step in plan.steps:
-                self._run_archive_command(step.argv, working_directory)
-        finally:
-            for leftover in plan.cleanup_paths():
-                (working_directory / leftover).unlink(missing_ok=True)
+            os.link(source, target, follow_symlinks=False)
+        except FileExistsError as exc:
+            raise AppError("PATH_EXISTS", f"归档目标已存在：{target}", 409) from exc
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                raise
+            try:
+                rename_exact(source, target, overwrite=False)
+            except FileExistsError as rename_exc:
+                raise AppError("PATH_EXISTS", f"归档目标已存在：{target}", 409) from rename_exc
+            except OSError as rename_exc:
+                if rename_exc.errno in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EXDEV):
+                    raise AppError(
+                        "ARCHIVE_PUBLISH_UNSUPPORTED",
+                        "目标文件系统不支持安全发布归档，请选择支持硬链接或排他重命名的目录",
+                        500,
+                    ) from rename_exc
+                raise
 
     def _run_archive_command(self, argv: list[str], working_directory: Path) -> None:
+        process: subprocess.Popen[bytes] | None = None
+        stderr_prefix = bytearray()
+        drain_thread: threading.Thread | None = None
+
+        def drain_stderr(stream) -> None:
+            with stream:
+                while chunk := stream.read(8192):
+                    remaining = 4096 - len(stderr_prefix)
+                    if remaining > 0:
+                        stderr_prefix.extend(chunk[:remaining])
+
         try:
-            completed = subprocess.run(
+            deadline = time.monotonic() + ARCHIVE_TIMEOUT_SECONDS
+            process = subprocess.Popen(
                 argv,
                 cwd=str(working_directory),
-                capture_output=True,
-                text=True,
-                timeout=ARCHIVE_TIMEOUT_SECONDS,
-                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                start_new_session=(os.name == "posix"),
             )
+            assert process.stderr is not None
+            drain_thread = threading.Thread(target=drain_stderr, args=(process.stderr,), daemon=True)
+            drain_thread.start()
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+            drain_thread.join(timeout=max(0, deadline - time.monotonic()))
+            if drain_thread.is_alive():
+                raise subprocess.TimeoutExpired(argv, ARCHIVE_TIMEOUT_SECONDS)
         except FileNotFoundError as exc:
             raise AppError("ARCHIVE_TOOL_MISSING", f"找不到命令：{argv[0]}", 400) from exc
         except subprocess.TimeoutExpired as exc:
+            if process is not None:
+                if os.name == "posix":
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    process.kill()
+                process.wait()
+                if drain_thread is not None:
+                    drain_thread.join(timeout=1)
             raise AppError("ARCHIVE_TIMEOUT", f"压缩/解压超时：{argv[0]}", 504) from exc
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout or "").strip()
+        except OSError as exc:
+            raise AppError("ARCHIVE_FAILED", f"无法运行命令：{argv[0]}", 500) from exc
+        if process.returncode != 0:
+            detail = stderr_prefix.decode("utf-8", errors="replace").strip()
             raise AppError(
                 "ARCHIVE_FAILED",
-                f"命令执行失败：{' '.join(argv)}" + (f"。原因：{detail[:500]}" if detail else ""),
+                f"命令执行失败：{argv[0]}" + (f"。原因：{detail[:500]}" if detail else ""),
                 500,
             )
 

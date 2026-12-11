@@ -204,7 +204,10 @@ def test_single_json_has_compressed_length_and_preserves_vary(
 
 @pytest.mark.parametrize(
     "content_type",
-    [b"text/plain; charset=utf-8", b"application/javascript", b"text/event-stream; charset=utf-8"],
+    [
+        b"text/plain; charset=utf-8", b"application/javascript", b"text/event-stream; charset=utf-8",
+        b"application/vnd.chemssh.structure+bin",
+    ],
 )
 @pytest.mark.parametrize("with_length", [False, True])
 @pytest.mark.parametrize(
@@ -276,18 +279,40 @@ def test_empty_sse_sends_headers_immediately_and_finishes_stream() -> None:
     run_response(messages, check_step)
 
 
-def test_many_chunks_reuse_one_compressor_without_one_shot_compression(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("content_type", "chunks_per_flush"),
+    [(b"text/plain", 4), (b"text/event-stream", 1), (b"application/vnd.chemssh.structure+bin", 1)],
+)
+def test_many_chunks_reuse_one_compressor_without_one_shot_compression(
+    monkeypatch: pytest.MonkeyPatch, content_type: bytes, chunks_per_flush: int,
+) -> None:
     compressed_chunks: list[bytes] = []
     created = 0
+    flushed = 0
     delivered = 0
     started = False
     chunk_count = 128
 
-    def make_compressor(*, quality: int) -> brotli.Compressor:
+    class CountingCompressor:
+        def __init__(self, *, quality: int) -> None:
+            self.compressor = brotli.Compressor(quality=quality)
+
+        def process(self, data: bytes) -> bytes:
+            return self.compressor.process(data)
+
+        def flush(self) -> bytes:
+            nonlocal flushed
+            flushed += 1
+            return self.compressor.flush()
+
+        def finish(self) -> bytes:
+            return self.compressor.finish()
+
+    def make_compressor(*, quality: int) -> CountingCompressor:
         nonlocal created
         created += 1
         assert quality == 4
-        return brotli.Compressor(quality=quality)
+        return CountingCompressor(quality=quality)
 
     def fail_compress(*args: object, **kwargs: object) -> bytes:
         raise AssertionError("Streaming responses must not use one-shot compression")
@@ -296,7 +321,7 @@ def test_many_chunks_reuse_one_compressor_without_one_shot_compression(monkeypat
         await send({
             "type": "http.response.start",
             "status": 200,
-            "headers": [(b"content-type", b"text/plain"), (b"content-length", b"8388608")],
+            "headers": [(b"content-type", content_type), (b"content-length", b"8388608")],
         })
         for index in range(chunk_count):
             await send({
@@ -305,6 +330,8 @@ def test_many_chunks_reuse_one_compressor_without_one_shot_compression(monkeypat
                 "more_body": index < chunk_count - 1,
             })
             assert delivered == index + 1
+            # Flush the first chunk, then on schedule; finish does not need a separate flush.
+            assert flushed == 1 + min(index, chunk_count - 2) // chunks_per_flush
 
     async def receive() -> Message:
         raise AssertionError("The middleware must not read the request body")
@@ -319,7 +346,8 @@ def test_many_chunks_reuse_one_compressor_without_one_shot_compression(monkeypat
             assert "content-length" not in headers
             return
         assert started
-        assert message["body"]
+        if delivered % chunks_per_flush == 0 or delivered == chunk_count - 1:
+            assert message["body"]
         compressed_chunks.append(message["body"])
         delivered += 1
         assert message["more_body"] == (delivered < chunk_count)

@@ -95,12 +95,10 @@ class SlurmProvider(SchedulerProvider):
                     _unwrap_slurm_json_value(time_obj.get("used")),
                 )
             ),
-            time_limit=_format_slurm_limit(
-                _first_present(
-                    _unwrap_slurm_json_value(job.get("time_limit")),
-                    job.get("TimeLimit"),
-                    _unwrap_slurm_json_value(time_obj.get("limit")),
-                )
+            time_limit=_first_present(
+                _format_slurm_json_limit(job.get("time_limit")),
+                _format_slurm_limit(job.get("TimeLimit")),
+                _format_slurm_json_limit(time_obj.get("limit")),
             ),
             reason=str(reason),
             workdir=(
@@ -311,11 +309,7 @@ def _format_slurm_elapsed(value: Any) -> str:
 
 
 def _format_slurm_limit(value: Any) -> str:
-    """时间上限归一化：保守透传，不假设数字单位。
-
-    Slurm 各版本/字段对 limit 的单位不统一（秒/分钟/sentinel/已格式化字符串），
-    误判单位会得到荒谬结果，故对数字一律原样 str()，仅剥离空白。
-    """
+    """Preserve formatted limits and values from sources without a known unit."""
     if value is None:
         return ""
     if isinstance(value, bool):
@@ -323,6 +317,28 @@ def _format_slurm_limit(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(int(value))
     return str(value).strip()
+
+
+def _format_slurm_json_limit(value: Any) -> str:
+    """Slurm's JSON time_limit and time.limit fields store minutes."""
+    if isinstance(value, dict):
+        if value.get("infinite") is True:
+            return "UNLIMITED"
+        if value.get("set") is False:
+            return "NOT_SET"
+        if "seconds" in value:
+            return _format_slurm_elapsed(value["seconds"])
+        value = _unwrap_slurm_json_value(value)
+
+    text = _format_slurm_limit(value)
+    if not _DIGITS_RE.fullmatch(text):
+        return text
+    minutes = int(text)
+    if minutes == 0xFFFFFFFF:  # Slurm INFINITE
+        return "UNLIMITED"
+    if minutes == 0xFFFFFFFE:  # Slurm NO_VAL
+        return "NOT_SET"
+    return _seconds_to_d_hhmmss(minutes * 60)
 
 
 def _squeue_command(current_user_only: bool, *args: str) -> list[str]:

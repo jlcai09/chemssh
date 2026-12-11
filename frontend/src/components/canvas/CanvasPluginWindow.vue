@@ -34,9 +34,9 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
-import { API_BASE, apiUrl, getAuthToken } from '../../api/http'
+import { apiUrl, getAuthToken } from '../../api/http'
 import { activatePlugin, listPlugins, type PluginManifest, type PluginPanel } from '../../api/plugins'
-import type { FilePreviewProvider } from '../../api/filePreviewProviders'
+import { validatePluginPreviewProvider, type FilePreviewProvider } from '../../api/filePreviewProviders'
 import { t } from '../../i18n'
 
 const props = defineProps<{
@@ -154,13 +154,18 @@ function sendInit() {
 function handlePluginMessage(event: MessageEvent) {
   if (event.source !== frameRef.value?.contentWindow) return
   if (!isTrustedPluginOrigin(event.origin)) return
-  const data = event.data as { type?: string; provider?: FilePreviewProvider; providerId?: string } | null
-  if (data?.type === 'chemssh:file-manager:register-preview-provider' && data.provider) {
-    if (!registeredProviderIds.value.includes(data.provider.id)) {
-      registeredProviderIds.value = [...registeredProviderIds.value, data.provider.id]
+  const data = event.data && typeof event.data === 'object'
+    ? event.data as { type?: string; version?: number; provider?: FilePreviewProvider; providerId?: string }
+    : null
+  if (data?.version !== 1) return
+  if (data.type === 'chemssh:file-manager:register-preview-provider' && data.provider) {
+    const provider = validatePluginPreviewProvider(data.provider, activePluginId.value, activeApiBase.value)
+    if (!provider) return
+    if (!registeredProviderIds.value.includes(provider.id)) {
+      registeredProviderIds.value = [...registeredProviderIds.value, provider.id]
     }
-    emit('register-provider', data.provider, props.instanceId)
-  } else if (data?.type === 'chemssh:file-manager:unregister-preview-provider' && data.providerId) {
+    emit('register-provider', provider, props.instanceId)
+  } else if (data.type === 'chemssh:file-manager:unregister-preview-provider' && data.providerId) {
     if (!registeredProviderIds.value.includes(data.providerId)) return
     registeredProviderIds.value = registeredProviderIds.value.filter(id => id !== data.providerId)
     emit('unregister-provider', data.providerId, props.instanceId)
@@ -175,10 +180,8 @@ function cleanupRegisteredProviders() {
 }
 
 function isTrustedPluginOrigin(origin: string) {
-  if (origin === window.location.origin) return true
-  if (!API_BASE) return false
   try {
-    return origin === new URL(API_BASE, window.location.href).origin
+    return origin === new URL(activeAssetUrl.value, window.location.href).origin
   } catch {
     return false
   }

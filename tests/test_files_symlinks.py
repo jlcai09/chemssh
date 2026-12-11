@@ -56,6 +56,21 @@ def _make_file_service(root: Path, *, allow_outside_root: bool = False) -> FileS
     return FileService(settings)
 
 
+def test_restricted_listing_hides_external_link_target(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.touch()
+    _make_symlink(outside, workspace / "link")
+
+    item = _make_file_service(workspace).list_dir().items[0]
+    assert item.is_symlink
+    assert item.link_target is None
+
+    item = _make_file_service(workspace, allow_outside_root=True).list_dir().items[0]
+    assert item.link_target == str(outside)
+
+
 def test_delete_symlink_removes_link_only_and_handles_dangling(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()

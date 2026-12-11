@@ -6,15 +6,27 @@
         v-for="tab in previewTabs"
         :key="tab.id"
         class="preview-tab"
-        :class="{ 'is-active': tab.id === activeTabId, 'is-dirty': tab.dirty }"
+        :class="{
+          'is-active': tab.id === activeTabId,
+          'is-dirty': tab.dirty,
+          'is-dragging': draggingTabId === tab.id,
+          'is-reorder-target': reorderTargetTabId === tab.id
+        }"
         role="tab"
         tabindex="0"
+        draggable="true"
         :aria-selected="tab.id === activeTabId"
         :title="tab.path"
         @click="$emit('select-tab', tab.id)"
         @auxclick.middle.prevent="$emit('close-tab', tab.id)"
+        @contextmenu.prevent="openTabContextMenu(tab, $event)"
         @keydown.enter.prevent="$emit('select-tab', tab.id)"
         @keydown.space.prevent="$emit('select-tab', tab.id)"
+        @dragstart="handleTabDragStart(tab.id, $event)"
+        @dragover="handleTabDragOver(tab.id, $event)"
+        @dragleave="handleTabDragLeave(tab.id)"
+        @drop="handleTabDrop(tab.id, $event)"
+        @dragend="handleTabDragEnd"
       >
         <span v-if="tab.dirty" class="preview-tab-dirty-dot" :title="t('preview.statusUnsaved')" />
         <span class="preview-tab-name">{{ tab.name }}</span>
@@ -30,7 +42,13 @@
       </div>
     </div>
 
-    <div class="preview-header" :class="{ 'has-mode-switch': Boolean(structureCandidate && displayPath) }">
+    <div
+      class="preview-header"
+      :class="{
+        'has-mode-switch': Boolean(structureCandidate && displayPath),
+        'has-tabs': previewTabs.length > 0
+      }"
+    >
       <el-segmented
         v-if="structureCandidate && displayPath"
         :model-value="mode"
@@ -41,10 +59,10 @@
       <div class="preview-title" :title="displayPath || displayName">
         <span class="eyebrow">{{ previewTypeLabel }}</span>
         <div class="preview-title-line">
-          <strong>{{ displayName }}</strong>
+          <strong v-if="previewTabs.length === 0 || !parentPathHint">{{ displayName }}</strong>
           <span v-if="parentPathHint" class="preview-parent-hint">{{ parentPathHint }}</span>
         </div>
-        <span v-if="structureError" class="preview-error">{{ structureError }}</span>
+        <span v-if="structureError" class="preview-error" :title="structureError">{{ structureError }}</span>
       </div>
       <div class="preview-actions">
         <el-tooltip v-if="displayPath && showLocateAction" :content="t('preview.locateInFiles')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
@@ -224,13 +242,67 @@
           </div>
         </div>
       </div>
+
+      <div
+        v-if="tabContextMenu.visible && tabContextMenu.tabId"
+        class="file-context-menu"
+        :style="{ left: `${tabContextMenu.x}px`, top: `${tabContextMenu.y}px` }"
+        role="menu"
+        @click.stop
+        @contextmenu.prevent
+      >
+        <button class="context-menu-item" type="button" role="menuitem" @click="duplicateContextTab">
+          <el-icon><CopyDocument /></el-icon>
+          <span>{{ t('tabMenu.duplicate') }}</span>
+          <span />
+        </button>
+        <span class="context-menu-separator" role="separator" />
+        <button class="context-menu-item is-danger" type="button" role="menuitem" @click="closeContextTab">
+          <el-icon><Close /></el-icon>
+          <span>{{ t('tabMenu.close') }}</span>
+          <span />
+        </button>
+        <button
+          class="context-menu-item"
+          type="button"
+          role="menuitem"
+          :disabled="!canCloseRightContextTabs"
+          @click="closeRightContextTabs"
+        >
+          <span />
+          <span>{{ t('tabMenu.closeRight') }}</span>
+          <span />
+        </button>
+        <button
+          class="context-menu-item"
+          type="button"
+          role="menuitem"
+          :disabled="!canCloseOtherContextTabs"
+          @click="closeOtherContextTabs"
+        >
+          <span />
+          <span>{{ t('tabMenu.closeOthers') }}</span>
+          <span />
+        </button>
+        <button
+          class="context-menu-item is-danger"
+          type="button"
+          role="menuitem"
+          :disabled="previewTabs.length === 0"
+          @click="closeAllContextTabs"
+        >
+          <span />
+          <span>{{ t('tabMenu.closeAll') }}</span>
+          <span />
+        </button>
+      </div>
     </Teleport>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h, ref, shallowRef, watch } from 'vue'
-import { Close, EditPen, FolderOpened, FullScreen, Grid, Loading, Refresh, ScaleToOriginal, WarningFilled } from '@element-plus/icons-vue'
+import { computed, defineAsyncComponent, defineComponent, h, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { Close, CopyDocument, EditPen, FolderOpened, FullScreen, Grid, Loading, Refresh, ScaleToOriginal, WarningFilled } from '@element-plus/icons-vue'
 import type { FileReadResponse } from '../api/files'
 import { t } from '../i18n'
 import type { AsePreviewResponse } from '../types/structure'
@@ -276,6 +348,11 @@ const emit = defineEmits<{
   'update:auto-open-settings': [settings: PreviewAutoOpenSettings]
   'select-tab': [tabId: string]
   'close-tab': [tabId: string]
+  'duplicate-tab': [tabId: string]
+  'close-right-tabs': [tabId: string]
+  'close-other-tabs': [tabId: string]
+  'close-all-tabs': []
+  'reorder-tab': [sourceId: string, targetId: string]
   'draft-change': [draft: string, dirty: boolean, editing: boolean]
   'locate-file': [path: string]
   'send-to-canvas': [path: string]
@@ -308,6 +385,121 @@ const shouldTeleportToPopout = ref(false)
 
 const previewTabs = computed(() => props.tabs ?? [])
 let syncingExternalFile = false
+
+const PREVIEW_TAB_DRAG_MIME = 'application/x-chemssh-preview-tab'
+const draggingTabId = ref<string | null>(null)
+const reorderTargetTabId = ref<string | null>(null)
+const tabContextMenu = ref<{ visible: boolean; x: number; y: number; tabId: string | null }>({
+  visible: false,
+  x: 0,
+  y: 0,
+  tabId: null
+})
+
+const contextMenuTabIndex = computed(() =>
+  tabContextMenu.value.tabId
+    ? previewTabs.value.findIndex(item => item.id === tabContextMenu.value.tabId)
+    : -1
+)
+const canCloseRightContextTabs = computed(() =>
+  contextMenuTabIndex.value >= 0 && contextMenuTabIndex.value < previewTabs.value.length - 1
+)
+const canCloseOtherContextTabs = computed(() =>
+  contextMenuTabIndex.value >= 0 && previewTabs.value.length > 1
+)
+
+function openTabContextMenu(tab: PreviewTabItem, event: MouseEvent) {
+  const menuWidth = 196
+  const menuHeight = 224
+  const x = Math.min(Math.max(8, event.clientX), Math.max(8, window.innerWidth - menuWidth - 8))
+  const y = Math.min(Math.max(8, event.clientY), Math.max(8, window.innerHeight - menuHeight - 8))
+  tabContextMenu.value = { visible: true, x, y, tabId: tab.id }
+}
+
+function closeTabContextMenu() {
+  if (!tabContextMenu.value.visible) return
+  tabContextMenu.value = { visible: false, x: 0, y: 0, tabId: null }
+}
+
+function handleTabContextKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') closeTabContextMenu()
+}
+
+function duplicateContextTab() {
+  const tabId = tabContextMenu.value.tabId
+  closeTabContextMenu()
+  if (tabId) emit('duplicate-tab', tabId)
+}
+
+function closeContextTab() {
+  const tabId = tabContextMenu.value.tabId
+  closeTabContextMenu()
+  if (tabId) emit('close-tab', tabId)
+}
+
+function closeRightContextTabs() {
+  const tabId = tabContextMenu.value.tabId
+  closeTabContextMenu()
+  if (tabId) emit('close-right-tabs', tabId)
+}
+
+function closeOtherContextTabs() {
+  const tabId = tabContextMenu.value.tabId
+  closeTabContextMenu()
+  if (tabId) emit('close-other-tabs', tabId)
+}
+
+function closeAllContextTabs() {
+  closeTabContextMenu()
+  emit('close-all-tabs')
+}
+
+function handleTabDragStart(tabId: string, event: DragEvent) {
+  if (!event.dataTransfer) return
+  draggingTabId.value = tabId
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData(PREVIEW_TAB_DRAG_MIME, tabId)
+}
+
+function handleTabDragOver(targetTabId: string, event: DragEvent) {
+  const types = Array.from(event.dataTransfer?.types ?? [])
+  if (!types.includes(PREVIEW_TAB_DRAG_MIME) || draggingTabId.value === targetTabId) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  reorderTargetTabId.value = targetTabId
+}
+
+function handleTabDragLeave(targetTabId: string) {
+  if (reorderTargetTabId.value === targetTabId) reorderTargetTabId.value = null
+}
+
+function handleTabDrop(targetTabId: string, event: DragEvent) {
+  if (reorderTargetTabId.value === targetTabId) reorderTargetTabId.value = null
+  const sourceTabId = event.dataTransfer?.getData(PREVIEW_TAB_DRAG_MIME)
+  if (!sourceTabId) return
+  draggingTabId.value = null
+  event.preventDefault()
+  event.stopPropagation()
+  if (sourceTabId !== targetTabId) {
+    emit('reorder-tab', sourceTabId, targetTabId)
+  }
+}
+
+function handleTabDragEnd() {
+  draggingTabId.value = null
+  reorderTargetTabId.value = null
+}
+
+onMounted(() => {
+  window.addEventListener('click', closeTabContextMenu)
+  window.addEventListener('keydown', handleTabContextKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('click', closeTabContextMenu)
+  window.removeEventListener('keydown', handleTabContextKeydown)
+})
 
 watch(
   () => [props.file, props.initialDraft, props.initialEditing] as const,

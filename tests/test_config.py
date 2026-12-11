@@ -49,6 +49,17 @@ def test_server_idle_shutdown_is_validated() -> None:
         Settings(server={"idle_shutdown_seconds": -1})
 
 
+@pytest.mark.parametrize(
+    ("override", "configured", "expected"), [("", True, True), ("   ", True, True), ("0", True, False), ("true", False, True)]
+)
+def test_debug_environment_override(tmp_path: Path, monkeypatch, override: str, configured: bool, expected: bool) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(f"server:\n  debug: {str(configured).lower()}\n", encoding="utf-8")
+    monkeypatch.setenv("CHEMSSH_DEBUG", override)
+
+    assert load_settings(config).server.debug is expected
+
+
 def test_brotli_defaults() -> None:
     settings = Settings()
 

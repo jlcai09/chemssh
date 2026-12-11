@@ -102,6 +102,7 @@ class ArchiveTools(BaseModel):
     unzip: bool = False
     seven_zip: bool = False
     formats: list[str] = []
+    extract_suffixes: list[str] = []
 
 
 class CompressRequest(BaseModel):

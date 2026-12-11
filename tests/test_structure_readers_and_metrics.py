@@ -652,13 +652,30 @@ def test_qdelta16_overflow_falls_back_without_encoding_headers(client, tmp_path,
     np.testing.assert_array_equal(_stream_positions(header, body), positions.astype("<f4"))
 
 
-def test_binary_stream_resume_and_out_of_range(client, tmp_path):
+def _stream_records(endpoint: str, response) -> list[tuple[int, bytes]]:
+    if endpoint == "frames.bin-stream":
+        return _cws_records(response.content)
+    records = []
+    for block in response.text.strip().split("\n\n"):
+        event, data = block.splitlines()
+        data = data.removeprefix("data: ")
+        if event == "event: chunk":
+            records.append((1, base64.b64decode(data)))
+        elif event == "event: done":
+            records.append((2, data.encode("utf-8")))
+        else:
+            pytest.fail(block)
+    return records
+
+
+@pytest.mark.parametrize("endpoint", ["frames.bin-stream", "frames.stream"])
+def test_stream_resume_and_out_of_range(client, tmp_path, endpoint):
     path = _store_stream_frames(tmp_path, "traj", np.array([[[i, 0, 0], [i, 0, 1]] for i in range(6)]))
     for start, stride, expected in [(3, 1, [3, 4, 5]), (6, 1, []), (20, 3, [])]:
-        response = _get(client, "frames.bin-stream", path, chunk=2, start=start, stride=stride)
+        response = _get(client, endpoint, path, chunk=2, start=start, stride=stride)
         assert response.headers["x-chemssh-stream-codec"] == "raw"
         assert response.headers["x-chemssh-stream-stride"] == str(stride)
-        records = _cws_records(response.content)
+        records = _stream_records(endpoint, response)
         seen = []
         for kind, payload in records[:-1]:
             assert kind == 1
@@ -670,13 +687,14 @@ def test_binary_stream_resume_and_out_of_range(client, tmp_path):
         assert records[-1][0] == 2 and json.loads(records[-1][1]) == {"n_frames": 6}
 
     for params in ({"start": -1}, {"stride": 0}, {"stride": 10001}, {"codec": "invalid"}):
-        response = client.get(f"{ASE_API}/frames.bin-stream", params={"path": str(path), **params})
+        response = client.get(f"{ASE_API}/{endpoint}", params={"path": str(path), **params})
         assert response.status_code == 422
 
 
+@pytest.mark.parametrize("endpoint", ["frames.bin-stream", "frames.stream"])
 @pytest.mark.parametrize("kind", ["traj", "ftraj", "db"])
 @pytest.mark.parametrize("stride, expected", [(3, [1, 4, 7, 9]), (4, [1, 5, 9]), (10000, [1, 9])])
-def test_binary_sparse_stream_includes_final_frame_once(client, tmp_path, monkeypatch, kind, stride, expected):
+def test_sparse_stream_includes_final_frame_once(client, tmp_path, monkeypatch, endpoint, kind, stride, expected):
     from backend.app.services.structure_readers import FlashtrajHandle, SqliteDbHandle, UlmTrajectoryHandle
 
     frames = np.array([[[i, 0, 0], [i, 0, 1]] for i in range(10)])
@@ -697,10 +715,11 @@ def test_binary_sparse_stream_includes_final_frame_once(client, tmp_path, monkey
         return original(handle, selection)
 
     monkeypatch.setattr(reader, method, traced)
-    response = _get(client, "frames.bin-stream", path, start=1, stride=stride, chunk=2, codec="qdelta16")
+    response = _get(client, endpoint, path, start=1, stride=stride, chunk=2, codec="qdelta16")
     assert trace == expected
+    assert response.headers["x-chemssh-stream-codec"] == "qdelta16"
     assert response.headers["x-chemssh-stream-stride"] == str(stride)
-    records = _cws_records(response.content)
+    records = _stream_records(endpoint, response)
     assert records[-1][0] == 2, records[-1]
     seen = []
     for record_type, payload in records[:-1]:
@@ -722,6 +741,8 @@ def test_binary_sparse_stream_includes_final_frame_once(client, tmp_path, monkey
         else:
             if len(indices) == 1:
                 assert "positions_encoding" not in header
+            else:
+                assert header["positions_encoding"] == "qdelta16-split-v1"
             coords = coords[:, 0]
         np.testing.assert_allclose(coords[:, 0], indices, rtol=0, atol=0.001)
     assert seen == expected

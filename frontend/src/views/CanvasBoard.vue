@@ -317,6 +317,7 @@ const launcherBridgeCapabilities = ref<LauncherBridgeCapabilities | null>(null)
 const previewProviders = ref<FilePreviewProvider[]>([])
 const previewProviderRegistrations = ref<Record<string, Record<string, FilePreviewProvider>>>({})
 let saveTimer: number | undefined
+let pendingBoardSave: { signature: string; promise: Promise<void> } | undefined
 let heartbeatTimer: number | undefined
 let hydrated = false
 let mounted = false
@@ -429,6 +430,7 @@ async function initializeCanvasBoard() {
   if (!mounted || hydrated || !systemInfo.value) return
   configureClientPreferencesScope(createWorkspaceScope(systemInfo.value))
   await hydrate()
+  if (!mounted) return
   void loadLauncherBridge()
   void heartbeatClientCache().catch(() => undefined)
   heartbeatTimer = window.setInterval(() => {
@@ -463,10 +465,11 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  mounted = false
   window.removeEventListener('pointerdown', handleGlobalPointerDown, true)
   window.removeEventListener('pointerup', handleGlobalPointerUp, true)
   window.removeEventListener('pointercancel', handleGlobalPointerUp, true)
-  if (saveTimer) window.clearTimeout(saveTimer)
+  void persistBoardState()
   if (heartbeatTimer) window.clearInterval(heartbeatTimer)
 })
 
@@ -486,6 +489,7 @@ async function hydrate() {
 
   try {
     const cache = await loadClientCache()
+    if (!mounted) return
     boardState.value = normalizeBoardState(cache.boards)
     setClientPreferencesState(cache.preferences)
     defaultTailLines.value = getClientPreferences().logs?.tailLines ?? 20
@@ -493,12 +497,14 @@ async function hydrate() {
     saveLocalBoards()
     saveStatus.value = 'saved'
   } catch {
-    boardState.value = normalizeBoardState(boardState.value)
+    if (mounted) boardState.value = normalizeBoardState(boardState.value)
   } finally {
-    hydrated = true
-    refreshFavorites()
-    if (props.openRequest && props.openRequest.id !== handledOpenRequestId) {
-      applyOpenRequest(props.openRequest)
+    if (mounted) {
+      hydrated = true
+      refreshFavorites()
+      if (props.openRequest && props.openRequest.id !== handledOpenRequestId) {
+        applyOpenRequest(props.openRequest)
+      }
     }
   }
 }
@@ -1176,9 +1182,8 @@ function boardPersistenceSignature(state: CanvasBoardState): string {
 
 function markDirty() {
   const signature = boardPersistenceSignature(boardState.value)
-  if (signature === lastSavedSignature) return
+  if (signature === (pendingBoardSave?.signature ?? lastSavedSignature)) return
   saveStatus.value = 'dirty'
-  if (saveTimer) window.clearTimeout(saveTimer)
   schedulePersistBoardState(1200)
 }
 
@@ -1196,32 +1201,52 @@ function schedulePersistBoardState(delayMs: number) {
 async function persistBoardState() {
   if (!hydrated) return
   if (saveTimer) window.clearTimeout(saveTimer)
+  saveTimer = undefined
   const signature = boardPersistenceSignature(boardState.value)
-  if (signature === lastSavedSignature) {
-    saveStatus.value = 'saved'
+  if (signature === (pendingBoardSave?.signature ?? lastSavedSignature)) {
+    saveStatus.value = pendingBoardSave ? 'saving' : 'saved'
     return
   }
+
+  const serializedState = JSON.stringify(boardState.value)
+  const snapshot = JSON.parse(serializedState) as CanvasBoardState
+  saveLocalBoards(serializedState)
   saveStatus.value = 'saving'
+  const previousSave = pendingBoardSave
+  const promise = previousSave
+    ? previousSave.promise.catch(() => undefined).then(() => writeBoardState(snapshot))
+    : writeBoardState(snapshot)
+  const save = { signature, promise }
+  pendingBoardSave = save
   try {
-    saveLocalBoards()
-    await saveCanvasBoards(boardState.value)
-    if (boardState.value.activeBoardId) {
-      await saveClientPreferencesPatch(
-        { version: 1, canvas: { lastBoardId: boardState.value.activeBoardId } },
-        { immediate: true }
-      )
-    }
+    await promise
     lastSavedSignature = signature
-    saveStatus.value = 'saved'
+    if (pendingBoardSave === save) {
+      saveStatus.value = saveTimer === undefined ? 'saved' : 'dirty'
+    }
   } catch (error) {
-    saveStatus.value = 'error'
-    ElMessage.error(error instanceof Error ? error.message : t('message.saveFailed'))
+    if (pendingBoardSave === save) {
+      saveStatus.value = saveTimer === undefined ? 'error' : 'dirty'
+      if (mounted) ElMessage.error(error instanceof Error ? error.message : t('message.saveFailed'))
+    }
+  } finally {
+    if (pendingBoardSave === save) pendingBoardSave = undefined
   }
 }
 
-function saveLocalBoards() {
+async function writeBoardState(snapshot: CanvasBoardState) {
+  await saveCanvasBoards(snapshot)
+  if (snapshot.activeBoardId) {
+    await saveClientPreferencesPatch(
+      { version: 1, canvas: { lastBoardId: snapshot.activeBoardId } },
+      { immediate: true }
+    )
+  }
+}
+
+function saveLocalBoards(serializedState = JSON.stringify(boardState.value)) {
   try {
-    window.localStorage.setItem(scopedLocalStorageKey(LOCAL_BOARDS_KEY), JSON.stringify(boardState.value))
+    window.localStorage.setItem(scopedLocalStorageKey(LOCAL_BOARDS_KEY), serializedState)
   } catch {
     // Server cache remains the source of truth when local storage is unavailable.
   }

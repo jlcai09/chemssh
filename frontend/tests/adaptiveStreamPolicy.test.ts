@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import {
-  AdaptiveStreamPolicy, COMPRESSED_MIN_BYTES_PER_SEC, RAW_MIN_BYTES_PER_SEC
+  AdaptiveStreamPolicy, COMPRESSED_MIN_BYTES_PER_SEC, RAW_MIN_BYTES_PER_SEC, SAMPLE_MAX_AGE_MS
 } from '../src/viewer/adaptiveStreamPolicy.ts'
 
 const MiB = 1024 * 1024
@@ -38,6 +38,17 @@ test('computes a skeleton stride without thinning short trajectories', () => {
   assert.equal(policy.computeSkeletonStride(257), 2)
   assert.equal(policy.computeSkeletonStride(10000), 40)
   assert.equal(policy.computeSkeletonStride(13, 4), 4)
+})
+
+test('reprobes raw after inactivity and replaces stale samples', () => {
+  let now = 0
+  const policy = new AdaptiveStreamPolicy(() => now)
+  assert.equal(policy.recordSample(MiB, 1000), 'weak')
+  now = SAMPLE_MAX_AGE_MS - 1
+  assert.equal(policy.preferredTier(), 'weak')
+  now += 1
+  assert.equal(policy.preferredTier(), 'raw')
+  assert.equal(policy.recordSample(100 * MiB, 1000), 'raw')
 })
 
 function loadStructureApi(http: Record<string, unknown> = {}) {

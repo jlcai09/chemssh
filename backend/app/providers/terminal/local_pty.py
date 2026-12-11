@@ -14,12 +14,17 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from backend.app.providers.terminal.base import TerminalProvider
 from backend.app.providers.terminal.launcher_proxy import PROXY_ENV_KEYS
+
+TRANSFER_TIMEOUT_SECONDS = 900
+PTY_WRITE_TIMEOUT_SECONDS = 2
 
 
 class LocalPtyTerminalProvider(TerminalProvider):
@@ -35,6 +40,12 @@ class LocalPtyTerminalProvider(TerminalProvider):
         self._pipe_encoding = locale.getpreferredencoding(False) or "utf-8"
         self._pty_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._transfer_shim_dir: Path | None = None
+        self._pty_lock = threading.Lock()
+        self._pipe_input_lock = threading.Lock()
+        self._blocking_write_lock = threading.Lock()
+        self._mailbox_lock = threading.Lock()
+        self._queued_cwd_id: int | None = None
+        self._closed = False
         self.vim_compatibility = True
         self.launcher_proxy_env: dict[str, str] = {}
 
@@ -60,6 +71,9 @@ class LocalPtyTerminalProvider(TerminalProvider):
             # cwd marker after profiles have had a chance to reset PROMPT_COMMAND.
             init_path = self._chemssh_cwd_init_path()
             spawn_args = [self._shell, "--rcfile", str(init_path), "-i"]
+        elif Path(self._shell).name.lower() == "fish":
+            # Use fish's prompt event rather than replacing the user's prompt.
+            spawn_args += ["--init-command", _CHEMSSH_FISH_PROMPT_HOOK]
 
         self._pty_decoder.reset()
         self._pty = PtyProcessUnicode.spawn(
@@ -68,11 +82,16 @@ class LocalPtyTerminalProvider(TerminalProvider):
             dimensions=(rows, cols),
             env=self._terminal_env(),
         )
+        if self._pty is not None and hasattr(self._pty, "fd"):
+            os.set_blocking(self._pty.fd, False)
 
     def _chemssh_cwd_init_path(self) -> Path:
         shim_dir = self._ensure_transfer_shims()
         init_path = shim_dir / "chemssh-cwd-init.sh"
         if not init_path.exists():
+            module = _build_bash_cwd_hook()
+            if module is not None:
+                (shim_dir / "bash-cwd-hook.so").write_bytes(module)
             init_path.write_text(self._cwd_init_script(), encoding="utf-8", newline="\n")
         return init_path
 
@@ -88,32 +107,129 @@ class LocalPtyTerminalProvider(TerminalProvider):
 
     def write(self, data: str) -> None:
         if self._pty is not None:
-            self._pty.write(data)
+            self._write_pty(data)
             return
 
-        if self._winpty is not None:
-            self._winpty.write(data)
+        winpty = self._winpty
+        if winpty is not None:
+            self._write_blocking(lambda: winpty.write(data), PTY_WRITE_TIMEOUT_SECONDS)
             return
 
-        if self._process is None or self._process.stdin is None:
-            return
-        self._write_subprocess_input(data)
+        deadline = time.monotonic() + PTY_WRITE_TIMEOUT_SECONDS
+        if not self._pipe_input_lock.acquire(timeout=PTY_WRITE_TIMEOUT_SECONDS):
+            raise TimeoutError("Terminal input timed out")
+        try:
+            self._write_subprocess_input(data, deadline)
+        finally:
+            self._pipe_input_lock.release()
 
     def write_control(self, data: str) -> None:
         if self._pty is not None:
-            self._pty.write(data)
+            self._write_pty(data)
             return
 
-        if self._winpty is not None:
-            self._winpty.write(data)
+        winpty = self._winpty
+        if winpty is not None:
+            self._write_blocking(lambda: winpty.write(data), PTY_WRITE_TIMEOUT_SECONDS)
             return
 
-        if self._process is None or self._process.stdin is None:
-            return
-        self._line_buffer = ""
-        self._in_escape_sequence = False
-        self._process.stdin.write(data.encode(self._pipe_encoding, errors="replace"))
-        self._process.stdin.flush()
+        deadline = time.monotonic() + PTY_WRITE_TIMEOUT_SECONDS
+        if not self._pipe_input_lock.acquire(timeout=PTY_WRITE_TIMEOUT_SECONDS):
+            raise TimeoutError("Terminal input timed out")
+        try:
+            self._line_buffer = ""
+            self._in_escape_sequence = False
+            self._write_subprocess_bytes(data, deadline)
+        finally:
+            self._pipe_input_lock.release()
+
+    def _write_blocking(self, write: Callable[[], Any], timeout: float) -> None:
+        # Windows pipe and WinPTY writes can block inside native code. Allow
+        # at most one in-flight write, even after the caller stops waiting.
+        if timeout <= 0 or not self._blocking_write_lock.acquire(blocking=False):
+            raise TimeoutError("Terminal input timed out")
+
+        result: Future[Any] = Future()
+
+        def run() -> None:
+            try:
+                value = write()
+            except BaseException as exc:
+                self._blocking_write_lock.release()
+                result.set_exception(exc)
+            else:
+                self._blocking_write_lock.release()
+                result.set_result(value)
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except BaseException:
+            self._blocking_write_lock.release()
+            raise
+        try:
+            result.result(timeout=timeout)
+        except FutureTimeoutError as exc:
+            raise TimeoutError("Terminal input timed out") from exc
+
+    def _write_pty(self, data: str) -> None:
+        with self._pty_lock:
+            if self._pty is None:
+                return
+            fd = os.dup(self._pty.fd)
+        try:
+            deadline = time.monotonic() + PTY_WRITE_TIMEOUT_SECONDS
+            pending = memoryview(data.encode("utf-8", errors="replace"))
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                    raise TimeoutError("Terminal input timed out")
+                try:
+                    pending = pending[os.write(fd, pending):]
+                except BlockingIOError:
+                    continue
+        finally:
+            os.close(fd)
+
+    def queue_cwd(self, path: str, request_id: int) -> bool:
+        """Atomically publish a cwd request for a supported shell prompt hook."""
+        with self._mailbox_lock:
+            if self._closed or self._pty is None or not (_shell_is_bash(self._shell) or Path(self._shell).name.lower() == "fish"):
+                return False
+            return self._publish_cwd(path, request_id)
+
+    def _publish_cwd(self, path: str, request_id: int) -> bool:
+        shim_dir = self._transfer_shim_dir
+        if shim_dir is None:
+            return False
+        pending_path = shim_dir / "pending-cwd"
+        fd, temporary_path = tempfile.mkstemp(prefix=".pending-cwd-", dir=shim_dir)
+        try:
+            with os.fdopen(fd, "wb") as request:
+                request.write(f"{request_id}\n".encode("ascii") + os.fsencode(path) + b"\0")
+            os.replace(temporary_path, pending_path)
+        except BaseException:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+            raise
+        self._queued_cwd_id = request_id
+        return True
+
+    def cancel_cwd(self, request_id: int) -> bool:
+        with self._mailbox_lock:
+            if self._transfer_shim_dir is None or self._queued_cwd_id != request_id:
+                return False
+            self._queued_cwd_id = None
+            pending_path = self._transfer_shim_dir / "pending-cwd"
+            claimed_paths = tuple(self._transfer_shim_dir.glob(f"pending-cwd.*"))
+            try:
+                pending_path.unlink()
+            except FileNotFoundError:
+                # A shell hook may have atomically claimed the request. In that case
+                # cancellation cannot promise that the queued cwd will not apply.
+                return False
+            return not claimed_paths
 
     def read(self, size: int = 4096) -> str:
         if self._pty is not None:
@@ -123,25 +239,30 @@ class LocalPtyTerminalProvider(TerminalProvider):
         return self._read_subprocess()
 
     def resize(self, rows: int, cols: int) -> None:
-        if self._pty is not None and self.is_alive():
-            self._pty.setwinsize(rows, cols)
-        elif self._winpty is not None and self.is_alive():
-            self._winpty.setwinsize(rows, cols)
+        with self._pty_lock:
+            if self._pty is not None and self._pty.isalive():
+                self._pty.setwinsize(rows, cols)
+            elif self._winpty is not None and self._winpty.isalive():
+                self._winpty.setwinsize(rows, cols)
 
     def terminate(self) -> None:
-        if self._pty is not None:
+        with self._mailbox_lock:
+            self._closed = True
+            self._queued_cwd_id = None
+        with self._pty_lock:
+            pty, self._pty = self._pty, None
+            winpty, self._winpty = self._winpty, None
+        if pty is not None:
             try:
-                self._pty.terminate(force=True)
+                pty.close(force=True)
             except Exception:
                 pass
-            self._pty = None
 
-        if self._winpty is not None:
+        if winpty is not None:
             try:
-                self._winpty.terminate(force=True)
+                winpty.terminate(force=True)
             except Exception:
                 pass
-            self._winpty = None
 
         if self._process is not None:
             if self._process.poll() is None:
@@ -150,6 +271,7 @@ class LocalPtyTerminalProvider(TerminalProvider):
                     self._process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     self._process.kill()
+                    self._process.wait()
             for pipe in (self._process.stdin, self._process.stdout, self._process.stderr):
                 if pipe is not None and not pipe.closed:
                     try:
@@ -163,12 +285,14 @@ class LocalPtyTerminalProvider(TerminalProvider):
             self._transfer_shim_dir = None
 
     def is_alive(self) -> bool:
-        if self._pty is not None:
-            return bool(self._pty.isalive())
-        if self._winpty is not None:
-            return bool(self._winpty.isalive())
-        if self._process is not None:
-            return self._process.poll() is None
+        with self._pty_lock:
+            if self._pty is not None:
+                return bool(self._pty.isalive())
+            if self._winpty is not None:
+                return bool(self._winpty.isalive())
+            process = self._process
+        if process is not None:
+            return process.poll() is None
         return False
 
     def exit_code(self) -> int | None:
@@ -184,18 +308,6 @@ class LocalPtyTerminalProvider(TerminalProvider):
         if self._process is not None:
             return self._process.poll()
         return None
-
-    def build_cd_command(self, path: str) -> str:
-        if not _is_windows():
-            return super().build_cd_command(path)
-
-        shell_name = Path(self._shell).name.lower()
-        if "powershell" in shell_name or shell_name.startswith("pwsh"):
-            quoted = "'" + path.replace("'", "''") + "'"
-            return f"Set-Location -LiteralPath {quoted}\r\n"
-
-        quoted = path.replace('"', '""')
-        return f'cd /d "{quoted}"\r\n'
 
     def resolve_transfer_ack_path(self, raw_path: str) -> Path | None:
         if self._transfer_shim_dir is None:
@@ -229,6 +341,7 @@ class LocalPtyTerminalProvider(TerminalProvider):
         env["PATH"] = os.pathsep.join(path_parts)
         env["CHEMSSH_TRANSFER_SHIM"] = "1"
         env["CHEMSSH_TRANSFER_SHIM_DIR"] = str(shim_dir)
+        env["CHEMSSH_PENDING_CWD_FILE"] = str(shim_dir / "pending-cwd")
         transfer_executable = _transfer_bundle_executable()
         if transfer_executable is not None:
             env["CHEMSSH_TRANSFER_EXECUTABLE"] = transfer_executable
@@ -244,10 +357,6 @@ class LocalPtyTerminalProvider(TerminalProvider):
         shell_name = Path(self._shell).name.lower()
         if _is_windows() and "powershell" not in shell_name and not shell_name.startswith("pwsh"):
             env["PROMPT"] = f"$E]633;P;Cwd=$P$E\\{env.get('PROMPT', '$P$G')}"
-        elif "bash" in shell_name:
-            cwd_marker = r'printf "\033]633;P;Cwd=%s\007" "$PWD"'
-            existing = env.get("PROMPT_COMMAND", "")
-            env["PROMPT_COMMAND"] = f"{cwd_marker}; {existing}" if existing else cwd_marker
         # Terminal proxy state comes only from the launcher bridge file. The
         # service may itself carry proxy variables (the launcher exports them for
         # its start command), and after a session stops they point at a closed
@@ -309,21 +418,22 @@ class LocalPtyTerminalProvider(TerminalProvider):
         ]
 
     def _read_pty(self, size: int) -> str:
-        if self._pty is None:
-            return ""
-
-        alive = self.is_alive()
+        with self._pty_lock:
+            if self._pty is None:
+                return ""
+            alive = self._pty.isalive()
+            fd = os.dup(self._pty.fd)
         try:
-            ready, _, _ = select.select([self._pty.fd], [], [], 0.1 if alive else 0.0)
+            ready, _, _ = select.select([fd], [], [], 0.1 if alive else 0.0)
+            if not ready:
+                return "" if alive else self._pty_decoder.decode(b"", final=True)
+            data = os.read(fd, size)
+        except BlockingIOError:
+            return ""
         except (OSError, ValueError):
             return self._pty_decoder.decode(b"", final=True)
-        if not ready:
-            return "" if alive else self._pty_decoder.decode(b"", final=True)
-
-        try:
-            data = os.read(self._pty.fd, size)
-        except OSError:
-            return self._pty_decoder.decode(b"", final=True)
+        finally:
+            os.close(fd)
         if not data:
             return self._pty_decoder.decode(b"", final=True)
         return self._pty_decoder.decode(data)
@@ -363,7 +473,7 @@ class LocalPtyTerminalProvider(TerminalProvider):
         self._reader_thread = threading.Thread(target=self._pump_subprocess_output, daemon=True)
         self._reader_thread.start()
 
-    def _write_subprocess_input(self, data: str) -> None:
+    def _write_subprocess_input(self, data: str, deadline: float) -> None:
         if self._process is None or self._process.stdin is None:
             return
 
@@ -383,8 +493,7 @@ class LocalPtyTerminalProvider(TerminalProvider):
                 command = self._line_buffer + "\n"
                 self._line_buffer = ""
                 self._echo_subprocess_input("\r\n")
-                self._process.stdin.write(command.encode(self._pipe_encoding, errors="replace"))
-                self._process.stdin.flush()
+                self._write_subprocess_bytes(command, deadline)
                 continue
 
             if char == "\x03":
@@ -398,6 +507,19 @@ class LocalPtyTerminalProvider(TerminalProvider):
 
             self._line_buffer += char
             self._echo_subprocess_input(char)
+
+    def _write_subprocess_bytes(self, data: str, deadline: float) -> None:
+        process = self._process
+        if process is None or process.stdin is None:
+            return
+        stdin = process.stdin
+        payload = data.encode(self._pipe_encoding, errors="replace")
+
+        def write() -> None:
+            if stdin.write(payload) != len(payload):
+                raise TimeoutError("Terminal input was only partially written")
+
+        self._write_blocking(write, deadline - time.monotonic())
 
     def _echo_subprocess_input(self, data: str) -> None:
         if self._output_queue is not None:
@@ -431,6 +553,45 @@ class LocalPtyTerminalProvider(TerminalProvider):
         return "".join(chunks)
 
 
+@lru_cache(maxsize=1)
+def _build_bash_cwd_hook() -> bytes | None:
+    # Optional: without a compiler or compatible Bash, PROMPT_COMMAND still
+    # handles the request at the next main prompt.
+    bash = shutil.which("bash")
+    if sys.platform != "linux" or bash is None:
+        return None
+    try:
+        bash_info = subprocess.run(
+            [bash, "--noprofile", "--norc", "-c",
+             'printf "%s.%s" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=2, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if bash_info.stdout != "5.2":
+        return None
+    compiler = shutil.which("cc")
+    if not compiler:
+        return None
+    source = Path(__file__).with_name("bash_cwd_hook.c")
+    try:
+        with tempfile.TemporaryDirectory(prefix="chemssh-bash-hook-") as directory:
+            module = Path(directory) / "bash-cwd-hook.so"
+            subprocess.run(
+                [compiler, "-std=c11", "-shared", "-fPIC", "-Wl,-z,now,-z,nodelete",
+                 "-o", str(module), str(source)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=True,
+            )
+            return module.read_bytes()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 _CHEMSSH_CWD_INIT_SH = r'''# chemssh-cwd-init.sh: keep bidirectional cwd sync alive after login profiles run.
 
 # Bash only reads --rcfile for interactive non-login shells. ChemSSH uses this
@@ -455,22 +616,43 @@ if [[ -z "${CHEMSSH_BASH_LOGIN_INIT_DONE:-}" ]]; then
     fi
 fi
 
-# Install the bidirectional cwd marker. Idempotent: if the marker is already
-# chained into PROMPT_COMMAND (e.g. by the env injection in _terminal_env()),
-# leave the existing wiring untouched so user prompt hooks still run.
-_chemssh_marker='printf "\033]633;P;Cwd=%s\007" "$PWD"'
-case "${PROMPT_COMMAND:-}" in
-    *"]633;P;Cwd="*)
-        ;;  # already chained; do not double-insert
-    *)
-        if [[ -n "${PROMPT_COMMAND:-}" ]]; then
-            PROMPT_COMMAND="${_chemssh_marker}; ${PROMPT_COMMAND}"
-        else
-            PROMPT_COMMAND="${_chemssh_marker}"
+# An empty Readline prompt can apply a request without waiting for Enter.
+# If the optional native hook cannot load, use PROMPT_COMMAND below.
+if [[ ${BASH_VERSINFO[0]} == 5 && ${BASH_VERSINFO[1]} == 2 &&
+      -r "${CHEMSSH_TRANSFER_SHIM_DIR:-}/bash-cwd-hook.so" ]]; then
+    if builtin enable -f "${CHEMSSH_TRANSFER_SHIM_DIR}/bash-cwd-hook.so" chemssh_cwd_hook 2>/dev/null; then
+        builtin chemssh_cwd_hook "$CHEMSSH_PENDING_CWD_FILE" 2>/dev/null
+    fi
+fi
+
+# Also apply queued changes between commands. Claiming by rename leaves a
+# newly published request untouched.
+__chemssh_apply_pending_cwd() {
+    local pending_file="${CHEMSSH_PENDING_CWD_FILE:-}"
+    local claimed_file="${pending_file}.$$"
+    local request_id target result=failed
+    [[ -n "${pending_file}" && -f "${pending_file}" ]] || return 0
+    command mv -- "${pending_file}" "${claimed_file}" 2>/dev/null || return 0
+    if { IFS= builtin read -r request_id && IFS= builtin read -r -d '' target; } < "${claimed_file}"; then
+        if builtin cd -P -- "${target}" 2>/dev/null; then
+            result=applied
         fi
-        ;;
-esac
-unset _chemssh_marker
+        builtin printf '\033]777;chemssh-cwd-sync;%s;%s;%s\007' "${request_id}" "${result}" "$PWD"
+    fi
+    command rm -f -- "${claimed_file}"
+    return 0
+}
+
+# Run after user prompt hooks (including array entries), so their exit-status
+# logic is untouched. Report the command's cwd before applying the queued cd.
+_chemssh_marker='printf "\033]633;P;Cwd=%s\007" "$PWD"'
+_chemssh_sync='__chemssh_apply_pending_cwd'
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == 'declare -a '* && ${BASH_VERSINFO[0]} -ge 5 ]]; then
+    PROMPT_COMMAND+=("${_chemssh_marker}" "${_chemssh_sync}")
+else
+    PROMPT_COMMAND="${PROMPT_COMMAND:+${PROMPT_COMMAND}"$'\n'"}${_chemssh_marker}; ${_chemssh_sync}"
+fi
+unset _chemssh_marker _chemssh_sync
 
 # Login profiles and conda/module hooks often rebuild PATH from scratch, which
 # pushes the transfer shim behind user-installed lrzsz binaries (e.g. a
@@ -484,6 +666,30 @@ if [[ -n "${CHEMSSH_TRANSFER_SHIM_DIR:-}" && -d "${CHEMSSH_TRANSFER_SHIM_DIR}" ]
     export PATH
     hash -r 2>/dev/null || true
 fi
+'''
+
+_CHEMSSH_FISH_PROMPT_HOOK = r'''
+function __chemssh_sync_and_report_cwd --on-event fish_prompt
+    builtin printf '\033]633;P;Cwd=%s\007' "$PWD"
+    set -l pending_file "$CHEMSSH_PENDING_CWD_FILE"
+    set -l claimed_file "$pending_file.$fish_pid"
+    if test -n "$pending_file"; and test -f "$pending_file"
+        if command mv -- "$pending_file" "$claimed_file" 2>/dev/null
+            begin
+                set -l request_id
+                set -l target
+                if builtin read -l -d '' request_id; and builtin read -lz -d '' target
+                    set -l result failed
+                    if builtin cd -- "$target" 2>/dev/null
+                        set result applied
+                    end
+                    builtin printf '\033]777;chemssh-cwd-sync;%s;%s;%s\007' "$request_id" "$result" "$PWD"
+                end
+            end < "$claimed_file"
+            command rm -f -- "$claimed_file"
+        end
+    end
+end
 '''
 
 
@@ -514,7 +720,7 @@ def main() -> int:
     encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
     sys.stdout.write(f"\033]777;chemssh-transfer;{encoded}\007")
     sys.stdout.flush()
-    deadline = time.monotonic() + 86400
+    deadline = time.monotonic() + __TRANSFER_TIMEOUT__
     while time.monotonic() < deadline:
         if ack_path.exists():
             try:
@@ -532,6 +738,8 @@ def main() -> int:
                 sys.stderr.write(message + "\n")
                 sys.stderr.flush()
             return 1
+        if not ack_dir.is_dir():
+            return 1
         time.sleep(0.1)
     sys.stderr.write("ChemSSH transfer timed out\n")
     sys.stderr.flush()
@@ -540,7 +748,7 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-'''
+'''.replace("__TRANSFER_TIMEOUT__", str(TRANSFER_TIMEOUT_SECONDS))
 
 
 def _posix_transfer_wrapper(direction: str, helper: Path) -> str:
@@ -584,7 +792,7 @@ def run_transfer_shim(direction: str, shim_dir: str, args: Sequence[str]) -> int
     encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
     sys.stdout.write(f"\033]777;chemssh-transfer;{encoded}\007")
     sys.stdout.flush()
-    deadline = time.monotonic() + 86400
+    deadline = time.monotonic() + TRANSFER_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         if ack_path.exists():
             try:
@@ -601,6 +809,8 @@ def run_transfer_shim(direction: str, shim_dir: str, args: Sequence[str]) -> int
             if isinstance(message, str) and message:
                 sys.stderr.write(message + "\n")
                 sys.stderr.flush()
+            return 1
+        if not ack_dir.is_dir():
             return 1
         time.sleep(0.1)
     sys.stderr.write("ChemSSH transfer timed out\n")

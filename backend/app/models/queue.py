@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class QueueItem(BaseModel):
@@ -63,7 +63,7 @@ VaspStatSource = Literal["outcar", "traj"]
 
 
 class QueueVaspStatsRequest(BaseModel):
-    workdirs: list[str]
+    workdirs: list[str] = Field(max_length=10)
 
 
 class QueueVaspStat(BaseModel):

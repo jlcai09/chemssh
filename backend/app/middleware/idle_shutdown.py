@@ -141,7 +141,7 @@ class IdleShutdownMiddleware:
         if (
             scope["type"] not in {"http", "websocket"}
             or not self.manager.enabled
-            or str(scope.get("path") or "") in self.ignored_paths
+            or self._is_health_probe(scope)
         ):
             await self.app(scope, receive, send)
             return
@@ -151,3 +151,12 @@ class IdleShutdownMiddleware:
             await self.app(scope, receive, send)
         finally:
             await self.manager.request_finished()
+
+    def _is_health_probe(self, scope: Scope) -> bool:
+        if scope["type"] != "http" or scope.get("method") not in {"GET", "HEAD"}:
+            return False
+        path = scope.get("path", "")
+        root_path = scope.get("root_path", "")
+        if root_path and (path == root_path or path.startswith(f"{root_path}/")):
+            path = path[len(root_path):]
+        return path in self.ignored_paths
