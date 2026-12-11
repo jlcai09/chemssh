@@ -1,15 +1,19 @@
+import sys
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 import tarfile
 import pytest
 
 from backend.app.services.archive_service import (
+    ArchiveFormatUnavailable,
     archive_name,
     archive_stem,
+    available_extract_suffixes,
     available_formats,
     compress_plan,
     extract_suffix,
     extract_suffix_supported,
+    safe_extract_archive,
     safe_extract_tar,
     safe_extract_zip,
     temporary_tar_name,
@@ -27,6 +31,33 @@ def test_available_formats_follow_installed_tools() -> None:
     # zip and 7z pack without tar; unzip alone cannot create anything.
     assert available_formats({"zip": True, "unzip": True, "7z": True}) == ["zip", "7z"]
     assert available_formats({"unzip": True}) == []
+
+
+def test_7z_extraction_is_unavailable_without_optional_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "py7zr", None)
+    suffixes = available_extract_suffixes()
+    assert ".7z" not in suffixes
+    assert {".zip", ".tar.gz", ".tar.zst"} <= set(suffixes)
+    assert "7z" in available_formats(ALL_TOOLS)
+
+    archive_path = tmp_path / "archive.7z"
+    archive_path.touch()
+    with pytest.raises(ArchiveFormatUnavailable, match="safe 7z reader is unavailable"):
+        safe_extract_archive(archive_path, tmp_path, tmp_path / "out", ".7z")
+
+
+def test_7z_extraction_works_with_optional_reader(tmp_path: Path) -> None:
+    py7zr = pytest.importorskip("py7zr")
+    assert ".7z" in available_extract_suffixes()
+    archive_path = tmp_path / "archive.7z"
+    with py7zr.SevenZipFile(archive_path, "w") as archive:
+        archive.writestr("content", "nested/file.txt")
+    output = tmp_path / "out"
+    output.mkdir()
+    safe_extract_archive(archive_path, tmp_path, output, ".7z")
+    assert (output / "nested/file.txt").read_text(encoding="utf-8") == "content"
 
 
 def test_archive_stem_uses_original_name_for_single_selection() -> None:

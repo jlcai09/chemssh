@@ -187,7 +187,7 @@ CLI 参数：
 
 执行失败返回 `ARCHIVE_FAILED`，正文带上命令与该命令 stderr 的前 500 字节；超时上限 600 秒（`ARCHIVE_TIMEOUT`）。命令一律以 argv 形式执行，不经过 shell，因此文件名里的空格和符号不会被解释。
 
-前端封装：`getArchiveTools()`、`compressPaths(paths, targetDirectory, format)`、`extractArchive(path, targetDirectory)`；`canExtractName(name, tools)` 根据响应的 `extract_suffixes` 判断是否可解压。低于 Python 3.14 时使用 `backports.zstd`，`.7z` 安全读取使用 `py7zr`；两项依赖均由项目安装配置提供。解压可用后缀独立于本机压缩命令，`extract_suffixes` 不含 `.7z` 表示安全读取器不可用。
+前端封装：`getArchiveTools()`、`compressPaths(paths, targetDirectory, format)`、`extractArchive(path, targetDirectory)`；`canExtractName(name, tools)` 根据响应的 `extract_suffixes` 判断是否可解压。低于 Python 3.14 时使用 `backports.zstd`；`.7z` 安全读取依赖 `py7zr`，默认不安装，可在 ChemSSH 环境中运行 `python -m pip install -e ".[7z]"` 启用。解压可用后缀独立于本机压缩命令，`extract_suffixes` 不含 `.7z` 表示安全读取器不可用。
 
 ### `POST /api/files/mkdir`
 

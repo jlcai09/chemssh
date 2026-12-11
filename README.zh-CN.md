@@ -32,6 +32,8 @@ python -m pip install -e ".[dev]"
 
 可选：如需启用 FlashTraj（`.ftraj/`）极速轨迹预览，可附加 `flashtraj` 可选依赖（`pip install -e ".[flashtraj]"` 或 `".[dev,flashtraj]"`）。
 
+可选：如需解压 `.7z`，在 ChemSSH 环境中运行 `python -m pip install -e ".[7z]"`。创建 `.7z` 归档仍依赖系统 `7z` 命令，不需要安装这个可选项。
+
 预构建的 `frontend/dist/` 目录包含所有优化后的静态文件。
 
 #### 旧版 Linux 系统

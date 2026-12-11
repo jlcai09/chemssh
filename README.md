@@ -32,6 +32,8 @@ python -m pip install -e ".[dev]"
 
 Optional: to enable FlashTraj (`.ftraj/`) trajectory preview, install with the `flashtraj` extra (`pip install -e ".[flashtraj]"` or `".[dev,flashtraj]"`).
 
+Optional: to enable `.7z` extraction, run `python -m pip install -e ".[7z]"` in the ChemSSH environment. Creating `.7z` archives still requires the system `7z` command and does not require this extra.
+
 The pre-built `frontend/dist/` directory contains all optimized static files.
 
 #### Old Linux systems

@@ -21,7 +21,6 @@ dependencies = [
   "aiofiles>=24.1",
   "ase>=3.23",
   "numpy>=1.26,<2",
-  "py7zr>=1.1.4,<2",
   "ptyprocess>=0.7",
   "pywinpty>=3.0; platform_system == 'Windows'"
 ]
@@ -33,6 +32,9 @@ dev = [
 ]
 flashtraj = [
   "flashtraj>=0.1.0"
+]
+7z = [
+  "py7zr>=1.1.4,<2"
 ]
 
 [project.scripts]
