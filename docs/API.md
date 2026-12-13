@@ -1040,6 +1040,7 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 - 前端终端设置提供“静默 CD 模式”开关，默认关闭。开启时目录联动使用下方描述的排队 CWD 协议，在安全的 Shell 提示符处应用切换；关闭时为兼容旧行为，向终端发送带 shell 单引号转义的 `cd -- '<path>'` 命令并换行执行。
 - 终端工具按钮位于“新建终端”和“终端设置”之间。当前工具菜单只包含“搜索”；搜索浮窗输入内容后会扫描当前 xterm buffer，并在可见行上叠加高亮元素标记全部匹配项和当前匹配。点击“查找下一个”或“上一个”会切换当前匹配并滚动到可见区域；终端输出、滚动或点击后会重新渲染可见区域高亮。
 - 文件管理器与终端支持目录同步：`follow` 表示终端跟随文件管理器，`bidirectional` 表示终端 cwd 变化也会反向打开文件管理器目录。
+- ChemSSH 直接启动 fish，或在其 Bash 终端中输入不带参数的 `fish` 时，交互式 fish 会上报实际目录并接入静默 CD。此入口不覆盖用户已有的 `fish` 别名或函数；带参数调用、`command fish` 和绝对路径调用不经过该入口。升级后需新建终端会话以加载集成。
 - 目录同步不向 PTY 注入 `cd`、按键或信号。仅 Linux Bash 5.2 / GNU Readline 8.2 可用本机 `cc` 编译并加载可选钩子，在安全的空白主提示符应用切换，并仅在简单、单行、含 `\\w`/`\\W` 且无动态展开的提示符上尝试安全重绘；复杂或自定义动态提示符不重绘。钩子不可用时，Bash 和 fish 在下一次正常生成主提示符时切换，空白时可按一次 Enter；fish 的 `fish_prompt` 事件早于用户自定义 prompt 函数，因此包含嵌套 `read` 的自定义 prompt 中，请求可能在该 `read` 等待期间应用。两条路径都只取该会话最新的待处理目标；草稿不被清除或自动提交，前台程序退出前不切换。前端在切换确认后显示 Shell 实际目录，提示符未重绘时仍可对照该目录。其他 Shell 返回 `TERMINAL_SYNC_UNSUPPORTED`。
 - 终端接收文件拖放时，会向当前活跃 tab 写入输入数据。当前约定是路径串前置一个空格，多个绝对路径用空格连接，例如 ` /abs/a /abs/b`。
 - 终端支持“中键粘贴当前终端选区文本”。该行为依赖宿主环境放行中键事件；常规浏览器通常会拦截为自动滚屏，自定义 WebView2 启动器可通过关闭默认中键滚轮后启用。
@@ -1505,7 +1506,7 @@ function handleDrop(event: DragEvent) {
 - 文件管理器 -> 插件结构 provider：如果插件 UI 已加载并注册 active preview provider，文件管理器可先调用插件 `probe`，匹配成功后把插件 `StructureSource` 和文件路径发送到现有预览窗口。画板预览窗口同样支持插件 preview provider：`CanvasPluginWindow.vue` 接管插件注册/注销消息并上报 `CanvasBoard.vue`，画板通过共享的 `previewProviders` 状态把 provider 传递给 `CanvasFileManagerWindow.vue` 和 `CanvasPreviewWindow.vue`。预览窗口打开文件时会先尝试 resolve 匹配的 provider，命中后使用 provider 的 `StructureSource` 替代默认 ASE 数据源。
 - 文件管理器图标：已加载插件注册 active preview provider 后，文件列表会用 `accepts.extensions`、`accepts.filenames`、`accepts.preview_types` 做轻量匹配；匹配到的文件显示与结构文件一致的小眼睛图标。列表渲染阶段不调用 `probe`，真实可预览性仍在双击打开时确认。
 - 文件管理器 -> 新模块：默认读取 `application/x-chemssh-files`。如果模块只需要路径，使用 `payload.paths`；如果需要判断结构/文本/目录，使用 `payload.items[*].preview_type` 和 `type`。
-- 文件管理器右键菜单：用本地程序打开、用记事本打开、复制当前选择的第一个绝对路径到剪贴板；右键未选中项时先选中该项再复制。分隔线之后是「复制 / 压缩 / 解压 / 重命名 / 删除」：重命名只对单选可用，删除作用于整个选择，二者都复用工具栏的 `promptRename` / `confirmDelete`；「复制」把当前选择写入内存剪贴板 `frontend/src/stores/fileClipboard.ts`；「压缩」的二级菜单只列出本机已安装工具对应的格式（`tar.zst`、`tar.gz`、`tar.xz`、`tar`、`zip`、`7z`），「解压」仅在单选一个后缀可识别且工具齐全的文件时可用。
+- 文件管理器右键菜单：工作台和画板的「打开」在 Launcher Bridge 支持该工作区内文件时调用本地程序，否则打开内置预览；「用记事本打开」仅在 Bridge 支持时显示，否则对后端标记为文本的文件显示内置「编辑」入口。不会绕过 Launcher 的路径权限。右键可复制当前选择的第一个绝对路径；分隔线之后是「复制 / 压缩 / 解压 / 重命名 / 删除」。主菜单和子菜单分别限制在视口内，子菜单不受主菜单滚动区域裁切。「压缩」子菜单只列出已安装工具支持的格式；「解压」按后端返回的可用后缀启用。
 - 文件列表键盘焦点：从空白区域开始框选时，`FileTree` 显式聚焦可程序聚焦的列表主体（`tabindex="-1"`，`preventScroll: true`），确保从终端切回后第一次按 Delete 就能对当前多选弹出删除确认。主体仅处理自身的 keydown，文件行沿用行级处理，避免冒泡重复触发；不添加全局 Delete 监听，终端和输入框保留各自按键行为。
 - 文件管理器空白处右键菜单：`FileTree` 在根元素拦截 `contextmenu`，对 `.file-row` 以外的目标发出 `blank-context-menu` 事件（行内右键仍走行菜单），因此不再弹出浏览器自带菜单。菜单项为「全选 / 刷新 / 粘贴 / 复制文件夹路径 / 新建（二级菜单：新建文件夹、新建文件）」；「粘贴」用 `prepareMoveEntries` + `promptCopyConflict` 处理同名冲突后调用 `copyPaths`，把剪贴板里的文件复制到当前目录，所以可以先复制、切换目录再粘贴；剪贴板是跨窗口共享的，工作台与画板文件管理窗口之间同样可以粘贴。
 - 文件管理器键盘操作（`FileTree.vue`，事件挂在行上，多实例互不干扰）：`↑`/`↓`、`Home`/`End`、`PageUp`/`PageDown` 移动焦点（带 `Shift` 扩展选择、带 `Ctrl/Cmd` 只移动焦点），`Space` 切换当前行，`Ctrl/Cmd+A` 全选，`Esc` 清空选择，`Enter` 打开，`Delete` 触发 `delete` 事件交给父级确认删除。

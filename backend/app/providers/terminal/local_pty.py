@@ -96,14 +96,17 @@ class LocalPtyTerminalProvider(TerminalProvider):
         return init_path
 
     def _cwd_init_script(self) -> str:
+        script = _CHEMSSH_CWD_INIT_SH + _CHEMSSH_BASH_FISH_ENTRY.replace(
+            "__CHEMSSH_FISH_INIT_COMMAND__", _shell_quote(_CHEMSSH_FISH_PROMPT_HOOK)
+        )
         if not self.launcher_proxy_env:
-            return _CHEMSSH_CWD_INIT_SH
+            return script
         exports = "".join(
             f"export {key}={_shell_quote(value)}\n"
             for key, value in sorted(self.launcher_proxy_env.items())
         )
         # Login profiles run first in the script, so appending wins over them.
-        return _CHEMSSH_CWD_INIT_SH + "\n# Launcher local proxy\n" + exports
+        return script + "\n# Launcher local proxy\n" + exports
 
     def write(self, data: str) -> None:
         if self._pty is not None:
@@ -665,6 +668,20 @@ if [[ -n "${CHEMSSH_TRANSFER_SHIM_DIR:-}" && -d "${CHEMSSH_TRANSFER_SHIM_DIR}" ]
     esac
     export PATH
     hash -r 2>/dev/null || true
+fi
+'''
+
+_CHEMSSH_BASH_FISH_ENTRY = r'''
+# A plain interactive fish started from this Bash tab needs its own prompt
+# hook. Respect user aliases/functions and leave scripted fish invocations alone.
+if ! builtin alias fish &>/dev/null && ! builtin declare -F fish &>/dev/null; then
+    function fish {
+        if [[ $# == 0 && -t 0 && -t 1 ]]; then
+            command fish --init-command __CHEMSSH_FISH_INIT_COMMAND__
+        else
+            command fish "$@"
+        fi
+    }
 fi
 '''
 

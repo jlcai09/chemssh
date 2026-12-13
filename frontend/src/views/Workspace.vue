@@ -593,16 +593,7 @@
         </div>
       </div>
 
-      <div
-        v-if="contextMenu.visible && contextMenu.item"
-        ref="contextMenuElement"
-        class="file-context-menu"
-        :class="{ 'opens-left': contextMenu.opensLeft }"
-        :style="menuPositionStyle(contextMenu)"
-        role="menu"
-        @click.stop
-        @contextmenu.prevent
-      >
+      <FileContextMenu v-if="contextMenu.visible && contextMenu.item" :x="contextMenu.x" :y="contextMenu.y">
         <button
           v-if="contextMenu.item && isStructureBundleDirectory(contextMenu.item)"
           class="context-menu-item"
@@ -637,27 +628,25 @@
           <span />
         </button>
         <button
-          v-if="contextMenu.item && canLauncherOpenItem(contextMenu.item, 'default')"
+          v-if="contextMenu.item?.type === 'file'"
           class="context-menu-item"
           type="button"
           role="menuitem"
           @click="openContextWithLocalApp"
         >
-          <el-icon>
-            <component :is="contextMenu.item?.type === 'directory' ? FolderOpened : Document" />
-          </el-icon>
+          <el-icon><Document /></el-icon>
           <span>{{ t('context.openLocal') }}</span>
           <span />
         </button>
         <button
-          v-if="contextMenu.item && canLauncherOpenItem(contextMenu.item, 'text')"
+          v-if="contextMenu.item && (canLauncherOpenItem(contextMenu.item, 'text') || contextMenu.item.preview_type === 'text')"
           class="context-menu-item"
           type="button"
           role="menuitem"
           @click="openContextWithNotepad"
         >
           <el-icon><EditPen /></el-icon>
-          <span>{{ t('context.openNotepad') }}</span>
+          <span>{{ t(canLauncherOpenItem(contextMenu.item, 'text') ? 'context.openNotepad' : 'preview.edit') }}</span>
           <span />
         </button>
         <button class="context-menu-item" type="button" role="menuitem" @click="copyContextPath">
@@ -665,44 +654,44 @@
           <span>{{ t('context.copyPath') }}</span>
           <span />
         </button>
-        <div v-if="contextMenu.item?.type === 'file'" class="context-menu-item has-submenu" role="menuitem" tabindex="0">
-          <el-icon><Promotion /></el-icon>
-          <span>{{ t('context.submitQueue') }}</span>
-          <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
-          <div class="context-submenu" role="menu">
-            <button class="context-menu-item" type="button" role="menuitem" @click="submitContextJob('qsub')">
-              qsub
-            </button>
-            <button class="context-menu-item" type="button" role="menuitem" @click="submitContextJob('sbatch')">
-              sbatch
-            </button>
-          </div>
-        </div>
+        <FileContextSubmenu v-if="contextMenu.item?.type === 'file'">
+          <template #label>
+            <el-icon><Promotion /></el-icon>
+            <span>{{ t('context.submitQueue') }}</span>
+            <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
+          </template>
+          <button class="context-menu-item" type="button" role="menuitem" @click="submitContextJob('qsub')">
+            qsub
+          </button>
+          <button class="context-menu-item" type="button" role="menuitem" @click="submitContextJob('sbatch')">
+            sbatch
+          </button>
+        </FileContextSubmenu>
         <span class="context-menu-separator" role="separator" />
         <button class="context-menu-item" type="button" role="menuitem" @click="copyContextItems">
           <el-icon><CopyDocument /></el-icon>
           <span>{{ t('context.copy') }}</span>
           <span />
         </button>
-        <div v-if="archiveFormats.length > 0" class="context-menu-item has-submenu" role="menuitem" tabindex="0">
-          <el-icon><Files /></el-icon>
-          <span>{{ t('context.compress') }}</span>
-          <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
-          <div class="context-submenu" role="menu">
-            <button
-              v-for="format in archiveFormats"
-              :key="format"
-              class="context-menu-item"
-              type="button"
-              role="menuitem"
-              @click="compressSelection(format)"
-            >
-              <el-icon><Files /></el-icon>
-              <span>{{ t('context.compressAs', { format }) }}</span>
-              <span />
-            </button>
-          </div>
-        </div>
+        <FileContextSubmenu v-if="archiveFormats.length > 0">
+          <template #label>
+            <el-icon><Files /></el-icon>
+            <span>{{ t('context.compress') }}</span>
+            <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
+          </template>
+          <button
+            v-for="format in archiveFormats"
+            :key="format"
+            class="context-menu-item"
+            type="button"
+            role="menuitem"
+            @click="compressSelection(format)"
+          >
+            <el-icon><Files /></el-icon>
+            <span>{{ t('context.compressAs', { format }) }}</span>
+            <span />
+          </button>
+        </FileContextSubmenu>
         <button
           class="context-menu-item"
           type="button"
@@ -730,18 +719,9 @@
           <span>{{ t('context.delete') }}</span>
           <span />
         </button>
-      </div>
+      </FileContextMenu>
 
-      <div
-        v-if="contextMenu.visible && contextMenu.blank"
-        ref="contextMenuElement"
-        class="file-context-menu"
-        :class="{ 'opens-left': contextMenu.opensLeft }"
-        :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
-        role="menu"
-        @click.stop
-        @contextmenu.prevent
-      >
+      <FileContextMenu v-if="contextMenu.visible && contextMenu.blank" :x="contextMenu.x" :y="contextMenu.y">
         <button class="context-menu-item" type="button" role="menuitem" @click="selectAllFromMenu">
           <el-icon><Select /></el-icon>
           <span>{{ t('context.selectAll') }}</span>
@@ -770,34 +750,26 @@
           <span />
         </button>
         <span class="context-menu-separator" role="separator" />
-        <div class="context-menu-item has-submenu" role="menuitem" tabindex="0">
-          <el-icon><Plus /></el-icon>
-          <span>{{ t('context.new') }}</span>
-          <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
-          <div class="context-submenu" role="menu">
-            <button class="context-menu-item" type="button" role="menuitem" @click="newFolderFromMenu">
-              <el-icon><FolderOpened /></el-icon>
-              <span>{{ t('context.newFolder') }}</span>
-              <span />
-            </button>
-            <button class="context-menu-item" type="button" role="menuitem" @click="newFileFromMenu">
-              <el-icon><Document /></el-icon>
-              <span>{{ t('context.newFile') }}</span>
-              <span />
-            </button>
-          </div>
-        </div>
-      </div>
+        <FileContextSubmenu>
+          <template #label>
+            <el-icon><Plus /></el-icon>
+            <span>{{ t('context.new') }}</span>
+            <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
+          </template>
+          <button class="context-menu-item" type="button" role="menuitem" @click="newFolderFromMenu">
+            <el-icon><FolderOpened /></el-icon>
+            <span>{{ t('context.newFolder') }}</span>
+            <span />
+          </button>
+          <button class="context-menu-item" type="button" role="menuitem" @click="newFileFromMenu">
+            <el-icon><Document /></el-icon>
+            <span>{{ t('context.newFile') }}</span>
+            <span />
+          </button>
+        </FileContextSubmenu>
+      </FileContextMenu>
 
-      <div
-        v-if="fileTabContextMenu.visible && fileTabContextMenu.tabId"
-        ref="fileTabContextMenuElement"
-        class="file-context-menu"
-        :style="menuPositionStyle(fileTabContextMenu)"
-        role="menu"
-        @click.stop
-        @contextmenu.prevent
-      >
+      <FileContextMenu v-if="fileTabContextMenu.visible && fileTabContextMenu.tabId" :x="fileTabContextMenu.x" :y="fileTabContextMenu.y">
         <button class="context-menu-item" type="button" role="menuitem" @click="duplicateContextFileTab">
           <el-icon><CopyDocument /></el-icon>
           <span>{{ t('tabMenu.duplicate') }}</span>
@@ -848,12 +820,14 @@
           <span>{{ t('tabMenu.closeAll') }}</span>
           <span />
         </button>
-      </div>
+      </FileContextMenu>
     </Teleport>
   </div>
 </template>
 
 <script setup lang="ts">
+import FileContextMenu from '../components/FileContextMenu.vue'
+import FileContextSubmenu from '../components/FileContextSubmenu.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -979,7 +953,6 @@ import {
   type FilePaneContext
 } from '../composables/useWorkspaceFilePanes'
 import { useWorkspaceLayout } from '../composables/useWorkspaceLayout'
-import { clampContextMenuPosition } from '../utils/contextMenuPosition'
 import { hasPreviewFileChanged } from '../utils/previewFreshness'
 import { useWorkspaceUpload } from '../composables/useWorkspaceUpload'
 import { fileClipboardItems, hasFileClipboard, setFileClipboard } from '../stores/fileClipboard'
@@ -1161,7 +1134,6 @@ type ContextMenuState = {
   visible: boolean
   x: number
   y: number
-  opensLeft: boolean
   // `blank` marks the directory-level menu opened on empty space; `item` is
   // null in that mode.
   blank: boolean
@@ -1185,12 +1157,9 @@ const contextMenu = ref<ContextMenuState>({
   visible: false,
   x: 0,
   y: 0,
-  opensLeft: false,
   blank: false,
   item: null
 })
-const contextMenuElement = ref<HTMLElement | null>(null)
-const fileTabContextMenuElement = ref<HTMLElement | null>(null)
 let previewRequestSerial = 0
 let pendingPreviewPath: string | null = null
 let structurePreviewAbortController: AbortController | null = null
@@ -1199,7 +1168,6 @@ let initialized = false
 const workspacePreferencesReady = ref(false)
 const workspacePreferencesVersion = ref(0)
 
-const CONTEXT_MENU_GAP = 8
 
 const dragUploadActive = computed(() => dragUploadDepth.value > 0)
 const canGoBack = computed(() => directoryHistory.value.length > 0)
@@ -2199,7 +2167,6 @@ const canCloseOtherContextFileTabs = computed(() => {
 function openFileTabContextMenu(tabId: string, event: MouseEvent) {
   closeContextMenu()
   fileTabContextMenu.value = { visible: true, x: event.clientX, y: event.clientY, tabId }
-  void nextTick(() => repositionContextMenu(fileTabContextMenu.value, fileTabContextMenuElement.value))
 }
 
 function closeFileTabContextMenu() {
@@ -2632,10 +2599,14 @@ function sendPreviewPathToCanvas(path: string) {
   })
 }
 
-async function previewFile(itemOrPath: FileItem | string, options: { auto?: boolean; refreshExisting?: boolean } = {}) {
+async function previewFile(itemOrPath: FileItem | string, options: { auto?: boolean; refreshExisting?: boolean; editText?: boolean } = {}) {
   const path = typeof itemOrPath === 'string' ? itemOrPath : itemOrPath.path
   const existingTab = previewTabs.value.find(tab => tab.path === path)
-  if (existingTab && !options.refreshExisting && !options.auto && (existingTab.dirty || existingTab.file || existingTab.aseStructure)) {
+  if (existingTab && !options.refreshExisting && !options.auto && (existingTab.dirty || existingTab.file || (!options.editText && existingTab.aseStructure))) {
+    if (options.editText && existingTab.file) {
+      existingTab.mode = 'text'
+      existingTab.editingEnabled = true
+    }
     selectPreviewTab(existingTab.id)
     return
   }
@@ -2649,7 +2620,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
 
   const { isCurrent: isCurrentRequest, finish } = beginPreviewRequest(path)
   try {
-    const provider = item ? await resolvePreviewProvider(item) : null
+    const provider = item && !options.editText ? await resolvePreviewProvider(item) : null
     if (!isCurrentRequest()) return
     const providerSource = provider ? providerStructureSource(provider) : null
     if (providerSource) {
@@ -2668,7 +2639,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
       return
     }
 
-    if (item && isStructureCandidate(item)) {
+    if (item && !options.editText && isStructureCandidate(item)) {
       try {
         const structure = await readStructurePreviewWithLargeConfirmation(path, ASE_STRUCTURE_SOURCE, nextStructurePreviewSignal(), { ...options, format: item.format })
         if (!isCurrentRequest()) return
@@ -2702,6 +2673,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
       currentStructureSource.value = ASE_STRUCTURE_SOURCE
       previewError.value = null
       upsertActivePreviewTab(path, item)
+      if (options.editText && activePreviewTab.value) activePreviewTab.value.editingEnabled = true
       openBuiltinPanel('preview')
     }
   } catch (error) {
@@ -2898,11 +2870,9 @@ function openFileContextMenu(item: FileItem, event: MouseEvent) {
     visible: true,
     x: event.clientX,
     y: event.clientY,
-    opensLeft: event.clientX > window.innerWidth - 360,
     blank: false,
     item
   }
-  void nextTick(() => repositionContextMenu(contextMenu.value, contextMenuElement.value))
 }
 
 function openBlankContextMenu(event: MouseEvent) {
@@ -2910,48 +2880,10 @@ function openBlankContextMenu(event: MouseEvent) {
     visible: true,
     x: event.clientX,
     y: event.clientY,
-    opensLeft: event.clientX > window.innerWidth - 360,
     blank: true,
     item: null
   }
-  void nextTick(() => repositionContextMenu(contextMenu.value, contextMenuElement.value))
 }
-
-function repositionContextMenu(menu: { x: number; y: number }, element: HTMLElement | null) {
-  if (!element) return
-  const rect = element.getBoundingClientRect()
-  const position = clampContextMenuPosition(
-    menu.x,
-    menu.y,
-    rect.width,
-    rect.height,
-    window.innerWidth,
-    window.innerHeight,
-    CONTEXT_MENU_GAP
-  )
-  menu.x = position.left
-  menu.y = position.top
-}
-
-function menuPositionStyle(menu: { x: number; y: number }) {
-  const width = window.innerWidth
-  const height = window.innerHeight
-  const position = clampContextMenuPosition(menu.x, menu.y, 240, 0, width, height, CONTEXT_MENU_GAP)
-  return {
-    left: `${position.left}px`,
-    top: `${position.top}px`,
-    maxWidth: `${Math.max(0, width - 2 * CONTEXT_MENU_GAP)}px`,
-    maxHeight: `${Math.max(0, height - 2 * CONTEXT_MENU_GAP)}px`
-  }
-}
-
-watch(
-  () => archiveFormats.value.length,
-  () => {
-    if (!contextMenu.value.visible || contextMenu.value.blank) return
-    void nextTick(() => repositionContextMenu(contextMenu.value, contextMenuElement.value))
-  }
-)
 
 function canLauncherOpenItem(item: FileItem, mode: 'default' | 'text') {
   if (item.type !== 'file') return false
@@ -3003,8 +2935,12 @@ function sendContextItemToCanvas() {
 
 async function openContextWithLocalApp() {
   const item = contextMenu.value.item
-  if (!item || !canLauncherOpenItem(item, 'default')) return
+  if (item?.type !== 'file') return
   closeContextMenu()
+  if (!canLauncherOpenItem(item, 'default')) {
+    await previewFile(item)
+    return
+  }
   try {
     await openWithLocalApp(item.path)
     ElMessage.success(t('message.localOpenStarted'))
@@ -3015,8 +2951,12 @@ async function openContextWithLocalApp() {
 
 async function openContextWithNotepad() {
   const item = contextMenu.value.item
-  if (!item || !canLauncherOpenItem(item, 'text')) return
+  if (!item || item.type !== 'file') return
   closeContextMenu()
+  if (!canLauncherOpenItem(item, 'text')) {
+    if (item.preview_type === 'text') await previewFile(item, { editText: true })
+    return
+  }
   try {
     await openWithNotepad(item.path)
     ElMessage.success(t('message.localOpenStarted'))
@@ -3078,7 +3018,6 @@ function closeContextMenu(event?: Event) {
     visible: false,
     x: 0,
     y: 0,
-    opensLeft: false,
     blank: false,
     item: null
   }

@@ -129,7 +129,7 @@
               :workspace-root="systemInfo?.workspace_root"
               :preview-providers="previewProviders"
               @path-change="path => updateFileManagerPath(windowState.id, path)"
-              @open-file="item => openFileFromManager(windowState, item)"
+              @open-file="(item, editText) => openFileFromManager(windowState, item, editText)"
               @selection-change="(items, primary) => updateFileManagerSelection(windowState.id, items, primary)"
               @directories-change="paths => refreshFileManagersForDirectories(paths)"
             />
@@ -196,6 +196,7 @@
               :path="previewPath(windowState)"
               :preview-type="previewType(windowState)"
               :format="previewFormat(windowState)"
+              :initial-editing-path="previewEditingPaths[windowState.id]"
               :preview-providers="previewProviders"
               @path-change="(path, metadata) => updatePreviewPath(windowState.id, path, metadata)"
             />
@@ -739,6 +740,7 @@ function resizeWindow(windowId: string, width: number, height: number) {
 function closeWindow(windowId: string) {
   const board = activeBoard.value
   if (!board) return
+  delete previewEditingPaths.value[windowId]
   board.windows = board.windows.filter(item => item.id !== windowId)
   if (activeWindowId.value === windowId) activeWindowId.value = null
 }
@@ -910,10 +912,13 @@ function nextFileManagerNumber(board: CanvasBoard) {
   return Math.max(0, ...numbers) + 1
 }
 
-function openFileFromManager(sourceWindow: CanvasWindowState, item: FileItem) {
+const previewEditingPaths = ref<Record<string, string>>({})
+
+function openFileFromManager(sourceWindow: CanvasWindowState, item: FileItem, editText = false) {
   const created = createWindowNear('preview', sourceWindow)
   if (created) {
     setPreviewWindowPayload(created, item)
+    if (editText) previewEditingPaths.value[created.id] = item.path
     created.title = item.name || t('canvas.window.preview')
   }
 }

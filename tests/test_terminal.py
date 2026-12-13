@@ -1432,6 +1432,68 @@ def test_fish_command_done_after_deleting_file(tmp_path: Path, monkeypatch: pyte
         provider.terminate()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX PTY")
+def test_bash_launches_fish_with_cwd_integration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bash = shutil.which("bash")
+    if bash is None or shutil.which("fish") is None:
+        pytest.skip("bash and fish are required")
+    config = tmp_path / "config" / "fish"
+    config.mkdir(parents=True)
+    (config / "config.fish").write_text(
+        "function fish_prompt\n    printf 'nested-fish> '\nend\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config.parent))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    (tmp_path / ".bash_profile").write_text("PS1='outer-bash> '\n", encoding="utf-8")
+    target = tmp_path / "target dir"
+    target.mkdir()
+    provider = LocalPtyTerminalProvider()
+    now = utc_now()
+    session = TerminalSession(
+        "term_nested_fish", CLIENT_A, provider, str(tmp_path.resolve()), now, now,
+        security=WorkspaceSecurity(tmp_path), allow_sync_cwd=True,
+    )
+
+    def wait_for_prompt(marker: str) -> str:
+        output = ""
+        deadline = monotonic() + 5
+        while marker not in output and monotonic() < deadline:
+            output += session.read()
+        assert marker in output, repr(output)
+        return output
+
+    try:
+        provider.start(str(tmp_path), 24, 100, bash)
+        wait_for_prompt("outer-bash> ")
+        session.write("fish -c 'echo scripted-fish-ok'\r")
+        assert "\rscripted-fish-ok\r\n" in wait_for_prompt("outer-bash> ")
+        session.consume_prompt_events()
+
+        session.write("fish\r")
+        wait_for_prompt("nested-fish> ")
+        session.consume_prompt_events()
+        session.write("cd -- 'target dir'\r")
+        wait_for_prompt("nested-fish> ")
+        assert session.consume_prompt_events() == [
+            {"type": "cwd", "path": str(target.resolve())},
+            {"type": "command_done", "seq": 3, "path": str(target.resolve())},
+        ]
+        other = tmp_path / "other dir"
+        other.mkdir()
+        session.sync_cwd(str(other), request_id=73)
+        session.write("\r")
+        wait_for_prompt("nested-fish> ")
+        assert {"type": "cwd_sync_result", "request_id": 73, "path": str(other.resolve())} in session.consume_prompt_events()
+        assert session.cwd == str(other.resolve())
+
+        session.write("exit\r")
+        wait_for_prompt("outer-bash> ")
+        assert session.cwd == str(tmp_path.resolve())
+    finally:
+        provider.terminate()
+
+
 def test_sz_escape_flag_does_not_eat_filename(tmp_path: Path) -> None:
     target = tmp_path / "file.txt"
     target.write_text("hello\n", encoding="utf-8")

@@ -41,6 +41,8 @@ declare module 'vue' {
     ElSwitch: typeof import('element-plus/es')['ElSwitch']
     ElTag: typeof import('element-plus/es')['ElTag']
     ElTooltip: typeof import('element-plus/es')['ElTooltip']
+    FileContextMenu: typeof import('./src/components/FileContextMenu.vue')['default']
+    FileContextSubmenu: typeof import('./src/components/FileContextSubmenu.vue')['default']
     FilePreview: typeof import('./src/components/FilePreview.vue')['default']
     FileToolbar: typeof import('./src/components/FileToolbar.vue')['default']
     FileTree: typeof import('./src/components/FileTree.vue')['default']

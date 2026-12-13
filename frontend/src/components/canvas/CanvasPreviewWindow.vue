@@ -24,6 +24,7 @@
       :loading="loading"
       :structure-candidate="structureCandidate"
       :structure-error="previewError"
+      :initial-editing="Boolean(preview && preview.path === initialEditingPath)"
       @update:mode="setPreviewMode"
       @refresh="refreshPreview"
       @save="savePreview"
@@ -68,6 +69,7 @@ const props = defineProps<{
   previewType?: PreviewType | null
   format?: string | null
   previewProviders?: FilePreviewProvider[]
+  initialEditingPath?: string
 }>()
 
 const emit = defineEmits<{
@@ -151,7 +153,8 @@ async function openPath(path: string, metadata?: PreviewMetadata) {
   previewError.value = null
   try {
     // Try plugin preview provider first
-    const provider = await resolvePreviewProviderByPath(nextPath)
+    const editText = nextPath === props.initialEditingPath
+    const provider = editText ? null : await resolvePreviewProviderByPath(nextPath)
     if (!isCurrentRequest()) return
     const providerSource = provider ? providerStructureSource(provider) : null
     if (providerSource) {
@@ -164,7 +167,7 @@ async function openPath(path: string, metadata?: PreviewMetadata) {
       return
     }
 
-    if (isStructureCandidate(nextPath)) {
+    if (!editText && isStructureCandidate(nextPath)) {
       currentStructureSource.value = ASE_STRUCTURE_SOURCE
       previewMode.value = 'structure'
       if (preview.value?.path !== nextPath) preview.value = null

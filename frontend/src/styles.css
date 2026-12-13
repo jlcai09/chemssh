@@ -2762,9 +2762,13 @@ p {
 .file-context-menu {
   position: fixed;
   box-sizing: border-box;
+  overflow-x: hidden;
   overflow-y: auto;
   z-index: 3000;
-  min-width: 190px;
+  width: max-content;
+  min-width: min(190px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 16px);
   padding: 6px;
   border: 1px solid rgba(136, 151, 168, 0.45);
   border-radius: 12px;
@@ -2838,55 +2842,9 @@ button.context-menu-item {
   color: #8b99a6;
 }
 
-/* The submenu overlaps its parent and the parent keeps an invisible bridge, so
-   sliding the pointer right never crosses dead space and drops the hover. */
-.context-menu-item.has-submenu::after {
-  content: '';
-  position: absolute;
-  top: -4px;
-  right: -8px;
-  bottom: -4px;
-  width: 10px;
-  pointer-events: none;
-}
-
-.file-context-menu.opens-left .context-menu-item.has-submenu::after {
-  right: auto;
-  left: -8px;
-}
-
-.context-submenu {
-  position: absolute;
-  top: -6px;
-  left: calc(100% - 4px);
-  min-width: 128px;
-  padding: 6px;
-  border: 1px solid rgba(136, 151, 168, 0.45);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.98);
-  box-shadow:
-    0 18px 48px rgba(25, 35, 45, 0.16),
-    0 4px 14px rgba(25, 35, 45, 0.1);
-  opacity: 0;
-  visibility: hidden;
-  transform: translateX(-4px);
-  transition:
-    opacity 0.12s ease,
-    transform 0.12s ease,
-    visibility 0.12s ease;
-}
-
-.file-context-menu.opens-left .context-submenu {
-  right: calc(100% - 4px);
-  left: auto;
-  transform: translateX(4px);
-}
-
-.context-menu-item.has-submenu:hover .context-submenu,
-.context-menu-item.has-submenu:focus-within .context-submenu {
-  opacity: 1;
-  visibility: visible;
-  transform: translateX(0);
+.file-context-menu.context-submenu {
+  min-width: min(128px, calc(100vw - 16px));
+  z-index: 3001;
 }
 
 .context-submenu .context-menu-item {

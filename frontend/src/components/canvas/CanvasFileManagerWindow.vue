@@ -100,15 +100,7 @@
     </div>
 
     <Teleport to="body">
-      <div
-        v-if="contextMenu.visible && contextMenu.item"
-        class="file-context-menu"
-        :class="{ 'opens-left': contextMenu.opensLeft }"
-        :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
-        role="menu"
-        @click.stop
-        @contextmenu.prevent
-      >
+      <FileContextMenu v-if="contextMenu.visible && contextMenu.item" :x="contextMenu.x" :y="contextMenu.y">
         <button
           v-if="contextMenu.item && isStructureBundleDirectory(contextMenu.item)"
           class="context-menu-item"
@@ -121,27 +113,25 @@
           <span />
         </button>
         <button
-          v-if="contextMenu.item && canLauncherOpenItem(contextMenu.item, 'default')"
+          v-if="contextMenu.item?.type === 'file'"
           class="context-menu-item"
           type="button"
           role="menuitem"
           @click="openContextWithLocalApp"
         >
-          <el-icon>
-            <component :is="contextMenu.item?.type === 'directory' ? FolderOpened : Document" />
-          </el-icon>
+          <el-icon><Document /></el-icon>
           <span>{{ t('context.openLocal') }}</span>
           <span />
         </button>
         <button
-          v-if="contextMenu.item && canLauncherOpenItem(contextMenu.item, 'text')"
+          v-if="contextMenu.item && (canLauncherOpenItem(contextMenu.item, 'text') || contextMenu.item.preview_type === 'text')"
           class="context-menu-item"
           type="button"
           role="menuitem"
           @click="openContextWithNotepad"
         >
           <el-icon><EditPen /></el-icon>
-          <span>{{ t('context.openNotepad') }}</span>
+          <span>{{ t(canLauncherOpenItem(contextMenu.item, 'text') ? 'context.openNotepad' : 'preview.edit') }}</span>
           <span />
         </button>
         <button class="context-menu-item" type="button" role="menuitem" @click="copyContextPath">
@@ -149,44 +139,44 @@
           <span>{{ t('context.copyPath') }}</span>
           <span />
         </button>
-        <div v-if="contextMenu.item?.type === 'file'" class="context-menu-item has-submenu" role="menuitem" tabindex="0">
-          <el-icon><Promotion /></el-icon>
-          <span>{{ t('context.submitQueue') }}</span>
-          <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
-          <div class="context-submenu" role="menu">
-            <button class="context-menu-item" type="button" role="menuitem" @click="submitContextJob('qsub')">
-              qsub
-            </button>
-            <button class="context-menu-item" type="button" role="menuitem" @click="submitContextJob('sbatch')">
-              sbatch
-            </button>
-          </div>
-        </div>
+        <FileContextSubmenu v-if="contextMenu.item?.type === 'file'">
+          <template #label>
+            <el-icon><Promotion /></el-icon>
+            <span>{{ t('context.submitQueue') }}</span>
+            <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
+          </template>
+          <button class="context-menu-item" type="button" role="menuitem" @click="submitContextJob('qsub')">
+            qsub
+          </button>
+          <button class="context-menu-item" type="button" role="menuitem" @click="submitContextJob('sbatch')">
+            sbatch
+          </button>
+        </FileContextSubmenu>
         <span class="context-menu-separator" role="separator" />
         <button class="context-menu-item" type="button" role="menuitem" @click="copyContextItems">
           <el-icon><CopyDocument /></el-icon>
           <span>{{ t('context.copy') }}</span>
           <span />
         </button>
-        <div v-if="archiveFormats.length > 0" class="context-menu-item has-submenu" role="menuitem" tabindex="0">
-          <el-icon><Files /></el-icon>
-          <span>{{ t('context.compress') }}</span>
-          <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
-          <div class="context-submenu" role="menu">
-            <button
-              v-for="format in archiveFormats"
-              :key="format"
-              class="context-menu-item"
-              type="button"
-              role="menuitem"
-              @click="compressSelection(format)"
-            >
-              <el-icon><Files /></el-icon>
-              <span>{{ t('context.compressAs', { format }) }}</span>
-              <span />
-            </button>
-          </div>
-        </div>
+        <FileContextSubmenu v-if="archiveFormats.length > 0">
+          <template #label>
+            <el-icon><Files /></el-icon>
+            <span>{{ t('context.compress') }}</span>
+            <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
+          </template>
+          <button
+            v-for="format in archiveFormats"
+            :key="format"
+            class="context-menu-item"
+            type="button"
+            role="menuitem"
+            @click="compressSelection(format)"
+          >
+            <el-icon><Files /></el-icon>
+            <span>{{ t('context.compressAs', { format }) }}</span>
+            <span />
+          </button>
+        </FileContextSubmenu>
         <button
           class="context-menu-item"
           type="button"
@@ -214,17 +204,9 @@
           <span>{{ t('context.delete') }}</span>
           <span />
         </button>
-      </div>
+      </FileContextMenu>
 
-      <div
-        v-if="contextMenu.visible && contextMenu.blank"
-        class="file-context-menu"
-        :class="{ 'opens-left': contextMenu.opensLeft }"
-        :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
-        role="menu"
-        @click.stop
-        @contextmenu.prevent
-      >
+      <FileContextMenu v-if="contextMenu.visible && contextMenu.blank" :x="contextMenu.x" :y="contextMenu.y">
         <button class="context-menu-item" type="button" role="menuitem" @click="selectAllFromMenu">
           <el-icon><Select /></el-icon>
           <span>{{ t('context.selectAll') }}</span>
@@ -253,24 +235,24 @@
           <span />
         </button>
         <span class="context-menu-separator" role="separator" />
-        <div class="context-menu-item has-submenu" role="menuitem" tabindex="0">
-          <el-icon><Plus /></el-icon>
-          <span>{{ t('context.new') }}</span>
-          <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
-          <div class="context-submenu" role="menu">
-            <button class="context-menu-item" type="button" role="menuitem" @click="newFolderFromMenu">
-              <el-icon><FolderOpened /></el-icon>
-              <span>{{ t('context.newFolder') }}</span>
-              <span />
-            </button>
-            <button class="context-menu-item" type="button" role="menuitem" @click="newFileFromMenu">
-              <el-icon><Document /></el-icon>
-              <span>{{ t('context.newFile') }}</span>
-              <span />
-            </button>
-          </div>
-        </div>
-      </div>
+        <FileContextSubmenu>
+          <template #label>
+            <el-icon><Plus /></el-icon>
+            <span>{{ t('context.new') }}</span>
+            <el-icon class="submenu-arrow"><ArrowRight /></el-icon>
+          </template>
+          <button class="context-menu-item" type="button" role="menuitem" @click="newFolderFromMenu">
+            <el-icon><FolderOpened /></el-icon>
+            <span>{{ t('context.newFolder') }}</span>
+            <span />
+          </button>
+          <button class="context-menu-item" type="button" role="menuitem" @click="newFileFromMenu">
+            <el-icon><Document /></el-icon>
+            <span>{{ t('context.newFile') }}</span>
+            <span />
+          </button>
+        </FileContextSubmenu>
+      </FileContextMenu>
 
       <div v-if="uploadConflictDialog.visible" class="upload-conflict-backdrop">
         <div class="upload-conflict-dialog" role="dialog" aria-modal="true">
@@ -309,6 +291,8 @@
 </template>
 
 <script setup lang="ts">
+import FileContextMenu from '../FileContextMenu.vue'
+import FileContextSubmenu from '../FileContextSubmenu.vue'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -394,7 +378,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'path-change': [path: string]
-  'open-file': [item: FileItem]
+  'open-file': [item: FileItem, editText?: boolean]
   'selection-change': [items: FileItem[], primary: FileItem | null]
   'directories-change': [paths: string[]]
 }>()
@@ -417,7 +401,6 @@ const contextMenu = ref<ContextMenuState>({
   visible: false,
   x: 0,
   y: 0,
-  opensLeft: false,
   blank: false,
   item: null
 })
@@ -433,7 +416,6 @@ type ContextMenuState = {
   visible: boolean
   x: number
   y: number
-  opensLeft: boolean
   // `blank` marks the directory-level menu opened on empty space; `item` is
   // null in that mode.
   blank: boolean
@@ -497,8 +479,6 @@ const currentDirectoryItem = computed<FileItem>(() => ({
 }))
 
 const DIRECTORY_HISTORY_LIMIT = 20
-const CONTEXT_MENU_WIDTH = 190
-const CONTEXT_MENU_HEIGHT = 156
 
 const launcherSystemIconProvider = computed(() => ({
   enabled: Boolean(
@@ -622,9 +602,8 @@ function handleContextMenu(item: FileItem, event: MouseEvent) {
   }
   contextMenu.value = {
     visible: true,
-    x: clamp(event.clientX, 8, window.innerWidth - CONTEXT_MENU_WIDTH - 8),
-    y: clamp(event.clientY, 8, window.innerHeight - CONTEXT_MENU_HEIGHT - 8),
-    opensLeft: event.clientX > window.innerWidth - 360,
+    x: event.clientX,
+    y: event.clientY,
     blank: false,
     item
   }
@@ -633,9 +612,8 @@ function handleContextMenu(item: FileItem, event: MouseEvent) {
 function handleBlankContextMenu(event: MouseEvent) {
   contextMenu.value = {
     visible: true,
-    x: clamp(event.clientX, 8, window.innerWidth - CONTEXT_MENU_WIDTH - 8),
-    y: clamp(event.clientY, 8, window.innerHeight - CONTEXT_MENU_HEIGHT - 8),
-    opensLeft: event.clientX > window.innerWidth - 360,
+    x: event.clientX,
+    y: event.clientY,
     blank: true,
     item: null
   }
@@ -647,7 +625,6 @@ function closeContextMenu() {
     visible: false,
     x: 0,
     y: 0,
-    opensLeft: false,
     blank: false,
     item: null
   }
@@ -689,8 +666,12 @@ function openContextAsFolder() {
 
 async function openContextWithLocalApp() {
   const item = contextMenu.value.item
-  if (!item || !canLauncherOpenItem(item, 'default')) return
+  if (item?.type !== 'file') return
   closeContextMenu()
+  if (!canLauncherOpenItem(item, 'default')) {
+    emit('open-file', item)
+    return
+  }
   try {
     await openWithLocalApp(item.path)
     ElMessage.success(t('message.localOpenStarted'))
@@ -701,8 +682,12 @@ async function openContextWithLocalApp() {
 
 async function openContextWithNotepad() {
   const item = contextMenu.value.item
-  if (!item || !canLauncherOpenItem(item, 'text')) return
+  if (!item || item.type !== 'file') return
   closeContextMenu()
+  if (!canLauncherOpenItem(item, 'text')) {
+    if (item.preview_type === 'text') emit('open-file', item, true)
+    return
+  }
   try {
     await openWithNotepad(item.path)
     ElMessage.success(t('message.localOpenStarted'))
@@ -840,10 +825,6 @@ async function copyTextToClipboard(text: string) {
   }
 }
 
-function clamp(value: number, min: number, max: number) {
-  if (max < min) return min
-  return Math.min(Math.max(value, min), max)
-}
 
 async function promptCreateFile() {
   let result: { value: string }
