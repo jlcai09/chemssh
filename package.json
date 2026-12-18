@@ -1,0 +1,9 @@
+{
+  "name": "chemssh-root",
+  "private": true,
+  "scripts": {
+    "frontend:dev": "pnpm --dir frontend run dev",
+    "frontend:build": "pnpm --dir frontend run build",
+    "frontend:preview": "pnpm --dir frontend run preview"
+  }
+}

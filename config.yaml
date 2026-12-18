@@ -1,0 +1,66 @@
+server:
+  host: 127.0.0.1
+  port: 8888
+  idle_shutdown_seconds: 172800 # 48 hours; 0 means never
+
+  # CORS origins - configure this for production deployment
+  # Development default: ["http://127.0.0.1:5173", "http://localhost:5173"]
+  # Production example:
+  # cors_origins:
+  #   - "https://chemssh.example.com"
+  #   - "https://app.example.com"
+
+workspace:
+  root: ~/ # Expands to the home directory of the user running the backend
+  allow_outside_root: false # Set to true to allow accessing paths outside workspace.root
+  allow_delete: true
+  max_upload_size_mb: 1000
+  max_read_size_mb: 200
+
+scheduler:
+  type: auto # auto, slurm, or pbs; auto prefers slurm if both exist
+
+viewer:
+  max_file_size_mb: 200
+  ase:
+    enabled: true
+    prefer_binary: true
+    json_round_digits: 6
+    max_atoms: 200000
+    max_frames: 500000
+    binary_chunk_frames: 32
+
+security:
+  # Enable token authentication
+  enable_token: false
+  # Authentication token (required when enable_token is true)
+  # IMPORTANT: Must not be empty when enable_token is true
+  token: change-me
+
+logs:
+  default_tail_lines: 20
+  max_tail_lines: 500
+  max_tail_bytes_mb: 5
+
+terminal:
+  enabled: true
+  shell: null
+  # Per browser client_id limit, not a global terminal session limit.
+  max_sessions: 10
+  default_rows: 30
+  default_cols: 120
+  allow_sync_cwd: true
+
+compression:
+  brotli:
+    enabled: on
+    level: 1
+
+plugins:
+  enabled: true
+  directories: []
+
+client_cache:
+  enabled: true
+  cleanup_offline_days: 14
+  max_file_size_kb: 512
