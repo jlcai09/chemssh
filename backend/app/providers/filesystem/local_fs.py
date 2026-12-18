@@ -14,15 +14,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from backend.app.core.errors import AppError
-from backend.app.models.file import DirectoryListing, FileItem
+from backend.app.models.file import DirectoryListing, FileItem, FileVersion
 from backend.app.providers.filesystem.base import FileSystemProvider
 from backend.app.services.file_types import detect_preview
 
 logger = logging.getLogger(__name__)
 
 
-def _mtime_iso(timestamp: float) -> str:
-    return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat()
+def _mtime_iso(timestamp_ns: int) -> str:
+    seconds, nanoseconds = divmod(timestamp_ns, 1_000_000_000)
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).replace(microsecond=nanoseconds // 1_000).isoformat()
 
 
 def _is_windows() -> bool:
@@ -108,6 +109,15 @@ def rename_exact(source: Path, destination: Path, *, overwrite: bool = False) ->
 
 
 class LocalFileSystemProvider(FileSystemProvider):
+    def file_version(self, path: Path) -> FileVersion:
+        info = path.lstat()
+        if is_link_like(info) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise AppError("UNSUPPORTED_TYPE", "Unsupported file type", 400)
+        return FileVersion(
+            mtime=_mtime_iso(info.st_mtime_ns),
+            size=info.st_size if stat.S_ISREG(info.st_mode) else None,
+        )
+
     def list_dir(self, path: Path) -> DirectoryListing:
         if not path.exists():
             raise AppError("DIRECTORY_NOT_FOUND", f"Directory not found: {path}", 404)
@@ -171,7 +181,7 @@ class LocalFileSystemProvider(FileSystemProvider):
                                 path=child.path,
                                 type="directory" if is_dir else "file",
                                 size=size,
-                                mtime=_mtime_iso(stat.st_mtime),
+                                mtime=_mtime_iso(stat.st_mtime_ns),
                                 extension=child_path.suffix.lower() if not is_dir or is_flashtraj else "",
                                 preview_type=preview_type,
                                 format=fmt,
@@ -192,7 +202,7 @@ class LocalFileSystemProvider(FileSystemProvider):
             items=items,
         )
 
-    def read_text_file(self, path: Path, max_bytes: int | None) -> tuple[str, str, int]:
+    def read_bytes(self, path: Path, max_bytes: int | None, *, size_error_code: str = "FILE_TOO_LARGE") -> bytes:
         if not os.path.lexists(path):
             raise AppError("FILE_NOT_FOUND", f"File not found: {path}", 404)
         try:
@@ -200,14 +210,19 @@ class LocalFileSystemProvider(FileSystemProvider):
                 size = os.fstat(handle.fileno()).st_size
                 if max_bytes is not None and size > max_bytes:
                     raise AppError(
-                        "FILE_TOO_LARGE",
+                        size_error_code,
                         f"File is {size} bytes; use tail or download for files larger than {max_bytes} bytes",
                         413,
                     )
-                data = handle.read()
+                return handle.read(size)
+        except IsADirectoryError as exc:
+            raise AppError("NOT_A_FILE", f"Path is a directory: {path}", 400) from exc
         except PermissionError as exc:
             raise AppError("PERMISSION_DENIED", f"Cannot read file: {path}", 403) from exc
 
+    def read_text_file(self, path: Path, max_bytes: int | None) -> tuple[str, str, int]:
+        data = self.read_bytes(path, max_bytes)
+        size = len(data)
         try:
             return data.decode("utf-8"), "utf-8", size
         except UnicodeDecodeError:

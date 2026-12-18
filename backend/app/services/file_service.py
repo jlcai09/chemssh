@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 import zipfile
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from backend.app.models.file import (
     DirectoryListing,
     FileOperationResponse,
     FileReadResponse,
+    FileVersion,
     MoveItemRequest,
     TailResponse,
 )
@@ -37,7 +39,7 @@ from backend.app.services.archive_service import (
     probe_tools,
     safe_extract_archive,
 )
-from backend.app.services.file_types import detect_preview
+from backend.app.services.file_types import IMAGE_EXTENSIONS, detect_preview
 
 ARCHIVE_TIMEOUT_SECONDS = 600
 
@@ -65,6 +67,16 @@ class FileService:
                 item.link_target = None
         return listing
 
+    def file_versions(self, paths: list[str]) -> dict[str, FileVersion | None]:
+        versions = {}
+        for raw_path in dict.fromkeys(paths):
+            try:
+                path = self.security.resolve_path(raw_path)
+                versions[raw_path] = self.provider.file_version(path) if raw_path.strip() else None
+            except (AppError, OSError, RuntimeError, ValueError, OverflowError):
+                versions[raw_path] = None
+        return versions
+
     def read_file(self, raw_path: str, *, force: bool = False) -> FileReadResponse:
         path = self.security.resolve_path(raw_path)
         max_bytes = None if force else self.settings.workspace.max_read_size_mb * 1024 * 1024
@@ -82,6 +94,30 @@ class FileService:
             size=size,
         )
 
+    def read_image(self, raw_path: str, *, force: bool = False) -> tuple[bytes, str]:
+        path = self.security.resolve_path(raw_path)
+        fmt = IMAGE_EXTENSIONS.get(Path(raw_path).suffix.lower())
+        if not fmt:
+            raise AppError("UNSUPPORTED_IMAGE", "Unsupported image format", 415)
+        max_bytes = None if force else self.settings.workspace.max_read_size_mb * 1024 * 1024
+        data = self.provider.read_bytes(path, max_bytes, size_error_code="IMAGE_TOO_LARGE")
+        if fmt == "tiff":
+            from PIL import Image
+
+            try:
+                with Image.open(BytesIO(data), formats=["TIFF"]) as image:
+                    if image.width * image.height > 32_000_000:
+                        raise AppError("IMAGE_TOO_MANY_PIXELS", "TIFF preview exceeds 32 megapixels", 413)
+                    output = BytesIO()
+                    image.convert("RGBA").save(output, format="PNG")
+                    return output.getvalue(), "image/png"
+            except Image.DecompressionBombError as exc:
+                raise AppError("IMAGE_TOO_MANY_PIXELS", "TIFF preview exceeds 32 megapixels", 413) from exc
+            except (OSError, ValueError, SyntaxError, EOFError) as exc:
+                raise AppError("INVALID_IMAGE", "Cannot decode TIFF image", 422) from exc
+        media_type = {"svg": "image/svg+xml", "ico": "image/x-icon"}.get(fmt, f"image/{fmt}")
+        return data, media_type
+
     def write_file(self, raw_path: str, content: str) -> FileOperationResponse:
         path = self.security.resolve_path(raw_path)
         self.provider.write_text_file(path, content)
@@ -89,6 +125,8 @@ class FileService:
 
     def tail_file(self, raw_path: str, lines: int | None = None) -> TailResponse:
         path = self.security.resolve_path(raw_path)
+        if path.suffix.lower() in IMAGE_EXTENSIONS or Path(raw_path).suffix.lower() in IMAGE_EXTENSIONS:
+            raise AppError("IMAGE_NOT_TAILABLE", "Use image preview instead of tail for images", 415)
         requested_lines = lines or self.settings.logs.default_tail_lines
         safe_lines = min(max(requested_lines, 1), self.settings.logs.max_tail_lines)
         content, truncated = self.provider.tail_text_file(

@@ -8,6 +8,9 @@ Use it when you want one lightweight web UI for a simulation working directory: 
 
 ChemSSH is a local-trust tool. Run it as the user who owns the files, bind it to `127.0.0.1` unless you intentionally expose it, and keep `workspace.root` as small as practical.
 
+> [!TIP]
+> **Companion Desktop Launcher Available:** You can directly use [**chemssh-launcher**](https://github.com/jlcai09/chemssh-launcher) to manage SSH connections, start remote `chemssh` instances, and open workspaces with one click—no manual SSH port forwarding required.
+
 ## Install
 
 ### For Production (from release)

@@ -23,6 +23,63 @@ def make_client(root: Path, scheduler: str = "slurm") -> TestClient:
     return TestClient(create_app(settings))
 
 
+def test_file_listing_mtime_preserves_subsecond_precision(tmp_path: Path) -> None:
+    path = tmp_path / "preview.txt"
+    path.write_text("first", encoding="utf-8")
+    first_ns = 1_765_000_000_123_456_000
+    os.utime(path, ns=(first_ns, first_ns))
+    client = make_client(tmp_path)
+
+    first = client.get("/api/files/list", params={"path": str(tmp_path)}).json()
+    first_item = next(item for item in first["items"] if item["name"] == path.name)
+
+    path.write_text("other", encoding="utf-8")
+    second_ns = first_ns + 1_000
+    os.utime(path, ns=(second_ns, second_ns))
+    second = client.get("/api/files/list", params={"path": str(tmp_path)}).json()
+    second_item = next(item for item in second["items"] if item["name"] == path.name)
+
+    assert first_item["mtime"] != second_item["mtime"]
+
+
+def test_file_versions_are_bounded_and_match_listing(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    source = root / "preview.txt"
+    source.write_text("example", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("private", encoding="utf-8")
+    client = make_client(root)
+    item = client.get("/api/files/list").json()["items"][0]
+    url = "/api/files/versions"
+    paths = [item["path"], "missing", "../outside.txt", item["path"]]
+    result = client.post(url, json={"paths": paths})
+    assert result.status_code == 200
+    assert result.json() == {
+        item["path"]: {"mtime": item["mtime"], "size": item["size"]},
+        "missing": None, "../outside.txt": None,
+    }
+    source.unlink()
+    assert client.post(url, json={"paths": paths}).json()[item["path"]] is None
+    for invalid in ([], ["a"] * 129):
+        assert client.post(url, json={"paths": invalid}).status_code == 422
+
+
+def test_file_versions_resolve_links_inside_workspace(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "source").write_text("text", encoding="utf-8")
+    try:
+        (root / "inside").symlink_to(root / "source")
+        (root / "outside").symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    result = make_client(root).post("/api/files/versions", json={"paths": ["inside", "source", "outside"]}).json()
+    assert result["inside"] == result["source"]
+    assert result["inside"]["size"] == 4
+    assert result["outside"] is None
+
+
 def test_ase_pdb_format_alias(tmp_path: Path) -> None:
     path = tmp_path / "water.pdb"
     path.write_text(
@@ -172,6 +229,14 @@ def test_token_auth_401_includes_cors_headers_for_allowed_origin(tmp_path: Path)
     assert response.headers.get("access-control-allow-credentials") == "true"
 
 
+@pytest.mark.parametrize("allowed", [False, True])
+def test_identity_reports_workspace_policy(tmp_path: Path, allowed: bool) -> None:
+    settings = Settings(workspace=WorkspaceConfig(root=tmp_path, allow_outside_root=allowed))
+    client = TestClient(create_app(settings))
+    for endpoint in ("identity", "info"):
+        assert client.get(f"/api/system/{endpoint}").json()["allow_outside_root"] is allowed
+
+
 def test_system_info_and_file_roundtrip(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     sample = tmp_path / "sample.xyz"
@@ -216,6 +281,55 @@ def test_file_read_can_force_large_preview(tmp_path: Path) -> None:
     assert blocked.json()["error"]["code"] == "FILE_TOO_LARGE"
     assert forced.status_code == 200
     assert forced.json()["content"] == "large file\n"
+
+
+def test_image_preview_and_large_file_confirmation(tmp_path: Path) -> None:
+    image = tmp_path / "OUTCAR.png"
+    png = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c636000020000050001a5f645400000000049454e44ae426082")
+    image.write_bytes(png)
+    client = make_client_with_read_limit(tmp_path, max_read_size_mb=1)
+
+    listing = client.get("/api/files/list").json()
+    assert listing["items"][0]["preview_type"] == "image"
+    response = client.get("/api/files/image", params={"path": str(image)})
+    assert response.status_code == 200
+    assert response.content == png
+    assert response.headers["content-type"] == "image/png"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert "sandbox" in response.headers["content-security-policy"]
+
+    limited = make_client_with_read_limit(tmp_path, max_read_size_mb=0)
+    blocked = limited.get("/api/files/image", params={"path": str(image)})
+    forced = limited.get("/api/files/image", params={"path": str(image), "force": True})
+    assert blocked.status_code == 413
+    assert blocked.json()["error"]["code"] == "IMAGE_TOO_LARGE"
+    assert forced.status_code == 200
+
+
+def test_svg_preview_has_svg_media_type_and_workspace_safety(tmp_path: Path) -> None:
+    svg = tmp_path / "drawing.svg"
+    svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>', encoding="utf-8")
+    client = make_client(tmp_path)
+
+    response = client.get("/api/files/image", params={"path": str(svg)})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/svg+xml"
+    assert response.content.startswith(b"<svg")
+    outside = client.get("/api/files/image", params={"path": str(tmp_path.parent / "missing.svg")})
+    assert outside.status_code == 403
+
+
+def test_tiff_preview_is_converted_to_png(tmp_path: Path) -> None:
+    from PIL import Image
+
+    tiff = tmp_path / "image.tiff"
+    Image.new("RGB", (2, 2), color=(10, 20, 30)).save(tiff, format="TIFF")
+
+    response = make_client(tmp_path).get("/api/files/image", params={"path": str(tiff)})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    assert response.content.startswith(bytes.fromhex("89504e470d0a1a0a"))
 
 
 def test_brotli_compresses_json_when_client_accepts_br(tmp_path: Path) -> None:
@@ -389,6 +503,27 @@ def test_files_api_blocks_path_traversal(tmp_path: Path) -> None:
 
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "FORBIDDEN_PATH"
+
+
+def test_bmp_preview_skips_text_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image
+    from backend.app.providers.filesystem.local_fs import LocalFileSystemProvider
+
+    def unexpected_tail(*args, **kwargs):
+        pytest.fail("Image data must not be read as log text")
+
+    monkeypatch.setattr(LocalFileSystemProvider, "tail_text_file", unexpected_tail)
+    sample = tmp_path / "OUTCAR.BMP"
+    Image.new("RGB", (64, 64)).save(sample)
+    client = make_client(tmp_path)
+    params = {"path": str(sample)}
+    blocked = client.get("/api/files/tail", params=params)
+    assert blocked.status_code == 415
+    assert blocked.json()["error"]["code"] == "IMAGE_NOT_TAILABLE"
+    preview = client.get("/api/files/image", params=params)
+    assert preview.status_code == 200
+    assert preview.headers["content-type"] == "image/bmp"
+    assert preview.content == sample.read_bytes()
 
 
 def test_tail_defaults_and_cap(tmp_path: Path) -> None:

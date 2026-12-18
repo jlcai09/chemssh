@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
 
 from backend.app.dependencies import get_file_service
@@ -18,6 +18,8 @@ from backend.app.models.file import (
     ExtractRequest,
     FileOperationResponse,
     FileReadResponse,
+    FileVersion,
+    FileVersionsRequest,
     MoveRequest,
     RenameRequest,
     TailResponse,
@@ -37,6 +39,14 @@ def list_files(
     return service.list_dir(path)
 
 
+@router.post("/versions")
+def file_versions(
+    payload: FileVersionsRequest,
+    service: FileService = Depends(get_file_service),
+) -> dict[str, FileVersion | None]:
+    return service.file_versions(payload.paths)
+
+
 @router.get("/read", response_model=FileReadResponse)
 def read_file(
     path: str,
@@ -44,6 +54,21 @@ def read_file(
     service: FileService = Depends(get_file_service),
 ) -> FileReadResponse:
     return service.read_file(path, force=force)
+
+
+@router.get("/image", response_class=Response)
+def read_image(
+    path: str,
+    force: bool = Query(default=False),
+    service: FileService = Depends(get_file_service),
+) -> Response:
+    data, media_type = service.read_image(path, force=force)
+    return Response(data, media_type=media_type, headers={
+        "Cache-Control": "no-store",
+        "Content-Disposition": "attachment",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 @router.post("/write", response_model=FileOperationResponse)

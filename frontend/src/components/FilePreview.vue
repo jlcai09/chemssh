@@ -29,6 +29,7 @@
         @dragend="handleTabDragEnd"
       >
         <span v-if="tab.dirty" class="preview-tab-dirty-dot" :title="t('preview.statusUnsaved')" />
+        <el-icon v-if="tab.externalChanged" class="preview-updated-icon" :title="t('preview.updated')"><Refresh /></el-icon>
         <span class="preview-tab-name">{{ tab.name }}</span>
         <span v-if="tab.parentHint" class="preview-tab-parent">{{ tab.parentHint }}</span>
         <button
@@ -45,12 +46,12 @@
     <div
       class="preview-header"
       :class="{
-        'has-mode-switch': Boolean(structureCandidate && displayPath),
+        'has-mode-switch': Boolean((structureCandidate || imageCandidate || scientificKind) && displayPath),
         'has-tabs': previewTabs.length > 0
       }"
     >
       <el-segmented
-        v-if="structureCandidate && displayPath"
+        v-if="(structureCandidate || imageCandidate || scientificKind) && displayPath"
         :model-value="mode"
         :options="modeOptions"
         size="small"
@@ -72,7 +73,7 @@
           <el-button :icon="Grid" circle size="small" @click="$emit('send-to-canvas', displayPath)" />
         </el-tooltip>
         <el-tooltip v-if="canEditText" :content="t('toolbar.refresh')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-          <el-button :icon="Refresh" circle size="small" @click="refreshText" />
+          <el-button :icon="Refresh" circle size="small" @click="requestReload" />
         </el-tooltip>
         <el-tooltip v-if="canEditText" :content="editingEnabled ? t('preview.readonly') : t('preview.edit')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
           <el-button
@@ -106,13 +107,24 @@
         </el-tooltip>
       </div>
     </div>
+    <div v-if="externalChanged && !popoutOpen" class="preview-update-notice" role="status">
+      <span>{{ t('preview.updated') }}</span>
+      <el-button :icon="Refresh" size="small" :disabled="loading" @click="requestReload">{{ t('preview.reload') }}</el-button>
+    </div>
     </div>
 
-    <div v-if="loading && !showStructurePane && !showTextPane" class="preview-loading">
+    <div v-if="loading && !showStructurePane && !showTextPane && !showImagePane" class="preview-loading">
       <el-skeleton :rows="7" animated />
     </div>
 
     <Teleport :disabled="!shouldTeleportToPopout" :to="popoutPaneContainer ?? 'body'">
+      <div
+        v-if="imageCandidate && imageUrl"
+        v-show="mode === 'image'"
+        :class="shouldTeleportToPopout ? 'preview-popout-pane image-preview-pane' : 'preview-pane image-preview-pane'"
+      >
+        <img :src="imageUrl" :alt="displayName" decoding="async" class="image-preview" />
+      </div>
       <component
         :is="moleculeViewer"
         v-if="moleculeViewer"
@@ -120,9 +132,17 @@
         :class="shouldTeleportToPopout ? 'preview-popout-pane' : 'preview-pane'"
         :ase-preview="aseStructure"
         :active="showStructurePane"
-        @refresh="$emit('refresh')"
+        @refresh="requestReload"
         @render-start="handleStructureRenderStart"
         @render-complete="handleStructureRenderComplete"
+      />
+      <ScientificPreview
+        v-if="scientificKind && (mode === 'frequencies' || mode === 'volume')"
+        :key="`${scientificPath || displayPath}:${mode}`"
+        :path="scientificPath || displayPath"
+        :kind="scientificViewMode"
+        v-show="showScientificPane"
+        class="preview-pane scientific-preview-host"
       />
 
       <div
@@ -174,7 +194,7 @@
       <div v-if="popoutOpen" class="preview-popout-panel" role="dialog" aria-modal="true" tabindex="-1">
         <div class="preview-popout-toolbar">
           <el-segmented
-            v-if="structureCandidate && displayPath"
+            v-if="(structureCandidate || imageCandidate || scientificKind) && displayPath"
             :model-value="mode"
             :options="modeOptions"
             size="small"
@@ -186,8 +206,11 @@
             <span v-if="structureError" class="preview-error">{{ structureError }}</span>
           </div>
           <div class="preview-actions">
+            <el-button v-if="externalChanged" :icon="Refresh" size="small" :disabled="loading" @click="requestReload">
+              {{ t('preview.updated') }} · {{ t('preview.reload') }}
+            </el-button>
             <el-tooltip v-if="canEditText" :content="t('toolbar.refresh')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-              <el-button :icon="Refresh" circle size="small" @click="refreshText" />
+              <el-button :icon="Refresh" circle size="small" @click="requestReload" />
             </el-tooltip>
             <el-tooltip v-if="canEditText" :content="t('preview.edit')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
               <el-button
@@ -256,6 +279,11 @@
           <span>{{ t('tabMenu.duplicate') }}</span>
           <span />
         </button>
+        <button class="context-menu-item" type="button" role="menuitem" @click="copyContextTabPath">
+          <el-icon><CopyDocument /></el-icon>
+          <span>{{ t('tabMenu.copyPath') }}</span>
+          <span />
+        </button>
         <span class="context-menu-separator" role="separator" />
         <button class="context-menu-item is-danger" type="button" role="menuitem" @click="closeContextTab">
           <el-icon><Close /></el-icon>
@@ -303,15 +331,18 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, defineComponent, h, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Close, CopyDocument, EditPen, FolderOpened, FullScreen, Grid, Loading, Refresh, ScaleToOriginal, WarningFilled } from '@element-plus/icons-vue'
+import { ElMessageBox } from 'element-plus'
 import type { FileReadResponse } from '../api/files'
 import { t } from '../i18n'
 import type { AsePreviewResponse } from '../types/structure'
 import type { PreviewAutoOpenSettings, PreviewAutoOpenTerminalOption } from '../api/previewAutoOpen'
 import PreviewAutoOpenSettingsPopover from './PreviewAutoOpenSettingsPopover.vue'
+import ScientificPreview from './canvas/ScientificPreview.vue'
+import type { ScientificPreviewKind } from '../api/fileTypes'
 // Monaco 体积巨大，异步加载以确保其主包与 CSS 不进入首屏，仅在实际打开文本文件预览时才拉取。
 const MonacoTextEditor = defineAsyncComponent(() => import('./MonacoTextEditor.vue'))
 
-type PreviewMode = 'structure' | 'text'
+type PreviewMode = 'structure' | 'text' | 'image' | 'frequencies' | 'volume'
 type SaveState = 'readonly' | 'saved' | 'unsaved'
 
 export type PreviewTabItem = {
@@ -320,15 +351,21 @@ export type PreviewTabItem = {
   name: string
   parentHint: string
   dirty: boolean
+  externalChanged: boolean
   mode: PreviewMode
 }
 
 const props = defineProps<{
   file?: FileReadResponse | null
+  imageUrl?: string | null
   aseStructure?: AsePreviewResponse | null
   mode?: PreviewMode
   loading?: boolean
+  fileUpdated?: boolean
   structureCandidate?: boolean
+  imageCandidate?: boolean
+  scientificKind?: ScientificPreviewKind | null
+  scientificPath?: string | null
   structureError?: string | null
   autoOpenSettings?: PreviewAutoOpenSettings | null
   autoOpenTerminals?: PreviewAutoOpenTerminalOption[]
@@ -342,13 +379,14 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  refresh: []
+  refresh: [discardDraft: boolean]
   save: [content: string]
   'update:mode': [mode: PreviewMode]
   'update:auto-open-settings': [settings: PreviewAutoOpenSettings]
   'select-tab': [tabId: string]
   'close-tab': [tabId: string]
   'duplicate-tab': [tabId: string]
+  'copy-path': [path: string]
   'close-right-tabs': [tabId: string]
   'close-other-tabs': [tabId: string]
   'close-all-tabs': []
@@ -384,6 +422,8 @@ const popoutPaneContainer = ref<HTMLElement | null>(null)
 const shouldTeleportToPopout = ref(false)
 
 const previewTabs = computed(() => props.tabs ?? [])
+const currentTab = computed(() => previewTabs.value.find(tab => tab.id === props.activeTabId))
+const externalChanged = computed(() => props.fileUpdated || currentTab.value?.externalChanged)
 let syncingExternalFile = false
 
 const PREVIEW_TAB_DRAG_MIME = 'application/x-chemssh-preview-tab'
@@ -410,7 +450,7 @@ const canCloseOtherContextTabs = computed(() =>
 
 function openTabContextMenu(tab: PreviewTabItem, event: MouseEvent) {
   const menuWidth = 196
-  const menuHeight = 224
+  const menuHeight = 268
   const x = Math.min(Math.max(8, event.clientX), Math.max(8, window.innerWidth - menuWidth - 8))
   const y = Math.min(Math.max(8, event.clientY), Math.max(8, window.innerHeight - menuHeight - 8))
   tabContextMenu.value = { visible: true, x, y, tabId: tab.id }
@@ -429,6 +469,14 @@ function duplicateContextTab() {
   const tabId = tabContextMenu.value.tabId
   closeTabContextMenu()
   if (tabId) emit('duplicate-tab', tabId)
+}
+
+function copyContextTabPath() {
+  const path = tabContextMenu.value.tabId
+    ? previewTabs.value.find(tab => tab.id === tabContextMenu.value.tabId)?.path
+    : null
+  closeTabContextMenu()
+  if (path) emit('copy-path', path)
 }
 
 function closeContextTab() {
@@ -502,14 +550,14 @@ onBeforeUnmount(() => {
 })
 
 watch(
-  () => [props.file, props.initialDraft, props.initialEditing] as const,
+  () => [props.file, props.initialDraft, props.initialEditing, props.activeTabId] as const,
   ([file, initialDraft, initialEditing]) => {
     syncingExternalFile = true
     const nextPath = file?.path ?? null
     const pathChanged = nextPath !== currentFilePath.value
     currentFilePath.value = nextPath
     draft.value = typeof initialDraft === 'string' ? initialDraft : (file?.content ?? '')
-    if (pathChanged) {
+    if (pathChanged || props.activeTabId) {
       editingEnabled.value = Boolean(initialEditing)
     } else if (typeof initialEditing === 'boolean' && initialEditing) {
       editingEnabled.value = true
@@ -522,9 +570,10 @@ watch(
 watch(
   [draft, editingEnabled],
   ([nextDraft, nextEditing]) => {
-    if (syncingExternalFile || !props.file) return
+    if (syncingExternalFile || !props.file || props.mode !== 'text') return
     emit('draft-change', nextDraft, nextDraft !== props.file.content, nextEditing)
-  }
+  },
+  { flush: 'sync' }
 )
 
 watch(
@@ -540,7 +589,10 @@ const canSave = computed(() => editingEnabled.value && dirty.value)
 const showStructurePane = computed(() => props.mode === 'structure' && Boolean(props.aseStructure))
 const showTextPane = computed(() => props.mode === 'text' && Boolean(props.file))
 const showPopoutStructurePane = computed(() => popoutOpen.value && showStructurePane.value)
-const showEmptyState = computed(() => !props.loading && !showStructurePane.value && !showTextPane.value)
+const showImagePane = computed(() => props.mode === 'image' && Boolean(props.imageUrl))
+const showScientificPane = computed(() => Boolean(props.scientificKind && props.mode === props.scientificKind))
+const scientificViewMode = computed(() => props.mode === 'volume' ? 'volume' : 'frequencies')
+const showEmptyState = computed(() => !props.loading && !showStructurePane.value && !showTextPane.value && !showImagePane.value && !showScientificPane.value)
 const showStructureLoadingOverlay = computed(() => showStructurePane.value && (props.loading || structureModuleLoading.value || structureRenderPending.value || structureModuleFailed.value))
 const showPopoutStructureLoadingOverlay = computed(() => showPopoutStructurePane.value && (props.loading || structureModuleLoading.value || structureRenderPending.value || structureModuleFailed.value))
 const showPopoutLoadingOverlay = computed(() => popoutOpen.value && props.loading && !showStructurePane.value && !showTextPane.value)
@@ -548,6 +600,8 @@ const showStructureErrorWarning = computed(() => Boolean(props.structureError &&
 const canOpenPopout = computed(() =>
   showStructurePane.value ||
   showTextPane.value ||
+  showImagePane.value ||
+  showScientificPane.value ||
   (popoutOpen.value && props.loading && Boolean(props.file || props.aseStructure))
 )
 
@@ -630,16 +684,24 @@ const saveButtonType = computed(() => {
 const saveButtonClass = computed(() => `is-${saveState.value}`)
 
 const modeOptions = computed(() => [
-  { label: t('preview.type.structure'), value: 'structure' },
+  ...(props.scientificKind === 'frequencies'
+    ? [{ label: t('preview.type.structure'), value: 'structure' }, { label: t('science.frequencies'), value: 'frequencies' }]
+    : props.scientificKind === 'volume'
+      ? [{ label: t('science.surface'), value: 'volume' }]
+      : props.imageCandidate ? [{ label: t('preview.type.image'), value: 'image' }] : [{ label: t('preview.type.structure'), value: 'structure' }]),
   { label: t('preview.type.text'), value: 'text' }
 ])
 
 const displayName = computed(() => {
+  if (props.mode === 'frequencies' || props.mode === 'volume') return props.file?.name ?? props.scientificPath?.split(/[\\/]/).pop() ?? t('file.noFileSelected')
+  if (props.mode === 'image') return props.file?.name ?? t('file.noFileSelected')
   if (props.mode === 'text') return props.file?.name ?? t('file.noFileSelected')
   if (props.mode === 'structure') return props.aseStructure?.name ?? t('file.noFileSelected')
   return props.file?.name ?? props.aseStructure?.name ?? t('file.noFileSelected')
 })
 const displayPath = computed(() => {
+  if (props.mode === 'frequencies' || props.mode === 'volume') return props.scientificPath ?? ''
+  if (props.mode === 'image') return props.file?.path ?? ''
   if (props.mode === 'text') return props.file?.path ?? ''
   if (props.mode === 'structure') return props.aseStructure?.path ?? ''
   return props.file?.path ?? props.aseStructure?.path ?? ''
@@ -680,9 +742,22 @@ function handleTextWrapDblClick() {
   }
 }
 
-function refreshText() {
-  editingEnabled.value = false
-  emit('refresh')
+async function requestReload() {
+  const discardDraft = Boolean(currentTab.value?.dirty || (props.file && draft.value !== props.file.content))
+  if (discardDraft) {
+    const file = props.file
+    const tab = props.activeTabId
+    const content = draft.value
+    try {
+      await ElMessageBox.confirm(t('preview.discardReload'), t('preview.statusUnsaved'), {
+        type: 'warning', modalClass: 'preview-reload-confirm', confirmButtonText: t('preview.reload'), cancelButtonText: t('common.cancel')
+      })
+    } catch {
+      return
+    }
+    if (file !== props.file || tab !== props.activeTabId || content !== draft.value) return
+  }
+  emit('refresh', discardDraft)
 }
 
 function handleSaveClick() {
@@ -699,7 +774,7 @@ function handleStructureRenderComplete() {
 }
 
 function handleModeChange(value: string | number | boolean) {
-  if (value === 'structure' || value === 'text') {
+  if (value === 'structure' || value === 'text' || value === 'image' || value === 'frequencies' || value === 'volume') {
     emit('update:mode', value)
   }
 }
@@ -709,6 +784,9 @@ function handleAutoOpenSettingsChange(settings: PreviewAutoOpenSettings) {
 }
 
 const previewTypeLabel = computed(() => {
+  if (props.mode === 'frequencies') return t('science.frequencies')
+  if (props.mode === 'volume') return t('science.surface')
+  if (props.mode === 'image') return t('preview.type.image')
   if (props.mode === 'structure' && props.aseStructure) return t('preview.type.structure')
   if (!props.file) return t('preview.type.preview')
   if (props.mode === 'text') return t('preview.type.text')

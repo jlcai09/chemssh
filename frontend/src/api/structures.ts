@@ -1,4 +1,4 @@
-import { applyAuthQuery, authHeaders, fetchWithAuthRetry, request } from './http'
+import { applyAuthQuery, authHeaders, fetchWithAuthRetry, request, requestBlob } from './http'
 import { API_BASE, ApiError } from './http'
 import type {
   AseDynamicDisplayRequest,
@@ -25,6 +25,54 @@ export const ASE_STRUCTURE_SOURCE: StructureSource = {
 
 export interface StructureRequestOptions {
   signal?: AbortSignal
+}
+
+export interface VibrationalMode {
+  index: number
+  imaginary: boolean
+  thz: number
+  cm: number
+  mev: number
+  positions?: number[][]
+  vectors?: number[][]
+}
+
+export interface FrequencyPreview {
+  modes: VibrationalMode[]
+  symbols: string[]
+  cell: number[][] | null
+}
+
+export interface VolumePreview {
+  metadata: {
+    format: string
+    periodic: boolean
+    source_shape: number[]
+    shape: number[]
+    axes: number[][]
+    origin: number[]
+    cell: number[][]
+    symbols: string[]
+    positions: number[][]
+    min: number
+    max: number
+  }
+  values: Float32Array
+}
+
+export function readFrequencyPreview(path: string, force = false, options: StructureRequestOptions = {}) {
+  const query = aseQuery(path, null, force)
+  return request<FrequencyPreview>(`/api/structures/frequencies?${query}`, { cache: 'no-store', signal: options.signal })
+}
+
+export async function readVolumePreview(path: string, force = false, options: StructureRequestOptions = {}): Promise<VolumePreview> {
+  const query = aseQuery(path, null, force)
+  const { blob } = await requestBlob(`/api/structures/volume?${query}`, { cache: 'no-store', signal: options.signal })
+  const buffer = await blob.arrayBuffer()
+  const view = new DataView(buffer)
+  const metadataSize = view.getUint32(0, true)
+  const metadata = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 4, metadataSize)))
+  return { metadata, values: new Float32Array(buffer.slice(4 + metadataSize)) }
 }
 
 function aseQuery(path: string, format?: string | null, force = false) {
@@ -67,6 +115,7 @@ export function readStructurePreview(
 ) {
   const activeSource = source ?? ASE_STRUCTURE_SOURCE
   return request<AsePreviewResponse>(`${sourceBase(activeSource)}/preview?${aseQuery(path, format, force).toString()}`, {
+    cache: 'no-store',
     signal: options.signal
   })
     .then(preview => ({ ...preview, source: activeSource }))

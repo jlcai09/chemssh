@@ -14,7 +14,7 @@ import {
 } from './http'
 
 export type FileKind = 'file' | 'directory'
-export type PreviewType = 'text' | 'structure' | 'file' | 'directory'
+export type PreviewType = 'text' | 'structure' | 'image' | 'file' | 'directory'
 
 export interface FileItem {
   name: string
@@ -91,14 +91,32 @@ function clearRequestCacheAfter<T>(promise: Promise<T>): Promise<T> {
 
 export function listFiles(path?: string, options: ListFilesOptions = {}) {
   const requestPath = fileListPath(path)
-  if (options.refresh) clearCache(`GET:${requestPath}`)
+  if (options.refresh) {
+    clearCache(`GET:${requestPath}`)
+    return request<DirectoryListing>(requestPath, { method: 'GET', cache: 'no-store' })
+  }
   return cachedGet<DirectoryListing>(requestPath, FILE_LIST_CACHE_TTL_MS)
+}
+
+export type FileVersion = Pick<FileItem, 'mtime' | 'size'>
+
+export function readFileVersions(paths: string[]) {
+  return request<Record<string, FileVersion | null>>('/api/files/versions', {
+    method: 'POST',
+    body: JSON.stringify({ paths })
+  })
 }
 
 export function readFile(path: string, force = false) {
   const query = new URLSearchParams({ path })
   if (force) query.set('force', 'true')
-  return request<FileReadResponse>(`/api/files/read?${query.toString()}`)
+  return request<FileReadResponse>(`/api/files/read?${query.toString()}`, { cache: 'no-store' })
+}
+
+export function readImage(path: string, force = false) {
+  const query = new URLSearchParams({ path })
+  if (force) query.set('force', 'true')
+  return requestBlob(`/api/files/image?${query.toString()}`, { cache: 'no-store' })
 }
 
 export function writeFile(path: string, content: string) {

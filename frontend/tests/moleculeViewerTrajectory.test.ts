@@ -111,7 +111,7 @@ function viewerHarness(
   }
   runInNewContext(transpile(`${script}\n;(globalThis as any).viewer = {
     resetAseState, resetStructureSwitchState, renderStructure, setFrame, pauseTrajectoryPreload, preloadTrajectoryFrames, streamBinaryTrajectoryFrames, closeActiveEventSource,
-    writeChunkToStore, frameCache, jumpToMetricMinFrame,
+    writeChunkToStore, frameCache, jumpToMetricMinFrame, wrapMode, viewerDisplayOptions,
     get current() { return currentFrame.value }, get store() { return trajectoryStore },
     get revision() { return cacheRevision.value }, get count() { return cachedFrameCount.value },
     get status() { return cacheStatus.value }, get onDemand() { return isOnDemandTrajectory.value },
@@ -128,6 +128,20 @@ function viewerHarness(
   return { viewer: context.viewer, props, unmount: () => unmount(), flushTimers,
     pendingTimerCount: () => timers.size, timerDelays: () => [...timers.values()].map(({ delay }) => delay) }
 }
+
+test('atom wrap defaults to usable cells and resets only on structure switch', () => {
+  const { viewer, props } = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(0, 0))
+  assert.equal(viewer.viewerDisplayOptions().wrapMode, 'atom')
+  viewer.wrapMode.value = 'off'
+  viewer.resetAseState({ deferPreload: true })
+  assert.equal(viewer.viewerDisplayOptions().wrap, false)
+  props.asePreview = preview()
+  viewer.resetStructureSwitchState()
+  assert.equal(viewer.viewerDisplayOptions().wrapMode, 'atom')
+  props.asePreview.frame.cell = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+  viewer.resetStructureSwitchState()
+  assert.equal(viewer.viewerDisplayOptions().wrapMode, 'off')
+})
 
 test('fixed binary without dense reads the unaligned target as compact frame and prefetches bidirectionally', async () => {
   const budget = new cacheHelpers.TrajectoryCacheBudget(0, 0)

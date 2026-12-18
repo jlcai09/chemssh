@@ -41,7 +41,7 @@
       @update:show-hidden-files="value => showHiddenFiles = value"
     />
 
-    <div class="canvas-file-tree-shell">
+    <div class="canvas-file-tree-shell" @click.capture="directoryRefresh.schedule" @contextmenu.capture="directoryRefresh.schedule">
       <FileTree
         :items="visibleItems"
         :parent-path="listing?.parent"
@@ -112,28 +112,13 @@
           <span>{{ t('context.openAsFolder') }}</span>
           <span />
         </button>
-        <button
-          v-if="contextMenu.item?.type === 'file'"
-          class="context-menu-item"
-          type="button"
-          role="menuitem"
-          @click="openContextWithLocalApp"
-        >
-          <el-icon><Document /></el-icon>
-          <span>{{ t('context.openLocal') }}</span>
-          <span />
-        </button>
-        <button
-          v-if="contextMenu.item && (canLauncherOpenItem(contextMenu.item, 'text') || contextMenu.item.preview_type === 'text')"
-          class="context-menu-item"
-          type="button"
-          role="menuitem"
-          @click="openContextWithNotepad"
-        >
-          <el-icon><EditPen /></el-icon>
-          <span>{{ t(canLauncherOpenItem(contextMenu.item, 'text') ? 'context.openNotepad' : 'preview.edit') }}</span>
-          <span />
-        </button>
+        <FileOpenActions
+          v-if="contextMenu.item.type === 'file'"
+          :item="contextMenu.item"
+          :capabilities="launcherBridgeCapabilities"
+          @close="closeContextMenu"
+          @preview="(item, editText) => emit('open-file', item, editText)"
+        />
         <button class="context-menu-item" type="button" role="menuitem" @click="copyContextPath">
           <el-icon><CopyDocument /></el-icon>
           <span>{{ t('context.copyPath') }}</span>
@@ -292,6 +277,7 @@
 
 <script setup lang="ts">
 import FileContextMenu from '../FileContextMenu.vue'
+import FileOpenActions from '../FileOpenActions.vue'
 import FileContextSubmenu from '../FileContextSubmenu.vue'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -321,10 +307,7 @@ import { isStructureBundleDirectory } from '../../api/fileTypes'
 import { ApiError, downloadUrl } from '../../api/http'
 import { apiErrorMessage, localizeBackendMessage } from '../../api/apiMessages'
 import {
-  isPathInsideWorkspace,
   launcherFileIconUrl,
-  openWithLocalApp,
-  openWithNotepad,
   parentDirectoryPath,
   type LauncherBridgeCapabilities
 } from '../../api/launcherBridge'
@@ -367,6 +350,7 @@ import { submitJob, type SubmitCommand } from '../../api/jobs'
 import { t } from '../../i18n'
 import FileToolbar from '../FileToolbar.vue'
 import FileTree from '../FileTree.vue'
+import { createDirectoryRefresh, restoreSelection } from '../../utils/directoryRefresh'
 
 const props = defineProps<{
   initialPath?: string | null
@@ -517,7 +501,20 @@ watch(
   }
 )
 
+const directoryRefresh = createDirectoryRefresh(
+  () => loading.value ? null : listing.value,
+  path => listFiles(path, { refresh: true }),
+  result => {
+    const restored = restoreSelection(result.items, selectedItems.value, selectedItem.value)
+    listing.value = result
+    if (restored.items.length !== selectedItems.value.length) emit('selection-change', restored.items, restored.primary)
+    selectedItems.value = restored.items
+    selectedItem.value = restored.primary
+  }
+)
+
 async function loadDirectory(path?: string, options: { recordHistory?: boolean; refresh?: boolean } = {}) {
+  directoryRefresh.cancel()
   const previousPath = currentPath.value
   loading.value = true
   try {
@@ -570,9 +567,21 @@ function openHistoryPath(path: string) {
   void loadDirectory(path, { recordHistory: false })
 }
 
-function openItem(item: FileItem) {
+async function openItem(clicked: FileItem) {
+  let item: FileItem | null | undefined
+  try {
+    item = await directoryRefresh.beforeOpen(clicked)
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, 'message.directoryLoadFailed'))
+    return
+  }
+  if (item === null) return
+  if (!item) {
+    ElMessage.warning(t('api.fileNotFound', { path: clicked.path }))
+    return
+  }
   if (item.type === 'directory' && !isStructureBundleDirectory(item)) {
-    void loadDirectory(item.path, { recordHistory: true })
+    void loadDirectory(item.path, { recordHistory: true, refresh: true })
     return
   }
   emit('open-file', item)
@@ -646,54 +655,11 @@ async function submitContextJob(command: SubmitCommand) {
   }
 }
 
-function canLauncherOpenItem(item: FileItem, mode: 'default' | 'text') {
-  if (item.type !== 'file') return false
-  const capabilities = props.launcherBridgeCapabilities
-  if (!capabilities?.enabled) return false
-  const hasFeature = mode === 'default'
-    ? Boolean(capabilities.features.open_default && capabilities.endpoints.open)
-    : Boolean(capabilities.features.open_text && capabilities.endpoints.open_text)
-  if (!hasFeature) return false
-  return isPathInsideWorkspace(item.path, props.workspaceRoot || capabilities.workspace_root || '')
-}
-
 function openContextAsFolder() {
   const item = contextMenu.value.item
   if (!item || !isStructureBundleDirectory(item)) return
   closeContextMenu()
   void loadDirectory(item.path, { recordHistory: true })
-}
-
-async function openContextWithLocalApp() {
-  const item = contextMenu.value.item
-  if (item?.type !== 'file') return
-  closeContextMenu()
-  if (!canLauncherOpenItem(item, 'default')) {
-    emit('open-file', item)
-    return
-  }
-  try {
-    await openWithLocalApp(item.path)
-    ElMessage.success(t('message.localOpenStarted'))
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : t('message.localOpenFailed'))
-  }
-}
-
-async function openContextWithNotepad() {
-  const item = contextMenu.value.item
-  if (!item || item.type !== 'file') return
-  closeContextMenu()
-  if (!canLauncherOpenItem(item, 'text')) {
-    if (item.preview_type === 'text') emit('open-file', item, true)
-    return
-  }
-  try {
-    await openWithNotepad(item.path)
-    ElMessage.success(t('message.localOpenStarted'))
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : t('message.localOpenFailed'))
-  }
 }
 
 function renameContextItem() {
@@ -1261,6 +1227,7 @@ function isPathInside(path: string, parent: string) {
 }
 
 onBeforeUnmount(() => {
+  directoryRefresh.cancel()
   if (uploadConflictDialog.value.resolve) chooseUploadConflict('cancel')
   window.removeEventListener('click', closeContextMenu)
   window.removeEventListener('keydown', handleGlobalKeydown)

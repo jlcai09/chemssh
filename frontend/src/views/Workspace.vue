@@ -331,7 +331,7 @@
         @update:filter-query="value => (fileFilterQuery = value)"
       />
 
-      <div class="file-table-shell">
+      <div class="file-table-shell" @click.capture="directoryRefresh.schedule" @contextmenu.capture="directoryRefresh.schedule">
         <FileTree
           ref="fileTreeRef"
           :items="visibleItems"
@@ -452,6 +452,10 @@
             :mode="previewMode"
             :loading="previewLoading"
             :structure-candidate="structurePreviewCandidate"
+            :image-candidate="isImageCandidate(previewCandidate)"
+            :scientific-kind="scientificKind(previewCandidate)"
+            :scientific-path="previewCandidate?.path ?? null"
+            :image-url="previewImageUrl"
             :structure-error="previewError"
             :auto-open-settings="previewAutoOpenSettings"
             :auto-open-terminals="previewAutoOpenTerminals"
@@ -469,6 +473,7 @@
             @select-tab="selectPreviewTab"
             @close-tab="closePreviewTab"
             @duplicate-tab="duplicatePreviewTab"
+            @copy-path="copyPreviewTabPath"
             @close-right-tabs="closeRightPreviewTabs"
             @close-other-tabs="closeOtherPreviewTabs"
             @close-all-tabs="closeAllPreviewTabs"
@@ -627,28 +632,13 @@
           <span>{{ t('canvas.sendToCanvas') }}</span>
           <span />
         </button>
-        <button
-          v-if="contextMenu.item?.type === 'file'"
-          class="context-menu-item"
-          type="button"
-          role="menuitem"
-          @click="openContextWithLocalApp"
-        >
-          <el-icon><Document /></el-icon>
-          <span>{{ t('context.openLocal') }}</span>
-          <span />
-        </button>
-        <button
-          v-if="contextMenu.item && (canLauncherOpenItem(contextMenu.item, 'text') || contextMenu.item.preview_type === 'text')"
-          class="context-menu-item"
-          type="button"
-          role="menuitem"
-          @click="openContextWithNotepad"
-        >
-          <el-icon><EditPen /></el-icon>
-          <span>{{ t(canLauncherOpenItem(contextMenu.item, 'text') ? 'context.openNotepad' : 'preview.edit') }}</span>
-          <span />
-        </button>
+        <FileOpenActions
+          v-if="contextMenu.item.type === 'file'"
+          :item="contextMenu.item"
+          :capabilities="launcherBridgeCapabilities"
+          @close="closeContextMenu"
+          @preview="(item, editText) => previewFile(item, { editText })"
+        />
         <button class="context-menu-item" type="button" role="menuitem" @click="copyContextPath">
           <el-icon><CopyDocument /></el-icon>
           <span>{{ t('context.copyPath') }}</span>
@@ -827,6 +817,7 @@
 
 <script setup lang="ts">
 import FileContextMenu from '../components/FileContextMenu.vue'
+import FileOpenActions from '../components/FileOpenActions.vue'
 import FileContextSubmenu from '../components/FileContextSubmenu.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
@@ -869,6 +860,7 @@ import {
   makeDirectory,
   movePaths,
   readFile,
+  readImage,
   renamePath,
   writeFile,
   type ArchiveFormat,
@@ -893,7 +885,7 @@ import {
   type FilePreviewProvider,
   type PreviewProbeResponse
 } from '../api/filePreviewProviders'
-import { isBinaryStructureFile, isStructureBundleDirectory, isStructurePreviewItem } from '../api/fileTypes'
+import { isBinaryStructureFile, isImagePreviewItem, isStructureBundleDirectory, isStructurePreviewItem, isTailCandidate, scientificPreviewKind } from '../api/fileTypes'
 import {
   defaultPreviewAutoOpenSettings,
   findAutoOpenCandidate,
@@ -907,8 +899,6 @@ import {
   isPathInsideWorkspace,
   launcherFileIconUrl,
   loadLauncherBridgeCapabilities,
-  openWithLocalApp,
-  openWithNotepad,
   parentDirectoryPath,
   type LauncherBridgeCapabilities,
   type LauncherBridgeSyncEvent
@@ -920,7 +910,7 @@ import {
   normalizeTextLineEndings,
   previewApiErrorMessage
 } from '../api/previewUtils'
-import { ASE_STRUCTURE_SOURCE, readStructurePreview } from '../api/structures'
+import { ASE_STRUCTURE_SOURCE, readFrequencyPreview, readVolumePreview, readStructurePreview } from '../api/structures'
 import {
   collectDropUploadEntries,
   hasFileDrag,
@@ -953,7 +943,9 @@ import {
   type FilePaneContext
 } from '../composables/useWorkspaceFilePanes'
 import { useWorkspaceLayout } from '../composables/useWorkspaceLayout'
-import { hasPreviewFileChanged } from '../utils/previewFreshness'
+import { checkPreviewOnOpen, loadedDraft, recordPreviewVersion, type TrackedPreview } from '../utils/previewFreshness'
+import { resetPreviewVersion, usePreviewMonitor } from '../composables/usePreviewMonitor'
+import { createDirectoryRefresh, restoreSelection } from '../utils/directoryRefresh'
 import { useWorkspaceUpload } from '../composables/useWorkspaceUpload'
 import { fileClipboardItems, hasFileClipboard, setFileClipboard } from '../stores/fileClipboard'
 import { queueJobsSnapshot } from '../stores/queueJobs'
@@ -1028,12 +1020,12 @@ const fileFilterQuery = ref('')
 const favoritePaths = ref<string[]>([])
 const MAX_PREVIEW_TABS = 12
 
-type PreviewTabRecord = {
+type PreviewTabRecord = TrackedPreview & {
   id: string
-  path: string
   name: string
   item: FileItem | null
   file: FileReadResponse | null
+  imageUrl: string | null
   aseStructure: AsePreviewResponse | null
   mode: PreviewMode
   draft: string | null
@@ -1041,10 +1033,10 @@ type PreviewTabRecord = {
   editingEnabled: boolean
   previewError: string | null
   structureSource: StructureSource
-  fileVersion: { mtime: string; size: number | null } | null
 }
 
 const previewTabs = ref<PreviewTabRecord[]>([])
+usePreviewMonitor(() => previewTabs.value)
 const activePreviewTabId = ref<string | null>(null)
 const activePreviewTab = computed(() =>
   previewTabs.value.find(tab => tab.id === activePreviewTabId.value) ?? null
@@ -1063,6 +1055,7 @@ const previewTabSummaries = computed<PreviewTabItem[]>(() => {
       name: tab.name,
       parentHint: duplicate && parent ? pathLeafName(parent) : '',
       dirty: tab.dirty,
+      externalChanged: tab.externalChanged,
       mode: tab.mode
     }
   })
@@ -1103,6 +1096,7 @@ const showHiddenFiles = ref(false)
 const workspaceTailLines = ref(20)
 const logCollapsed = ref(false)
 const preview = ref<FileReadResponse | null>(null)
+const previewImageUrl = ref<string | null>(null)
 const asePreview = ref<AsePreviewResponse | null>(null)
 const previewMode = ref<PreviewMode>('text')
 const previewCandidate = ref<FileItem | null>(null)
@@ -1118,9 +1112,10 @@ const dragUploadDepth = ref(0)
 const externalDropTargetPath = ref<string | null>(null)
 const forcedLargeTextPreviews = new Set<string>()
 const forcedLargeStructurePreviews = new Set<string>()
+const forcedLargeImagePreviews = new Set<string>()
 
 type WorkPanelKind = 'preview' | 'queue' | 'plugin'
-type PreviewMode = 'structure' | 'text'
+type PreviewMode = 'structure' | 'text' | 'image' | 'frequencies' | 'volume'
 type WorkPanel = {
   id: string
   kind: WorkPanelKind
@@ -1479,12 +1474,15 @@ const visibleItems = computed(() => {
     return true
   })
 })
-const logPath = computed(() => selectedItems.value.find(item => item.type === 'file')?.path ?? null)
+const logPath = computed(() => selectedItems.value.find(isTailCandidate)?.path ?? null)
 const structurePreviewCandidate = computed(() => {
   if (previewCandidate.value) return isStructureCandidate(previewCandidate.value) || providerLightMatchExists(previewCandidate.value)
   if (previewMode.value === 'structure') return Boolean(asePreview.value)
   return preview.value?.preview_type === 'structure' || false
 })
+function scientificKind(item: FileItem | null | undefined) {
+  return item ? scientificPreviewKind(item.path, item.preview_type, item.format) : null
+}
 const activeWorkPanel = computed(() => workPanels.value.find(panel => panel.id === activeWorkPanelId.value) ?? null)
 const pluginPanelCommands = computed(() =>
   pluginManifests.value.flatMap(plugin =>
@@ -1507,6 +1505,10 @@ function isHiddenItem(item: FileItem) {
 
 function isStructureCandidate(item: FileItem) {
   return isStructurePreviewItem(item)
+}
+
+function isImageCandidate(item: FileItem | null | undefined) {
+  return Boolean(item && isImagePreviewItem(item))
 }
 
 function panelTitle(panel: WorkPanel) {
@@ -1767,6 +1769,18 @@ function cancelPathEdit() {
 
 const companionNavigationSerials = new Map<string, number>()
 
+const directoryRefresh = createDirectoryRefresh(
+  () => loadingFiles.value ? null : listing.value,
+  path => listFiles(path, { refresh: true }),
+  result => {
+    const restored = restoreSelection(result.items, selectedItems.value, selectedItem.value)
+    applyPaneListing(activePane.value, result)
+    setSelection(restored.items, restored.primary)
+    markPathStale(result.path, activePane.value.id)
+  }
+)
+watch(() => activePane.value.id, directoryRefresh.cancel, { flush: 'sync' })
+
 async function loadDirectory(
   path?: string | null,
   options: {
@@ -1779,6 +1793,7 @@ async function loadDirectory(
   } = {}
 ) {
   const pane = options.targetPane ?? activePane.value
+  if (pane.id === activePane.value.id) directoryRefresh.cancel()
   const previousPath = pane.path
   const serial = nextPaneRequestSerial(pane.id)
   const syncTerminal = options.syncTerminal !== false && pane.kind === 'companion' && pane.linked && pane.ownerTerminalTabId
@@ -2327,19 +2342,23 @@ async function openHistoryPath(path: string) {
   await loadDirectory(path, { recordHistory: false, targetPane: pane })
 }
 
-async function openItem(item: FileItem) {
-  setSelection([item], item)
-  if (item.type === 'directory' && !isStructureBundleDirectory(item)) {
-    await loadDirectory(item.path, { recordHistory: true })
+async function handleOpenItem(clicked: FileItem) {
+  const previewSerial = previewRequestSerial
+  let item: FileItem | null | undefined
+  try {
+    item = await directoryRefresh.beforeOpen(clicked)
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, 'message.directoryLoadFailed'))
     return
   }
-  await previewFile(item)
-}
-
-async function handleOpenItem(item: FileItem) {
+  if (item === null || previewSerial !== previewRequestSerial) return
+  if (!item) {
+    ElMessage.warning(t('api.fileNotFound', { path: clicked.path }))
+    return
+  }
   setSelection([item], item)
   if (item.type === 'directory' && !isStructureBundleDirectory(item)) {
-    await loadDirectory(item.path, { recordHistory: true })
+    await loadDirectory(item.path, { recordHistory: true, refresh: true })
     return
   }
   await selectPreviewFileForRefresh(item)
@@ -2391,23 +2410,30 @@ function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError')
 }
 
-function upsertActivePreviewTab(path: string, item: FileItem | null, options: { resetDraft?: boolean } = {}) {
+function upsertActivePreviewTab(path: string, item: FileItem | null, options: { reloaded?: boolean } = {}) {
   const name = pathLeafName(path) || path
+  const comparablePath = normalizeComparablePath(path)
   const existing =
-    previewTabs.value.find(tab => tab.id === activePreviewTabId.value && tab.path === path) ??
-    previewTabs.value.find(tab => tab.path === path)
+    previewTabs.value.find(tab => tab.id === activePreviewTabId.value && normalizeComparablePath(tab.path) === comparablePath) ??
+    previewTabs.value.find(tab => normalizeComparablePath(tab.path) === comparablePath)
   if (existing) {
     existing.item = item ?? existing.item
-    if (item) existing.fileVersion = { mtime: item.mtime, size: item.size }
-    existing.file = preview.value?.path === path ? preview.value : existing.file
-    existing.aseStructure = asePreview.value?.path === path ? asePreview.value : existing.aseStructure
+    if (options.reloaded) {
+      if (item) recordPreviewVersion(existing, item)
+      else void resetPreviewVersion(existing)
+    }
+  if (previewMode.value === 'text' || previewMode.value === 'image') existing.file = preview.value
+    else if (previewMode.value === 'frequencies' || previewMode.value === 'volume') existing.file = null
+    if (existing.imageUrl && existing.imageUrl !== previewImageUrl.value && previewCandidate.value?.path === path) URL.revokeObjectURL(existing.imageUrl)
+    existing.imageUrl = previewCandidate.value?.path === path ? previewImageUrl.value : existing.imageUrl
+    if (previewMode.value === 'structure') existing.aseStructure = asePreview.value
     existing.mode = previewMode.value
     existing.previewError = previewError.value
     existing.structureSource = currentStructureSource.value
-    if (options.resetDraft) {
-      existing.draft = existing.file?.content ?? null
-      existing.dirty = false
-      existing.editingEnabled = false
+    if (options.reloaded) {
+      if (previewMode.value === 'structure') existing.file = preview.value = null
+      else existing.aseStructure = asePreview.value = null
+      Object.assign(existing, loadedDraft(existing.file?.content ?? null))
     }
     activePreviewTabId.value = existing.id
     return
@@ -2417,12 +2443,12 @@ function upsertActivePreviewTab(path: string, item: FileItem | null, options: { 
     path,
     name,
     item,
-    file: preview.value?.path === path ? preview.value : null,
-    aseStructure: asePreview.value?.path === path ? asePreview.value : null,
+    file: preview.value,
+    imageUrl: previewImageUrl.value,
+    aseStructure: asePreview.value,
     mode: previewMode.value,
-    draft: preview.value?.path === path ? preview.value.content : null,
-    dirty: false,
-    editingEnabled: false,
+    ...loadedDraft(preview.value?.content ?? null),
+    externalChanged: false,
     previewError: previewError.value,
     structureSource: currentStructureSource.value,
     fileVersion: item ? { mtime: item.mtime, size: item.size } : null
@@ -2434,6 +2460,7 @@ function upsertActivePreviewTab(path: string, item: FileItem | null, options: { 
   }
   previewTabs.value = next
   activePreviewTabId.value = record.id
+  if (!item && activePreviewTab.value) void resetPreviewVersion(activePreviewTab.value)
 }
 
 function selectPreviewTab(tabId: string) {
@@ -2443,6 +2470,7 @@ function selectPreviewTab(tabId: string) {
   activePreviewTabId.value = tab.id
   previewCandidate.value = tab.item
   preview.value = tab.file
+  previewImageUrl.value = tab.imageUrl
   asePreview.value = tab.aseStructure
   previewMode.value = tab.mode
   previewError.value = tab.previewError
@@ -2450,29 +2478,24 @@ function selectPreviewTab(tabId: string) {
   openBuiltinPanel('preview')
 }
 
+async function copyPreviewTabPath(path: string) {
+  try {
+    await copyTextToClipboard(path)
+    ElMessage.success(t('message.pathCopied'))
+  } catch {
+    ElMessage.error(t('message.clipboardFailed'))
+  }
+}
+
 async function selectPreviewFileForRefresh(item: FileItem) {
-  const existing = previewTabs.value.find(tab => tab.path === item.path)
+  const comparablePath = normalizeComparablePath(item.path)
+  const existing = previewTabs.value.find(tab => normalizeComparablePath(tab.path) === comparablePath)
   if (!existing) {
     await previewFile(item)
     return
   }
-  const parent = parentDirectoryPath(item.path)
-  let latestItem = item
-  if (parent) {
-    try {
-      const listing = await listFiles(parent, { refresh: true })
-      latestItem = listing.items.find(candidate => normalizeComparablePath(candidate.path) === normalizeComparablePath(item.path)) ?? item
-    } catch {
-      // Keep the currently listed item as a fallback when metadata refresh fails.
-    }
-  }
-  const changed = hasPreviewFileChanged(existing.fileVersion, latestItem)
-  existing.item = latestItem
-  if (!changed) {
-    existing.fileVersion = { mtime: latestItem.mtime, size: latestItem.size }
-  }
   selectPreviewTab(existing.id)
-  if (changed && !existing.dirty) await previewFile(latestItem, { refreshExisting: true })
+  if (checkPreviewOnOpen(existing, item)) await previewFile(item, { refreshExisting: true })
 }
 
 async function closePreviewTab(tabId: string) {
@@ -2505,6 +2528,9 @@ async function closePreviewTabsByIds(tabIds: string[]) {
     ? previewTabs.value.findIndex(item => item.id === activePreviewTabId.value)
     : -1
   const next = previewTabs.value.filter(item => !targetSet.has(item.id))
+  for (const tab of targets) {
+    if (targetSet.has(tab.id) && tab.imageUrl) URL.revokeObjectURL(tab.imageUrl)
+  }
   if ((activePreviewTabId.value && targetSet.has(activePreviewTabId.value)) ||
       targets.some(tab => targetSet.has(tab.id) && tab.path === pendingPreviewPath)) {
     cancelPreviewRequest()
@@ -2517,6 +2543,7 @@ async function closePreviewTabsByIds(tabIds: string[]) {
     return
   }
   activePreviewTabId.value = null
+  revokePreviewImageUrl()
   preview.value = null
   asePreview.value = null
   previewCandidate.value = null
@@ -2575,6 +2602,7 @@ function reorderPreviewTab(sourceId: string, targetId: string) {
 function handlePreviewDraftChange(draft: string, dirty: boolean, editing: boolean) {
   const tab = activePreviewTab.value
   if (!tab) return
+  if (dirty && normalizeComparablePath(pendingPreviewPath) === normalizeComparablePath(tab.path)) cancelPreviewRequest()
   tab.draft = draft
   tab.dirty = dirty
   tab.editingEnabled = editing
@@ -2601,8 +2629,10 @@ function sendPreviewPathToCanvas(path: string) {
 
 async function previewFile(itemOrPath: FileItem | string, options: { auto?: boolean; refreshExisting?: boolean; editText?: boolean } = {}) {
   const path = typeof itemOrPath === 'string' ? itemOrPath : itemOrPath.path
-  const existingTab = previewTabs.value.find(tab => tab.path === path)
-  if (existingTab && !options.refreshExisting && !options.auto && (existingTab.dirty || existingTab.file || (!options.editText && existingTab.aseStructure))) {
+  const comparablePath = normalizeComparablePath(path)
+  const existingTab = previewTabs.value.find(tab => normalizeComparablePath(tab.path) === comparablePath)
+  const cached = existingTab && (existingTab.file || existingTab.imageUrl || (!options.editText && existingTab.aseStructure))
+  if (existingTab && (existingTab.dirty || (cached && !options.refreshExisting && !options.auto))) {
     if (options.editText && existingTab.file) {
       existingTab.mode = 'text'
       existingTab.editingEnabled = true
@@ -2620,10 +2650,11 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
 
   const { isCurrent: isCurrentRequest, finish } = beginPreviewRequest(path)
   try {
-    const provider = item && !options.editText ? await resolvePreviewProvider(item) : null
+    const provider = item && !options.editText && !isImageCandidate(item) && !scientificKind(item) ? await resolvePreviewProvider(item) : null
     if (!isCurrentRequest()) return
     const providerSource = provider ? providerStructureSource(provider) : null
     if (providerSource) {
+      revokePreviewImageUrl()
       const structure = await readStructurePreviewWithLargeConfirmation(path, providerSource, nextStructurePreviewSignal(), options)
       if (!isCurrentRequest()) return
       if (structure) {
@@ -2633,13 +2664,26 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
         if (preview.value?.path !== path) preview.value = null
         asePreview.value = structure
         previewError.value = null
-        upsertActivePreviewTab(path, item)
+        upsertActivePreviewTab(path, item, { reloaded: true })
         openBuiltinPanel('preview')
       }
       return
     }
 
+    if (item && !options.editText && scientificKind(item) === 'volume') {
+      revokePreviewImageUrl()
+      previewCandidate.value = item
+      preview.value = null
+      asePreview.value = null
+      previewMode.value = scientificKind(item)!
+      previewError.value = null
+      upsertActivePreviewTab(path, item, { reloaded: true })
+      openBuiltinPanel('preview')
+      return
+    }
+
     if (item && !options.editText && isStructureCandidate(item)) {
+      revokePreviewImageUrl()
       try {
         const structure = await readStructurePreviewWithLargeConfirmation(path, ASE_STRUCTURE_SOURCE, nextStructurePreviewSignal(), { ...options, format: item.format })
         if (!isCurrentRequest()) return
@@ -2650,7 +2694,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
           if (preview.value?.path !== path) preview.value = null
           asePreview.value = structure
           previewError.value = null
-          upsertActivePreviewTab(path, item)
+          upsertActivePreviewTab(path, item, { reloaded: true })
           openBuiltinPanel('preview')
         }
         return
@@ -2663,16 +2707,37 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
       }
     }
 
+    if (item && !options.editText && isImageCandidate(item)) {
+      const imageUrl = await readImagePreviewWithLargeConfirmation(path, { ...options, isCurrent: isCurrentRequest })
+      if (!isCurrentRequest()) {
+        if (imageUrl) URL.revokeObjectURL(imageUrl)
+        return
+      }
+      if (imageUrl) {
+        previewCandidate.value = item
+        preview.value = { path, name: item.name, content: '', encoding: 'binary', preview_type: 'image', format: item.format ?? null, size: item.size ?? 0 }
+        previewImageUrl.value = imageUrl
+        previewMode.value = 'image'
+        asePreview.value = null
+        previewError.value = null
+        upsertActivePreviewTab(path, item, { reloaded: true })
+        openBuiltinPanel('preview')
+      }
+      return
+    }
+
     const file = await readTextPreviewWithLargeConfirmation(path, { ...options, isCurrent: isCurrentRequest })
     if (!isCurrentRequest()) return
     if (file) {
+      revokePreviewImageUrl()
+      previewImageUrl.value = null
       previewCandidate.value = item
       preview.value = file
       previewMode.value = 'text'
       if (asePreview.value?.path !== path) asePreview.value = null
       currentStructureSource.value = ASE_STRUCTURE_SOURCE
       previewError.value = null
-      upsertActivePreviewTab(path, item)
+      upsertActivePreviewTab(path, item, { reloaded: true })
       if (options.editText && activePreviewTab.value) activePreviewTab.value.editingEnabled = true
       openBuiltinPanel('preview')
     }
@@ -2686,6 +2751,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
 function currentPreviewPath() {
   const candidatePath = previewCandidate.value?.path
   if (candidatePath) return candidatePath
+  if (previewMode.value === 'frequencies' || previewMode.value === 'volume') return activePreviewTab.value?.path ?? null
   if (previewMode.value === 'structure') return asePreview.value?.path ?? preview.value?.path ?? null
   return preview.value?.path ?? asePreview.value?.path ?? null
 }
@@ -2702,8 +2768,29 @@ function structurePreviewMatches(path: string, source: StructureSource) {
 
 async function loadTextPreview() {
   const path = currentPreviewPath()
-  if (!path || preview.value?.path === path) return
+  if (!path || (preview.value?.path === path && preview.value.preview_type !== 'image')) return
   await readTextPreview(path)
+}
+
+async function readImagePreview(path: string) {
+  if (!path) return
+  const { isCurrent, finish } = beginPreviewRequest(path)
+  try {
+    const imageUrl = await readImagePreviewWithLargeConfirmation(path, { isCurrent })
+    if (!isCurrent()) {
+      if (imageUrl) URL.revokeObjectURL(imageUrl)
+      return
+    }
+    if (imageUrl) {
+      revokePreviewImageUrl()
+      previewImageUrl.value = imageUrl
+      upsertActivePreviewTab(path, null, { reloaded: true })
+    }
+  } catch (error) {
+    if (isCurrent()) ElMessage.error(previewApiErrorMessage(error))
+  } finally {
+    finish()
+  }
 }
 
 async function refreshTextPreview() {
@@ -2712,7 +2799,12 @@ async function refreshTextPreview() {
   await readTextPreview(path)
 }
 
-async function refreshPreview() {
+async function refreshPreview(discardDraft = false) {
+  if (activePreviewTab.value?.dirty && !discardDraft) return
+  if (previewMode.value === 'image') {
+    await readImagePreview(currentPreviewPath() ?? '')
+    return
+  }
   if (previewMode.value === 'structure') {
     await refreshStructurePreview()
     return
@@ -2726,7 +2818,7 @@ async function readTextPreview(path: string) {
     const file = await readTextPreviewWithLargeConfirmation(path, { isCurrent })
     if (file && isCurrent()) {
       preview.value = file
-      upsertActivePreviewTab(path, previewCandidate.value, { resetDraft: true })
+      upsertActivePreviewTab(path, null, { reloaded: true })
       openBuiltinPanel('preview')
     }
   } catch (error) {
@@ -2774,7 +2866,7 @@ async function refreshStructurePreview() {
     if (!isCurrentRequest()) return
     if (structure) {
       asePreview.value = structure
-      upsertActivePreviewTab(path, previewCandidate.value)
+      upsertActivePreviewTab(path, null, { reloaded: true })
       openBuiltinPanel('preview')
     }
   } catch (error) {
@@ -2797,6 +2889,26 @@ async function readTextPreviewWithLargeConfirmation(path: string, options: { aut
     forcedLargeTextPreviews.add(path)
     return readFile(path, true)
   }
+}
+
+async function readImagePreviewWithLargeConfirmation(path: string, options: { auto?: boolean; isCurrent?: () => boolean } = {}) {
+  const force = forcedLargeImagePreviews.has(path)
+  try {
+    return URL.createObjectURL((await readImage(path, force)).blob)
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'IMAGE_TOO_MANY_PIXELS') throw error
+    if (!isLargePreviewError(error, 'IMAGE_TOO_LARGE')) throw error
+    if (options.auto || options.isCurrent?.() === false) return null
+    if (!await confirmLargePreview(error, 'image') || options.isCurrent?.() === false) return null
+    forcedLargeImagePreviews.add(path)
+    return URL.createObjectURL((await readImage(path, true)).blob)
+  }
+}
+
+function revokePreviewImageUrl() {
+  if (!previewImageUrl.value) return
+  URL.revokeObjectURL(previewImageUrl.value)
+  previewImageUrl.value = null
 }
 
 async function readStructurePreviewWithLargeConfirmation(
@@ -2832,32 +2944,32 @@ function setPreviewMode(mode: PreviewMode) {
 async function ensurePreviewModeLoaded(mode: PreviewMode) {
   if (mode === 'text') {
     await loadTextPreview()
-  } else {
+  } else if (mode === 'structure') {
     await loadStructurePreview()
+  } else if (mode === 'frequencies' || mode === 'volume') {
+    return
+  } else {
+    await readImagePreview(currentPreviewPath() ?? '')
   }
 }
 
 async function savePreview(content: string) {
   if (!preview.value) return
+  const savingTab = activePreviewTab.value
   const path = preview.value.path
   try {
     await writeFile(path, normalizeTextLineEndings(content))
     ElMessage.success(t('message.saved'))
     const file = await readTextPreviewWithLargeConfirmation(path)
     if (file) {
-      preview.value = file
-      const matchingTabs = previewTabs.value.filter(item => item.path === path)
+      const matchingTabs = previewTabs.value.filter(item => item.path === (savingTab?.path ?? path))
       for (const tab of matchingTabs) {
+        if (tab.dirty && (tab !== savingTab || tab.draft !== content)) continue
         tab.file = file
-        const parent = parentDirectoryPath(path)
-        const currentItem = parent
-          ? (listing.value?.items ?? []).find(item => normalizeComparablePath(item.path) === normalizeComparablePath(path))
-          : null
-        if (currentItem) tab.fileVersion = { mtime: currentItem.mtime, size: currentItem.size }
-        if (tab.id === activePreviewTabId.value || !tab.dirty) {
-          tab.draft = file.content
-          tab.dirty = false
-        }
+        if (tab === activePreviewTab.value) preview.value = file
+        tab.draft = file.content
+        tab.dirty = false
+        void resetPreviewVersion(tab)
       }
     }
   } catch (error) {
@@ -2883,21 +2995,6 @@ function openBlankContextMenu(event: MouseEvent) {
     blank: true,
     item: null
   }
-}
-
-function canLauncherOpenItem(item: FileItem, mode: 'default' | 'text') {
-  if (item.type !== 'file') return false
-  const capabilities = launcherBridgeCapabilities.value
-  if (!capabilities?.enabled) return false
-  const hasFeature = mode === 'default'
-    ? Boolean(capabilities.features.open_default && capabilities.endpoints.open)
-    : Boolean(capabilities.features.open_text && capabilities.endpoints.open_text)
-  if (!hasFeature) return false
-  return isPathInsideWorkspace(item.path, launcherWorkspaceRoot())
-}
-
-function launcherWorkspaceRoot() {
-  return systemInfo.value?.workspace_root || launcherBridgeCapabilities.value?.workspace_root || ''
 }
 
 async function openContextAsFolder() {
@@ -2931,38 +3028,6 @@ function sendContextItemToCanvas() {
     previewType: item.preview_type,
     format: item.format
   })
-}
-
-async function openContextWithLocalApp() {
-  const item = contextMenu.value.item
-  if (item?.type !== 'file') return
-  closeContextMenu()
-  if (!canLauncherOpenItem(item, 'default')) {
-    await previewFile(item)
-    return
-  }
-  try {
-    await openWithLocalApp(item.path)
-    ElMessage.success(t('message.localOpenStarted'))
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : t('message.localOpenFailed'))
-  }
-}
-
-async function openContextWithNotepad() {
-  const item = contextMenu.value.item
-  if (!item || item.type !== 'file') return
-  closeContextMenu()
-  if (!canLauncherOpenItem(item, 'text')) {
-    if (item.preview_type === 'text') await previewFile(item, { editText: true })
-    return
-  }
-  try {
-    await openWithNotepad(item.path)
-    ElMessage.success(t('message.localOpenStarted'))
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : t('message.localOpenFailed'))
-  }
 }
 
 async function loadLauncherBridge() {
@@ -3520,9 +3585,14 @@ watch(logCollapsed, () => {
 })
 
 onBeforeUnmount(() => {
+  directoryRefresh.cancel()
   mounted = false
   ++autoOpenRequestSerial
   cancelPreviewRequest()
+  for (const tab of previewTabs.value) {
+    if (tab.imageUrl) URL.revokeObjectURL(tab.imageUrl)
+  }
+  revokePreviewImageUrl()
   cancelViewerWarmup?.()
   if (uploadConflictDialog.value.resolve) chooseUploadConflict('cancel')
   stopResize()

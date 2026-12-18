@@ -16,17 +16,40 @@
           </el-tooltip>
         </template>
       </el-input>
+      <el-button
+        v-if="scienceKind"
+        size="small"
+        :type="showScience ? 'primary' : 'default'"
+        :disabled="dirty"
+        :title="dirty ? t('preview.statusUnsaved') : undefined"
+        @click="toggleScience"
+      >
+        {{ showScience ? t('science.original') : t(scienceKind === 'volume' ? 'science.surface' : 'science.frequencies') }}
+      </el-button>
     </div>
+    <ScientificPreview
+      v-if="showScience && scienceKind"
+      :key="activePath"
+      :path="activePath"
+      :kind="scienceKind"
+      @dragover="handlePreviewDragOver"
+      @drop="handlePreviewDrop"
+    />
     <FilePreview
+      v-else
       :file="preview"
+      :image-url="previewImageUrl"
       :ase-structure="asePreview"
       :mode="previewMode"
       :loading="loading"
+      :file-updated="tracked.externalChanged"
       :structure-candidate="structureCandidate"
+      :image-candidate="imageCandidate"
       :structure-error="previewError"
       :initial-editing="Boolean(preview && preview.path === initialEditingPath)"
       @update:mode="setPreviewMode"
       @refresh="refreshPreview"
+      @draft-change="handleDraftChange"
       @save="savePreview"
       @dragover="handlePreviewDragOver"
       @drop="handlePreviewDrop"
@@ -35,12 +58,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ArrowRight } from '@element-plus/icons-vue'
-import { readFile, writeFile, type FileItem, type FileReadResponse, type PreviewType } from '../../api/files'
+import { readFile, readImage, writeFile, type FileItem, type FileReadResponse, type PreviewType } from '../../api/files'
 import { hasChemSSHFileDrag, readChemSSHFileDrag } from '../../api/fileDrag'
-import { extensionFromName, isBinaryStructureFile, isStructurePreviewPath, pathBaseName } from '../../api/fileTypes'
+import { extensionFromName, isBinaryStructureFile, isImagePreviewPath, isStructurePreviewPath, pathBaseName, scientificPreviewKind } from '../../api/fileTypes'
 import {
   type FilePreviewProvider,
   type PreviewProbeResponse,
@@ -57,8 +80,11 @@ import { request } from '../../api/http'
 import { t } from '../../i18n'
 import type { AsePreviewResponse, StructureSource } from '../../types/structure'
 import FilePreview from '../FilePreview.vue'
+import ScientificPreview from './ScientificPreview.vue'
+import { resetPreviewVersion, usePreviewMonitor } from '../../composables/usePreviewMonitor'
+import type { TrackedPreview } from '../../utils/previewFreshness'
 
-type PreviewMode = 'structure' | 'text'
+type PreviewMode = 'structure' | 'text' | 'image' | 'frequencies' | 'volume'
 type PreviewMetadata = {
   previewType?: PreviewType | null
   format?: string | null
@@ -77,12 +103,25 @@ const emit = defineEmits<{
 }>()
 
 const pathInput = ref(props.path ?? '')
+const activePath = ref('')
+const dirty = ref(false)
+const showScience = ref(false)
+const scienceKind = computed(() => scientificPreviewKind(activePath.value, metadataPreviewType(activePath.value), structureFormat(activePath.value)))
 const preview = ref<FileReadResponse | null>(null)
+const previewImageUrl = ref<string | null>(null)
 const asePreview = ref<AsePreviewResponse | null>(null)
 const currentStructureSource = ref<StructureSource>(ASE_STRUCTURE_SOURCE)
 const previewMode = ref<PreviewMode>('text')
 const previewError = ref<string | null>(null)
 const loading = ref(false)
+const tracked = reactive<TrackedPreview>({ path: '', fileVersion: null, externalChanged: false })
+usePreviewMonitor(() => !showScience.value && tracked.path ? [tracked] : [])
+watch(() => previewMode.value === 'structure' ? asePreview.value : preview.value, loaded => {
+  const path = loaded?.path
+  tracked.path = path ?? ''
+  if (path) void resetPreviewVersion(tracked)
+  else tracked.externalChanged = false
+})
 const localMetadataPath = ref<string | null>(null)
 const localPreviewType = ref<PreviewType | null>(null)
 const localFormat = ref<string | null>(null)
@@ -92,6 +131,7 @@ let previewRequestSerial = 0
 let structurePreviewAbortController: AbortController | null = null
 
 const structureCandidate = computed(() => Boolean(pathInput.value && isStructureCandidate(pathInput.value)))
+const imageCandidate = computed(() => Boolean(pathInput.value && isImagePreviewPath(pathInput.value, metadataPreviewType(pathInput.value))))
 
 function abortStructurePreviewRequest() {
   structurePreviewAbortController?.abort()
@@ -119,20 +159,38 @@ watch(
       if (pathInput.value || preview.value || asePreview.value) void openPath('')
       return
     }
-    const hasLoadedContent = preview.value || asePreview.value
-    const metadataChanged = metadataPreviewType(path) !== previewType || structureFormat(path) !== format
-    if (path === pathInput.value && hasLoadedContent && !metadataChanged) return
+    const metadataChanged = metadataPreviewType(path) !== (previewType ?? null) || structureFormat(path) !== (format ?? null)
+    if (path === activePath.value && !metadataChanged) return
     pathInput.value = path
     void openPath(path, { previewType, format })
   },
   { immediate: true }
 )
 
-async function openPath(path: string, metadata?: PreviewMetadata) {
+function toggleScience() {
+  if (dirty.value) return
+  pathInput.value = activePath.value
+  if (showScience.value) {
+    const path = activePath.value
+    void openPath(path, { previewType: metadataPreviewType(path), format: structureFormat(path) }, true)
+    return
+  }
+  previewRequestSerial++
+  abortStructurePreviewRequest()
+  loading.value = false
+  showScience.value = true
+}
+
+async function openPath(path: string, metadata?: PreviewMetadata, original = false) {
   const nextPath = path.trim()
+  if (dirty.value && nextPath === activePath.value) return
+  activePath.value = nextPath
+  dirty.value = false
+  showScience.value = false
   if (!nextPath) {
     previewRequestSerial += 1
     preview.value = null
+    clearImageUrl()
     asePreview.value = null
     currentStructureSource.value = ASE_STRUCTURE_SOURCE
     clearLocalMetadata()
@@ -146,15 +204,21 @@ async function openPath(path: string, metadata?: PreviewMetadata) {
   const requestId = ++previewRequestSerial
   const isCurrentRequest = () => requestId === previewRequestSerial
   abortStructurePreviewRequest()
+  clearImageUrl()
   applyLocalMetadata(nextPath, metadata)
   pathInput.value = nextPath
   emit('path-change', nextPath, metadata)
   loading.value = true
   previewError.value = null
   try {
-    // Try plugin preview provider first
     const editText = nextPath === props.initialEditingPath
-    const provider = editText ? null : await resolvePreviewProviderByPath(nextPath)
+    if (!original && !editText && scienceKind.value === 'volume') {
+      preview.value = null
+      asePreview.value = null
+      showScience.value = true
+      return
+    }
+    const provider = editText || imageCandidate.value ? null : await resolvePreviewProviderByPath(nextPath)
     if (!isCurrentRequest()) return
     const providerSource = provider ? providerStructureSource(provider) : null
     if (providerSource) {
@@ -167,7 +231,20 @@ async function openPath(path: string, metadata?: PreviewMetadata) {
       return
     }
 
+    if (!editText && imageCandidate.value) {
+      previewImageUrl.value = await readImageWithConfirmation(nextPath)
+      if (!isCurrentRequest()) {
+        clearImageUrl()
+        return
+      }
+      preview.value = { path: nextPath, name: pathBaseName(nextPath), content: '', encoding: 'binary', preview_type: 'image', format: null, size: 0 }
+      asePreview.value = null
+      previewMode.value = 'image'
+      return
+    }
+
     if (!editText && isStructureCandidate(nextPath)) {
+      clearImageUrl()
       currentStructureSource.value = ASE_STRUCTURE_SOURCE
       previewMode.value = 'structure'
       if (preview.value?.path !== nextPath) preview.value = null
@@ -187,6 +264,7 @@ async function openPath(path: string, metadata?: PreviewMetadata) {
       }
     }
     currentStructureSource.value = ASE_STRUCTURE_SOURCE
+    clearImageUrl()
     const file = await readTextWithConfirmation(nextPath)
     if (!isCurrentRequest()) return
     preview.value = file
@@ -202,12 +280,49 @@ async function openPath(path: string, metadata?: PreviewMetadata) {
   }
 }
 
+function handleDraftChange(_draft: string, changed: boolean) {
+  dirty.value = changed
+  if (!changed || !loading.value) return
+  previewRequestSerial++
+  abortStructurePreviewRequest()
+  loading.value = false
+}
+
 async function refreshPreview() {
-  if (!pathInput.value) return
-  await openPath(pathInput.value, {
-    previewType: metadataPreviewType(pathInput.value),
-    format: structureFormat(pathInput.value)
-  })
+  const path = tracked.path || pathInput.value
+  if (!path) return
+  const requestId = ++previewRequestSerial
+  abortStructurePreviewRequest()
+  loading.value = true
+  try {
+    if (previewMode.value === 'text') {
+      const file = await readTextWithConfirmation(path)
+      if (!file || requestId !== previewRequestSerial) return
+      preview.value = file
+      dirty.value = false
+      asePreview.value = null
+    } else if (previewMode.value === 'image') {
+      const url = await readImageWithConfirmation(path)
+      if (!url) return
+      if (requestId !== previewRequestSerial) {
+        URL.revokeObjectURL(url)
+        return
+      }
+      clearImageUrl()
+      previewImageUrl.value = url
+      void resetPreviewVersion(tracked)
+    } else {
+      const structure = await readStructureWithConfirmation(path, currentStructureSource.value, structureFormat(path), nextStructurePreviewSignal())
+      if (!structure || requestId !== previewRequestSerial) return
+      asePreview.value = structure
+      preview.value = null
+    }
+    previewError.value = null
+  } catch (error) {
+    if (requestId === previewRequestSerial && !isAbortError(error)) ElMessage.error(previewApiErrorMessage(error))
+  } finally {
+    if (requestId === previewRequestSerial) loading.value = false
+  }
 }
 
 async function setPreviewMode(mode: PreviewMode) {
@@ -223,7 +338,15 @@ async function setPreviewMode(mode: PreviewMode) {
       const structure = await readStructureWithConfirmation(path, currentStructureSource.value, structureFormat(path), nextStructurePreviewSignal())
       if (!isCurrentRequest()) return
       if (structure) asePreview.value = structure
-    } else if (!preview.value || preview.value.path !== path) {
+    } else if (mode === 'image') {
+      clearImageUrl()
+      previewImageUrl.value = await readImageWithConfirmation(path)
+      if (!isCurrentRequest()) {
+        clearImageUrl()
+        return
+      }
+    } else if (!preview.value || preview.value.path !== path || preview.value.preview_type === 'image') {
+      clearImageUrl()
       const file = await readTextWithConfirmation(path)
       if (!isCurrentRequest()) return
       preview.value = file
@@ -249,6 +372,7 @@ async function savePreview(content: string) {
     const file = await readTextWithConfirmation(path)
     if (!isCurrentRequest()) return
     preview.value = file
+    dirty.value = false
   } catch (error) {
     if (!isCurrentRequest()) return
     ElMessage.error(error instanceof Error ? error.message : t('message.saveFailed'))
@@ -265,6 +389,22 @@ async function readTextWithConfirmation(path: string) {
     forcedText.add(path)
     return readFile(path, true)
   }
+}
+
+async function readImageWithConfirmation(path: string, force = false): Promise<string | null> {
+  try {
+    return URL.createObjectURL((await readImage(path, force)).blob)
+  } catch (error) {
+    if (!isLargePreviewError(error, 'IMAGE_TOO_LARGE')) throw error
+    if (!await confirmLargePreview(error, 'image')) return null
+    return readImageWithConfirmation(path, true)
+  }
+}
+
+function clearImageUrl() {
+  if (!previewImageUrl.value) return
+  URL.revokeObjectURL(previewImageUrl.value)
+  previewImageUrl.value = null
 }
 
 async function readStructureWithConfirmation(path: string, source: StructureSource, format?: string | null, signal?: AbortSignal) {
@@ -303,6 +443,12 @@ function structureFormat(path: string) {
 function isStructureCandidate(path: string) {
   return isStructurePreviewPath(path, metadataPreviewType(path))
 }
+
+onBeforeUnmount(() => {
+  previewRequestSerial++
+  abortStructurePreviewRequest()
+  clearImageUrl()
+})
 
 function applyLocalMetadata(path: string, metadata?: PreviewMetadata) {
   if (!metadata) {

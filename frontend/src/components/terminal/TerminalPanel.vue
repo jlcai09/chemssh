@@ -1,10 +1,10 @@
 <template>
   <Teleport to="body" :disabled="!largeOpen">
     <div class="terminal-panel" :class="{ 'is-large': largeOpen }" ref="terminalPanelRef">
+      <div class="terminal-tabs" :class="{ 'is-overflowing': tabsOverflowing }">
       <div
+        class="terminal-tab-strip"
         ref="tabsRef"
-        class="terminal-tabs"
-        :class="{ 'is-overflowing': tabsOverflowing }"
         role="tablist"
         :aria-label="t('terminal.title')"
       >
@@ -132,8 +132,10 @@
           </el-tooltip>
         </span>
       </div>
+      </div>
 
-      <button class="terminal-tab-new" type="button" :aria-label="t('terminal.newTab')" @click="createTab()">
+      <div class="terminal-tab-tools" role="toolbar" :aria-label="t('terminal.tools')">
+      <button class="terminal-tab-new" type="button" :aria-label="t('terminal.newTab')" :title="t('terminal.newTab')" @click="createTab()">
         <el-icon><Plus /></el-icon>
       </button>
       <el-dropdown
@@ -142,7 +144,7 @@
         popper-class="terminal-tools-dropdown"
         @command="handleTerminalToolCommand"
       >
-        <button class="terminal-tab-settings terminal-tab-tools" type="button" :aria-label="t('terminal.tools')">
+        <button class="terminal-tab-settings" type="button" :aria-label="t('terminal.tools')" :title="t('terminal.tools')">
           <el-icon><MoreFilled /></el-icon>
         </button>
         <template #dropdown>
@@ -164,7 +166,7 @@
       </el-dropdown>
       <el-popover trigger="click" placement="top-end" :width="280" popper-class="terminal-settings-popper">
         <template #reference>
-          <button class="terminal-tab-settings" type="button" :aria-label="t('terminal.settings')">
+          <button class="terminal-tab-settings" type="button" :aria-label="t('terminal.settings')" :title="t('terminal.settings')">
             <el-icon><Setting /></el-icon>
           </button>
         </template>
@@ -214,6 +216,7 @@
           </div>
         </div>
       </el-popover>
+      </div>
       <el-tooltip :content="largeOpen ? t('terminal.exitLarge') : t('terminal.openLarge')" placement="top" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
         <button class="terminal-tab-settings terminal-tab-large" type="button" :aria-label="largeOpen ? t('terminal.exitLarge') : t('terminal.openLarge')" @click="toggleLargeOpen">
           <el-icon><FullScreen /></el-icon>
@@ -931,6 +934,7 @@ async function ensureInitialTab(cwd?: string) {
 function activateTab(tabId: string) {
   activeTabId.value = tabId
   emitTerminalBindingSummary()
+  void nextTick(measureTabsOverflow)
 }
 
 function isHardwareWebglAvailable(): boolean {
@@ -2155,6 +2159,12 @@ function measureTabsOverflow() {
     return
   }
   tabsOverflowing.value = element.scrollWidth > element.clientWidth + 1
+  const active = element.querySelector<HTMLElement>('.terminal-tab.is-active')
+  if (active && active.offsetLeft < element.scrollLeft) {
+    element.scrollLeft = active.offsetLeft
+  } else if (active && active.offsetLeft + active.offsetWidth > element.scrollLeft + element.clientWidth) {
+    element.scrollLeft = active.offsetLeft + active.offsetWidth - element.clientWidth
+  }
 }
 
 function requestActiveTabFit() {

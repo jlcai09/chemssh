@@ -1,4 +1,5 @@
 import { frameFromTrajectoryStore } from './TrajectoryStore'
+import type { SurfaceMesh } from './isosurface'
 import {
   ATOM_MODE_DIM,
   ATOM_MODE_HIDDEN,
@@ -137,6 +138,7 @@ export class ChemSSHStructureViewer {
   private dpr = 1
   private center: Vec3 = [0, 0, 0]
   private sceneRadius = 1
+  private volumeBounds: number[][] | null = null
   private baseScale = 1
   private transform = createInitialTransform()
   private zoom = 1
@@ -223,10 +225,21 @@ export class ChemSSHStructureViewer {
 
   setStructure(frame: StructureFrame, options: SetStructureOptions = {}) {
     this.trajectory = null
+    this.volumeBounds = options.volumeBounds ?? null
     this.useSourceFrame(normalizeFrame(frame), {
       keepView: Boolean(options.keepView),
-      updateBounds: true
+      updateBounds: options.updateBounds ?? true
     })
+  }
+
+  setSurfaces(surfaces: SurfaceMesh[], opacity: number) {
+    this.renderer.setSurfaces(surfaces, opacity)
+    this.requestRender()
+  }
+
+  setSurfaceOpacity(opacity: number) {
+    this.renderer.setSurfaceOpacity(opacity)
+    this.requestRender()
   }
 
   setTrajectory(trajectory: TrajectoryStore, options: SetTrajectoryOptions = {}) {
@@ -1010,7 +1023,6 @@ export class ChemSSHStructureViewer {
 
   private structureScreenBounds() {
     const atoms = this.ensureProjectedAtoms()
-    if (!atoms.length) return null
     let left = Number.POSITIVE_INFINITY
     let right = Number.NEGATIVE_INFINITY
     let top = Number.POSITIVE_INFINITY
@@ -1021,6 +1033,14 @@ export class ChemSSHStructureViewer {
       top = Math.min(top, atom.y - atom.radius)
       bottom = Math.max(bottom, atom.y + atom.radius)
     }
+    for (const corner of this.volumeBounds ?? []) {
+      const projected = this.projectPoint(corner as Vec3)
+      left = Math.min(left, projected.x)
+      right = Math.max(right, projected.x)
+      top = Math.min(top, projected.y)
+      bottom = Math.max(bottom, projected.y)
+    }
+    if (!Number.isFinite(left)) return null
     return { left, right, top, bottom }
   }
 
@@ -1789,7 +1809,7 @@ export class ChemSSHStructureViewer {
   }
 
   private updateBounds() {
-    if (!this.frame?.nAtoms) {
+    if (!this.frame || (!this.frame.nAtoms && !this.volumeBounds)) {
       this.center = [0, 0, 0]
       this.sceneRadius = 1
       this.updateFitScale()
@@ -1812,6 +1832,14 @@ export class ChemSSHStructureViewer {
       maxX = Math.max(maxX, x)
       maxY = Math.max(maxY, y)
       maxZ = Math.max(maxZ, z)
+    }
+    for (const [column, row, layer] of this.volumeBounds ?? []) {
+      minX = Math.min(minX, column)
+      minY = Math.min(minY, row)
+      minZ = Math.min(minZ, layer)
+      maxX = Math.max(maxX, column)
+      maxY = Math.max(maxY, row)
+      maxZ = Math.max(maxZ, layer)
     }
     this.center = [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]
     const dx = maxX - minX

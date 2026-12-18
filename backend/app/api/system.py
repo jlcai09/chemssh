@@ -47,4 +47,5 @@ def system_identity(settings: Settings = Depends(get_settings_dependency)) -> Sy
         pid=os.getpid(),
         scheduler=resolve_scheduler_type(settings.scheduler.type),
         workspace_root=str(settings.workspace.root),
+        allow_outside_root=settings.workspace.allow_outside_root,
     )

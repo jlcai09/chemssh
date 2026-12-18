@@ -101,7 +101,8 @@ security:
   "project_version": "0.2.0",
   "pid": 12345,
   "scheduler": "slurm",
-  "workspace_root": "/home/user"
+  "workspace_root": "/home/user",
+  "allow_outside_root": false
 }
 ```
 
@@ -159,9 +160,19 @@ CLI 参数：
 - `link_broken`：目标不存在（`stat()` 失败但 `lstat()` 成功）。这类条目不再被列表跳过，`size` 为 `null`、`type` 记为 `file`，前端用红色徽标和「链接目标不存在」提示。
 - 指向目录的链接仍按目录列出（`type` 为 `directory`）；进入时仍检查目标是否在允许范围内。`workspace.allow_outside_root` 默认关闭；显式开启会解除工作区根目录限制，只适用于确实需要访问工作区外路径的部署。
 
+### `POST /api/files/versions`
+
+前端通过 `frontend/src/api/files.ts` 的 `readFileVersions(paths)` 批量查询预览文件元数据。请求为 `{"paths":["/workspace/input.inp","/workspace/missing"]}`，每次 1–128 项。响应按请求路径去重，例如 `{"/workspace/input.inp":{"mtime":"2026-01-01T00:00:00.123456+00:00","size":123},"/workspace/missing":null}`。后端逐项使用 `WorkspaceSecurity` 解析路径，不读取文件内容、不扫描父目录。文件大小单位为字节，目录仅返回自身修改时间、`size` 为 `null`；不可访问、已删除或越界的项返回 `null`，其余项仍可比较。
+
+工作台所有预览标签和画板预览窗口共用 10 秒定时器，按路径合批，上一轮未完成时跳过本轮。比较已加载版本的 `mtime` 和 `size`；发现变化只显示「文件已更新 / 重新加载」，不抢焦点、不覆盖内容。不可用项或请求失败保留原状态，后续继续检测。红点只代表未保存编辑，手动重载前需确认丢弃这些编辑。
+
 ### `GET /api/files/read?path=/workspace/project/input.inp&force=false`
 
 读取文本预览。默认大小上限由 `workspace.max_read_size_mb` 控制。遇到大文件时返回 `FILE_TOO_LARGE`，用户确认后前端可用 `force=true` 重试。
+
+### `GET /api/files/image?path=/workspace/project/plot.svg&force=false`
+
+读取图片预览原始字节，响应为对应 `image/*` 媒体类型，并设置 `Cache-Control: no-store`、下载 disposition、`nosniff` 与沙箱 CSP。支持 PNG/APNG、JPEG/JFIF、GIF、WebP、AVIF、BMP、ICO、SVG、TIFF。TIFF 在服务端解码并转为 PNG（限制 32 MP）；其他格式由浏览器解码。受 `workspace.max_read_size_mb` 限制，超限返回 `IMAGE_TOO_LARGE`；只有用户确认后才应使用 `force=true`。SVG 以 Blob URL 和受限响应头呈现，不以内联 HTML 插入页面。
 
 ### `POST /api/files/write`
 
@@ -337,6 +348,8 @@ CLI 参数：
 
 读取日志类文件末尾 N 行，适合 `.log`、`.out`、`slurm-*.out`、`OUTCAR`、`OSZICAR` 等。
 
+工作台与画板通过 `isTailCandidate()` 跳过图片，避免把 BMP 等二进制数据当作超长文本渲染。`LogViewer` 也会过滤历史布局中的图片路径。旧客户端直接请求图片的 Tail 时，后端在读取前返回 HTTP 415（`IMAGE_NOT_TAILABLE`）。双击图片仍通过 `readImage()` 打开预览。
+
 前端封装：`frontend/src/api/files.ts`。
 
 ## Launcher 本地文件联动
@@ -365,7 +378,7 @@ CLI 参数：
 }
 ```
 
-前端只使用能力声明中的端点，不保存 Launcher 的本地缓存路径，不传 profile id、SFTP session id、密码或 host key 参数。文件路径仍以 ChemSSH 的 `workspace_root` 做前端边界判断；真正的远程文件权限仍由 ChemSSH 后端和 Launcher bridge 各自校验。
+前端只使用能力声明中的端点，不保存 Launcher 的本地缓存路径，不传 profile id、SFTP session id、密码或 host key 参数。`FileOpenActions.vue` 通过 `canLauncherOpenItem()` 检查对应能力、端点和 `/api/system/info` 的工作区范围。打开根目录外的文件时，Launcher 从当前服务的 `/api/system/identity` 核实 `allow_outside_root`，仅显式为 `true` 时允许工作区外的绝对路径。旧服务缺少此字段时仍限制在 `workspace_root` 内。打开请求本身不能指定权限。
 
 ### 系统文件图标
 
@@ -375,10 +388,10 @@ CLI 参数：
 
 工作台文件管理器和画板文件管理器在右键普通文件时，根据能力在“复制路径”和“提交队列”之前显示：
 
-- `context.openLocal`：调用 `POST /api/chemssh-bridge/open`，请求体 `{ "path": "/workspace/project/input.inp" }`。
-- `context.openNotepad`：调用 `POST /api/chemssh-bridge/open-text`，请求体相同。
+- 「打开」通过 `openWithLocalApp()` 调用 `POST /api/chemssh-bridge/open`，请求体 `{ "path": "/workspace/project/input.inp" }`，用本地默认关联程序打开。
+- 「用记事本打开」通过 `openWithNotepad()` 调用 `POST /api/chemssh-bridge/open-text`，请求体相同，Windows 使用记事本，其他平台使用文本编辑器。
 
-目录不显示这两个动作。双击文件仍打开 ChemSSH 预览；本地打开只由右键菜单触发。打开请求成功后只提示已交给本地程序，失败时才显示错误。
+远程会话先通过 SFTP 同步到本地缓存再打开，沿用本地保存后的回传机制。本机会话直接打开文件。请求失败时显示错误，不自动切换到内置预览。目录不显示这两个动作。双击文件仍打开 ChemSSH 预览。
 
 Launcher 成功响应示例：
 
@@ -420,6 +433,17 @@ GET /api/chemssh-bridge/open-sync-events?after=<lastSeq>
 前端维护 `lastSeq`，页面隐藏时暂停轮询，恢复可见后继续请求。`App.vue` 负责轮询并通过 store 广播事件；`Workspace.vue` 与 `CanvasBoard.vue` 只消费这些广播结果并做局部刷新。`status="done"` 时取 `parentDirectory(remote_path)`：工作台只在该目录等于当前目录时刷新当前列表，画板复用 `refreshFileManagersForDirectories(paths)` 刷新所有打开了该目录的文件管理窗口。`status="error"` 只弹同步失败提示，不刷新列表，避免把错误同步状态误导为远程文件已更新。
 
 ## 结构预览
+
+### 工作区与画板：OUTCAR 振动频率与电子结构等值面
+
+工作区共用预览组件及画板预览窗口使用文件项的 `preview_type`、`format`，手动输入路径时由 `frontend/src/api/fileTypes.ts` 兜底。双击 OUTCAR 仍默认显示原结构，点击模式切换「频率」；常见电荷网格和 Cube 默认显示等值面。「文件预览」返回原结构或文本。未保存草稿仍遵循原有保护。两种科学视图都支持拖放、10 秒版本探测和手动重载，不会修改源文件。
+
+两个接口均使用工作区路径校验、结构预览开关和大小限制，`Cache-Control: no-store`。前端通过 `frontend/src/api/structures.ts` 调用，传入 `{signal}` 支持取消；收到 413 `STRUCTURE_FILE_TOO_LARGE` 需用户确认后才可用 `force=true` 重试。强制加载不会解除原子、向量、网格等限制。
+
+- `GET /api/structures/frequencies?path=OUTCAR&force=false`，调用 `readFrequencyPreview(path, force, {signal})`。JSON 为 `{symbols: string[], cell: number[][] | null, modes: [{index, imaginary, thz, cm, mev, positions?, vectors?}]}`。读取最后一组从 1 开始编号的 `f =` / `f/i=` 数据；`cm` 单位 cm⁻¹，虚频由 `imaginary` 指示而非负号。无频率时 `modes` 为空，缺少完整位移时只显示数值。最多 3 万模式、30 万行位移。默认选中首个虚频，可仅看虚频。播放以最大原子位移归一化并按用户指定的 Å 振幅往复演示，不是按物理时间进行动力学模拟。
+- `GET /api/structures/volume?path=CHGCAR_diff&force=false`，调用 `readVolumePreview(path, force, {signal})`。返回 `application/octet-stream`：4 字节小端无符号 JSON 字节数、UTF-8 JSON、按 `shape` 排列的 Float32LE 标量（Z 最快）。包装器返回 `{metadata, values}`。元数据为 `{format, periodic, source_shape, shape, axes, origin, cell, symbols, positions, min, max}`；坐标单位 Å，采样点位置为 `origin + Σ axes[d][i_d] * cell[d]`，支持非正交轴。`min/max` 为采样范围。每轴最多采样 112 点，VASP 额外复制首面到周期末端。源网格上限 1.28 亿点、单轴 65536。Web Worker 按正负阈值分别提取 Marching Cubes 网格，每面最多 40 万三角形，橙正蓝负，可调不透明度。
+
+VASP 读取第一个标量场，不解析后续增广占据或自旋通道。`vasp-density` 包括 CHG、CHGCAR、CHGDIFF、CHGCAR_diff、PARCHG、AECCAR 等，按 VASP 约定除以晶胞体积得到 e/Å³；差分密度应提供已作差的网格，界面不自动对多个文件作差。`vasp-elf`（ELFCAR）和 `vasp-potential`（LOCPOT，eV）保留原值。`.cube`/`.cub`（`cube`）支持单场、标准 X 外层 Z 内层顺序，正轴计数按 Bohr、负轴计数按 Å 转换坐标，标量保留文件原单位。多轨道请先导出单轨道。采样仅供预览，不用于定量积分。
 
 ### `GET /api/structures/ase/preview?path=/workspace/project/mol.xyz&force=false`
 
@@ -718,6 +742,7 @@ Debug 诊断事件类型仅在后端以 `--debug` 启动，或配置 `server.deb
 前端封装：`frontend/src/api/structures.ts` 的 `evaluateStructureDynamicDisplay(source, payload, options?)`。
 
 结构预览器交互约定：
+- 打开或切换结构时，有可用晶胞的首个显示帧默认启用「按原子包裹」。无有效晶胞时关闭包裹。切换有晶胞的轨迹帧时保留手动选择，显示变换不修改原始坐标。
 - 右键原地单击（位移 ≤ 4px）唤出上下文菜单，**不自动改变当前选区**；右键拖拽超过 4px 正常进入视角旋转。
 - 菜单文案全部通过 `frontend/src/i18n.ts` 跟随当前语言状态。
 - 逐原子显示模式（`stick` / `sphere` / `line` / `dim` / `hidden`）与选区均按原胞原子索引存储，在多帧切换与超胞调整时保留；当画面存在多种显示方式、弱化或隐藏原子时，左上角全局模式选项卡自动熄灭，再次点击任一选项卡将全部原子重置为该模式。
@@ -1329,7 +1354,8 @@ X-ChemSSH-Client-Id: client_xxx
 画板窗口交互约定：
 
 - 新建窗口菜单顺序为：文件、终端、预览、队列、Tail、插件。空画板的默认新建入口创建文件管理窗口。
-- 文件管理窗口会把当前目录保存到 `payload.path`，标题只显示当前目录名；新建时写入 `payload.bindingNumber` 和 `payload.bindingColor`，用于窗口类型标签、绑定徽标和关系线的一致颜色/编号。绑定到该文件管理器的 Tail 窗口在单击选中任意文件时会自动更新 `payload.path`，与工作台 Tail 的选中文件行为保持一致。画板文件管理窗口完成内部移动后会向 `CanvasBoard.vue` 上报受影响目录，画布层按各文件管理器当前目录匹配并递增 `refreshToken`，因此源目录窗口、目标目录窗口，以及其它打开相同目录的窗口都会自动刷新。
+- 文件管理窗口会把当前目录保存到 `payload.path`，标题只显示当前目录名；新建时写入 `payload.bindingNumber` 和 `payload.bindingColor`，用于窗口类型标签、绑定徽标和关系线的一致颜色/编号。绑定的 Tail 窗口在选中非图片文件时自动更新 `payload.path`，仅选中图片时保留原日志路径。画板文件管理窗口完成内部移动后会向 `CanvasBoard.vue` 上报受影响目录，画布层按各文件管理器当前目录匹配并递增 `refreshToken`，因此源目录窗口、目标目录窗口，以及其它打开相同目录的窗口都会自动刷新。
+- 工作台和画板的文件列表按未过滤的条目数判断：少于 100 项时，单击、右键（含空白区）在 400 ms 防抖后静默刷新，同一列表短时间内复用结果。保留仍存在的选择和主选项，不切换终端、不触发目录自动打开。双击或回车打开条目不受数量限制，绕过缓存重新列出当前目录并按路径查找，复用本窗口在途请求；条目消失时提示，不按旧行号打开。切换目录后旧响应失效。工作台双击已有预览时，仅自动重载已变化且没有未保存编辑的文本、图片或结构；成功后才更新版本与草稿。
 - 文件管理器列表顶部在存在上级目录时固定显示 `..` 文件夹行。该行不参与选择、重命名或删除；双击进入上一级，也可作为内部文件拖拽的移动目标。工具栏不再提供“上一级”按钮；原位置改为类似 XFTP 的“后退”按钮和历史下拉，每个文件管理器本地记录最近 20 个用户主动访问过的目录，历史下拉显示完整绝对路径。刷新、上传完成、移动完成等重载当前目录的操作不会写入历史。
 - 目录加载失败（例如上次缓存的 `workspace.currentPath` 或画板 `payload.path` 指向的目录已被移动/删除）时，`listFiles()` 抛错，工作台和画板文件管理器都会清空列表并让 `FileTree` 渲染警告空状态，而不是留下一片空白：警告标题（`DIRECTORY_NOT_FOUND` 为“目录已不存在”，其它错误为“目录加载失败”）、来自 `apiErrorMessage()` 的详情，以及“回到默认目录”按钮。按钮调用 `loadDirectory(<workspace_root>, { recordHistory: true, refresh: true })`，`workspace_root` 来自 `GET /api/system/info` 的配置值；当失败目录本身就是默认主目录时不显示该按钮。`FileTree` 通过可选 prop `emptyNotice`（`{ title, description?, actionLabel? }`）接收该状态，并在点击按钮时 emit `empty-action`，因此新增文件管理器模块只要传入同样的 prop 即可获得一致行为。加载失败不会写入 `workspace.currentPath` 或画板 `payload.path`，也不会写入后退历史。
 - Tail 窗口通过 `payload.boundFileManagerId` 记录绑定的文件管理窗口。画板 Tail 不提供手动路径输入，绑定入口位于 Tail 标题栏右侧的连接图标；日志内容仍由 `LogViewer.vue` 调用 `GET /api/files/tail`。
@@ -1397,7 +1423,7 @@ X-ChemSSH-Client-Id: client_xxx
 | `queue` | 渲染 `QueueStatus.vue`，队列仍可打开作业工作目录 |
 | `tail` | 渲染 `LogViewer.vue`，保存路径和 tail 行数 |
 | `terminal` | 渲染 `TerminalPanel.vue`，窗口 resize 后触发 terminal fit |
-| `preview` | 渲染画板预览窗口，复用 `FilePreview.vue`、文本读取/保存和 ASE 结构预览接口 |
+| `preview` | 渲染画板预览窗口，复用 `FilePreview.vue`、文本读取/保存、图片读取和 ASE 结构预览接口 |
 | `plugin` | 渲染插件 iframe 窗口，可选择插件 panel，激活后发送 `chemssh:plugin:init` |
 
 窗口布局使用画布坐标，而不是屏幕像素。保存字段包括：
@@ -1407,7 +1433,7 @@ X-ChemSSH-Client-Id: client_xxx
 - `zIndex`：窗口层级。
 - `payload`：窗口类型自己的轻量状态，例如 tail 的 `{ path, lines }`。
 
-`file-manager` 窗口的 `payload.path` 保存当前目录。画板文件管理器复用工作台的完整工具栏能力：刷新、上级目录、新建文件、新建文件夹、显示隐藏文件、上传文件/文件夹、下载、重命名和删除。外部文件拖拽上传只在具体文件管理器窗口内响应，目标目录就是该窗口当前目录，便于多个文件管理器并存时选择上传位置。双击目录进入目录；双击文件统一打开 `preview` 窗口。文件树加载中使用不拦截鼠标的轻量指示；目录刷新期间的快速双击会在加载完成后按最后点击位置打开当前条目。Tail 窗口不由双击文件触发，而是和工作台一样由当前文件选择驱动：绑定文件管理器后，单击/选中文件会更新对应 Tail 路径。
+`file-manager` 窗口的 `payload.path` 保存当前目录。画板文件管理器复用工作台的完整工具栏能力：刷新、上级目录、新建文件、新建文件夹、显示隐藏文件、上传文件/文件夹、下载、重命名和删除。外部文件拖拽上传只在具体文件管理器窗口内响应，目标目录就是该窗口当前目录，便于多个文件管理器并存时选择上传位置。双击目录进入目录；双击文件统一打开 `preview` 窗口。文件树加载中使用不拦截鼠标的轻量指示；目录刷新期间的快速双击会在加载完成后按最后点击位置打开当前条目。Tail 窗口不由双击文件触发，而是和工作台一样由当前文件选择驱动：绑定文件管理器后，选中非图片文件会更新对应 Tail 路径。
 
 `preview` 窗口的 `payload.path` 保存当前文件。从文件管理器打开或从内部文件拖拽打开时还会保存 `payload.previewType` 与 `payload.format`，预览窗口优先使用后端文件类型判定结果，再按文件名和扩展名兜底判断结构文件；大文件沿用现有确认流程。预览大窗口与 Terminal 大窗口一致，使用 `Teleport to="body"` 加 `position: fixed; inset: 0` 覆盖整个页面，不使用 Element Plus fullscreen dialog。
 
@@ -1506,7 +1532,7 @@ function handleDrop(event: DragEvent) {
 - 文件管理器 -> 插件结构 provider：如果插件 UI 已加载并注册 active preview provider，文件管理器可先调用插件 `probe`，匹配成功后把插件 `StructureSource` 和文件路径发送到现有预览窗口。画板预览窗口同样支持插件 preview provider：`CanvasPluginWindow.vue` 接管插件注册/注销消息并上报 `CanvasBoard.vue`，画板通过共享的 `previewProviders` 状态把 provider 传递给 `CanvasFileManagerWindow.vue` 和 `CanvasPreviewWindow.vue`。预览窗口打开文件时会先尝试 resolve 匹配的 provider，命中后使用 provider 的 `StructureSource` 替代默认 ASE 数据源。
 - 文件管理器图标：已加载插件注册 active preview provider 后，文件列表会用 `accepts.extensions`、`accepts.filenames`、`accepts.preview_types` 做轻量匹配；匹配到的文件显示与结构文件一致的小眼睛图标。列表渲染阶段不调用 `probe`，真实可预览性仍在双击打开时确认。
 - 文件管理器 -> 新模块：默认读取 `application/x-chemssh-files`。如果模块只需要路径，使用 `payload.paths`；如果需要判断结构/文本/目录，使用 `payload.items[*].preview_type` 和 `type`。
-- 文件管理器右键菜单：工作台和画板的「打开」在 Launcher Bridge 支持该工作区内文件时调用本地程序，否则打开内置预览；「用记事本打开」仅在 Bridge 支持时显示，否则对后端标记为文本的文件显示内置「编辑」入口。不会绕过 Launcher 的路径权限。右键可复制当前选择的第一个绝对路径；分隔线之后是「复制 / 压缩 / 解压 / 重命名 / 删除」。主菜单和子菜单分别限制在视口内，子菜单不受主菜单滚动区域裁切。「压缩」子菜单只列出已安装工具支持的格式；「解压」按后端返回的可用后缀启用。
+- 文件管理器右键菜单：工作台和画板共用「打开」「用记事本打开」两个本地操作。缺少对应 Launcher Bridge 能力时显示内置「预览」或「编辑」，其中「编辑」仅适用于后端标记为文本的文件。右键可复制当前选择的第一个绝对路径；分隔线之后是「复制 / 压缩 / 解压 / 重命名 / 删除」。主菜单和子菜单分别限制在视口内，子菜单不受主菜单滚动区域裁切。「压缩」子菜单只列出已安装工具支持的格式；「解压」按后端返回的可用后缀启用。
 - 文件列表键盘焦点：从空白区域开始框选时，`FileTree` 显式聚焦可程序聚焦的列表主体（`tabindex="-1"`，`preventScroll: true`），确保从终端切回后第一次按 Delete 就能对当前多选弹出删除确认。主体仅处理自身的 keydown，文件行沿用行级处理，避免冒泡重复触发；不添加全局 Delete 监听，终端和输入框保留各自按键行为。
 - 文件管理器空白处右键菜单：`FileTree` 在根元素拦截 `contextmenu`，对 `.file-row` 以外的目标发出 `blank-context-menu` 事件（行内右键仍走行菜单），因此不再弹出浏览器自带菜单。菜单项为「全选 / 刷新 / 粘贴 / 复制文件夹路径 / 新建（二级菜单：新建文件夹、新建文件）」；「粘贴」用 `prepareMoveEntries` + `promptCopyConflict` 处理同名冲突后调用 `copyPaths`，把剪贴板里的文件复制到当前目录，所以可以先复制、切换目录再粘贴；剪贴板是跨窗口共享的，工作台与画板文件管理窗口之间同样可以粘贴。
 - 文件管理器键盘操作（`FileTree.vue`，事件挂在行上，多实例互不干扰）：`↑`/`↓`、`Home`/`End`、`PageUp`/`PageDown` 移动焦点（带 `Shift` 扩展选择、带 `Ctrl/Cmd` 只移动焦点），`Space` 切换当前行，`Ctrl/Cmd+A` 全选，`Esc` 清空选择，`Enter` 打开，`Delete` 触发 `delete` 事件交给父级确认删除。

@@ -43,6 +43,7 @@ declare module 'vue' {
     ElTooltip: typeof import('element-plus/es')['ElTooltip']
     FileContextMenu: typeof import('./src/components/FileContextMenu.vue')['default']
     FileContextSubmenu: typeof import('./src/components/FileContextSubmenu.vue')['default']
+    FileOpenActions: typeof import('./src/components/FileOpenActions.vue')['default']
     FilePreview: typeof import('./src/components/FilePreview.vue')['default']
     FileToolbar: typeof import('./src/components/FileToolbar.vue')['default']
     FileTree: typeof import('./src/components/FileTree.vue')['default']
@@ -52,6 +53,7 @@ declare module 'vue' {
     MonacoTextEditor: typeof import('./src/components/MonacoTextEditor.vue')['default']
     PreviewAutoOpenSettingsPopover: typeof import('./src/components/PreviewAutoOpenSettingsPopover.vue')['default']
     QueueStatus: typeof import('./src/components/QueueStatus.vue')['default']
+    ScientificPreview: typeof import('./src/components/canvas/ScientificPreview.vue')['default']
     StructureContextMenu: typeof import('./src/components/StructureContextMenu.vue')['default']
     TerminalPanel: typeof import('./src/components/terminal/TerminalPanel.vue')['default']
   }

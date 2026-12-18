@@ -21,6 +21,20 @@
   transition-duration: 0.3s;
 }
 
+/* Keep Element Plus overlays above app-owned fullscreen panes (z-index 3200+). */
+.el-overlay,
+.upload-conflict-backdrop {
+  z-index: 5000 !important;
+}
+
+.el-message,
+.el-notification,
+.el-popper,
+.chemssh-terminal-overlay,
+.chemssh-terminal-toast {
+  z-index: 5100 !important;
+}
+
 /* Theme performance defaults: enable these effects only when the body class is present. */
 body:not(.chemssh-theme-animated-backdrop)::before {
   content: none !important;
@@ -1535,6 +1549,29 @@ p {
 
 .preview-pane {
   min-width: 0;
+  height: 100%;
+}
+
+.image-preview-pane {
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 12px;
+  background-color: var(--surface-muted, #f3f4f6);
+  background-image: linear-gradient(45deg, rgba(127, 127, 127, 0.08) 25%, transparent 25%), linear-gradient(-45deg, rgba(127, 127, 127, 0.08) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(127, 127, 127, 0.08) 75%), linear-gradient(-45deg, transparent 75%, rgba(127, 127, 127, 0.08) 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+}
+
+.image-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.preview-popout-pane.image-preview-pane {
+  max-width: 100%;
   height: 100%;
 }
 
@@ -3179,6 +3216,7 @@ button.context-menu-item {
 
 .log-viewer.is-collapsed .panel-header {
   border-bottom: 0;
+  box-shadow: none;
 }
 
 .log-collapse-toggle {
@@ -3277,26 +3315,48 @@ button.context-menu-item {
   border-bottom: 1px solid #263342;
   background: #0e151c;
   color: #d7e1ea;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: thin;
+  overflow: hidden;
+}
+
+.terminal-tab-tools {
+  min-width: 0;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  margin-left: auto;
+  padding-left: 6px;
+  background: #0e151c;
+  box-shadow: -8px 0 12px -8px rgba(0, 0, 0, 0.9);
+  z-index: 1;
 }
 
 .terminal-tabs.is-overflowing {
-  flex-basis: 50px;
-  align-items: flex-start;
-  padding-bottom: 10px;
+  flex-basis: 38px;
 }
 
-.terminal-tabs::-webkit-scrollbar {
-  height: 8px;
+.terminal-tab-strip {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.terminal-tab-strip::-webkit-scrollbar {
+  display: none;
 }
 
 .terminal-tab {
   height: 32px;
-  min-width: 128px;
+  min-width: 96px;
   max-width: 220px;
-  flex: 0 1 180px;
+  flex: 1 1 180px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -3490,7 +3550,7 @@ button.context-menu-item {
   width: 30px;
   height: 28px;
   flex: 0 0 auto;
-  margin-left: auto;
+  margin-left: 0;
   color: #d7e1ea;
   background: #17212b;
   border-color: #2c3b49;
@@ -3498,7 +3558,7 @@ button.context-menu-item {
 }
 
 .terminal-tabs .el-popover__reference-wrapper,
-.terminal-tabs > .el-dropdown {
+.terminal-tab-tools > .el-dropdown {
   display: inline-grid;
   flex: 0 0 auto;
   align-self: flex-start;
@@ -4936,6 +4996,8 @@ button.context-menu-item {
 .canvas-preview-pathbar {
   min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
   align-items: center;
   padding: 6px 8px;
   border-bottom: 1px solid var(--panel-border);
@@ -5677,9 +5739,12 @@ button.context-menu-item {
   }
 
   .terminal-tab {
-    min-width: 112px;
-    flex-basis: 150px;
+    min-width: 76px;
+    flex: 0 0 142px;
   }
+
+  .terminal-tab-tools { gap: 3px; padding-left: 3px; }
+  .terminal-tab-new, .terminal-tab-settings { width: 28px; }
 
   .viewer-overlay {
     right: 8px;
@@ -6175,6 +6240,26 @@ body:not(.chemssh-theme-glass-blur) .settings-section {
 .file-pane-tab.is-reorder-target {
   box-shadow: inset 2px 0 0 var(--accent);
   background: rgba(23, 107, 135, 0.1);
+}
+
+.el-overlay.preview-reload-confirm {
+  z-index: 3600 !important;
+}
+
+.preview-update-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  background: #e9f5ff;
+  color: #134b79;
+}
+
+.preview-updated-icon {
+  flex: none;
+  color: #1264a3;
 }
 
 .preview-tab-dirty-dot {

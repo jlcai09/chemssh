@@ -57,6 +57,8 @@ export interface ViewerOptions {
 
 export interface SetStructureOptions {
   keepView?: boolean
+  updateBounds?: boolean
+  volumeBounds?: number[][]
 }
 
 export interface SetTrajectoryOptions {

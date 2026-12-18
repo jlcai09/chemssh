@@ -21,3 +21,4 @@ class SystemIdentity(BaseModel):
     pid: int
     scheduler: str
     workspace_root: str
+    allow_outside_root: bool = False

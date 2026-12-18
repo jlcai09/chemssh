@@ -4,6 +4,22 @@ from pathlib import Path
 from typing import Optional
 
 
+IMAGE_EXTENSIONS = {
+    ".png": "png",
+    ".apng": "apng",
+    ".jpg": "jpeg",
+    ".jpeg": "jpeg",
+    ".jfif": "jpeg",
+    ".gif": "gif",
+    ".webp": "webp",
+    ".avif": "avif",
+    ".bmp": "bmp",
+    ".ico": "ico",
+    ".svg": "svg",
+    ".tif": "tiff",
+    ".tiff": "tiff",
+}
+
 STRUCTURE_EXTENSIONS = {
     ".xyz": "xyz",
     ".pdb": "pdb",
@@ -18,6 +34,7 @@ STRUCTURE_EXTENSIONS = {
     ".xtd": "xtd",
     ".arc": "dmol-arc",
     ".cube": "cube",
+    ".cub": "cube",
     ".gen": "gen",
     ".db": "db",
     ".lammps": "lammps-data",
@@ -59,6 +76,20 @@ ASE_STRUCTURE_NAMES: dict[str, Optional[str]] = {
 }
 
 VASP_STRUCTURE_NAME_TOKENS = ("POSCAR", "CONTCAR", "XDATCAR", "OUTCAR")
+VASP_GRID_NAMES = ("CHGCAR", "CHGDIFF", "CHG_DIFF", "CHG-DIFF", "DIFFCHG", "PARCHG", "AECCAR", "ELFCAR", "LOCPOT")
+
+
+def grid_format(path: Path) -> str | None:
+    if path.suffix.lower() in (".cube", ".cub"):
+        return "cube"
+    upper = path.name.upper()
+    if "ELFCAR" in upper:
+        return "vasp-elf"
+    if "LOCPOT" in upper:
+        return "vasp-potential"
+    if upper == "CHG" or upper.startswith("CHG.") or any(token in upper for token in VASP_GRID_NAMES):
+        return "vasp-density"
+    return None
 
 
 def is_forced_structure_name(path: Path) -> bool:
@@ -86,14 +117,21 @@ def detect_preview(path: Path, *, is_dir: bool = False) -> tuple[str, Optional[s
             return "structure", "flashtraj"
         return "directory", None
 
+    suffix = path.suffix.lower()
     lower_name = path.name.lower()
+    if suffix in IMAGE_EXTENSIONS and not (suffix == ".xml" and is_forced_structure_name(path)):
+        return "image", IMAGE_EXTENSIONS[suffix]
+
     if lower_name in ASE_STRUCTURE_NAMES:
         return "structure", ASE_STRUCTURE_NAMES[lower_name]
 
     if is_forced_structure_name(path):
         return "structure", None
 
-    suffix = path.suffix.lower()
+    grid = grid_format(path)
+    if grid:
+        return ("structure" if grid == "cube" else "file"), grid
+
     if suffix in TEXT_EXTENSIONS or path.name.upper() in TEXT_NAMES:
         return "text", None
 

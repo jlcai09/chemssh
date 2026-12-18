@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Callable, Optional, TypeVar
 
 import anyio
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from backend.app.core.errors import AppError
 from backend.app.dependencies import get_structure_service
@@ -82,6 +82,25 @@ async def run_with_disconnect_cancellation(
     if error:
         raise error
     return result  # type: ignore[return-value]
+
+
+@router.get("/frequencies")
+async def read_frequencies(
+    request: Request, path: str, force: bool = False, service: StructureService = Depends(get_structure_service),
+):
+    return await run_with_disconnect_cancellation(request, lambda token: JSONResponse(
+        service.scientific_preview(path, 'frequencies', force, token), headers={'Cache-Control': 'no-store'},
+    ))
+
+
+@router.get("/volume", response_class=Response)
+async def read_volume(
+    request: Request, path: str, force: bool = False, service: StructureService = Depends(get_structure_service),
+):
+    data = await run_with_disconnect_cancellation(
+        request, lambda token: service.scientific_preview(path, 'volume', force, token),
+    )
+    return Response(data, media_type='application/octet-stream', headers={'Cache-Control': 'no-store'})
 
 
 @router.get("/ase/preview", response_model=AsePreviewResponse)

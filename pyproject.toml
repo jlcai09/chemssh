@@ -20,6 +20,7 @@ dependencies = [
   "python-multipart>=0.0.9",
   "aiofiles>=24.1",
   "ase>=3.23",
+  "Pillow>=10.3",
   "numpy>=1.26,<2",
   "ptyprocess>=0.7",
   "pywinpty>=3.0; platform_system == 'Windows'"

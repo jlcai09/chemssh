@@ -1,10 +1,12 @@
 import {
   AmbientLight,
   BackSide,
+  BufferAttribute,
   BufferGeometry,
   Color,
   CylinderGeometry,
   DirectionalLight,
+  DoubleSide,
   DynamicDrawUsage,
   Float32BufferAttribute,
   Group,
@@ -13,6 +15,8 @@ import {
   LineBasicMaterial,
   LineSegments,
   Matrix4,
+  Mesh,
+  MeshPhongMaterial,
   MeshBasicMaterial,
   OrthographicCamera,
   Points,
@@ -24,9 +28,9 @@ import {
   Vector3,
   WebGLRenderer,
   type Material,
-  type Mesh,
   type Object3D
 } from 'three'
+import type { SurfaceMesh } from './isosurface'
 import { elementFromNumber, elementColor, covalentRadius } from './elements'
 import type { AtomDisplayMode, ViewerStyle, ViewerStyleMode } from './types'
 
@@ -105,6 +109,7 @@ export class ThreeStructureRenderer {
   private readonly scene = new Scene()
   private readonly camera = new OrthographicCamera(-1, 1, 1, -1, -100, 100)
   private readonly model = new Group()
+  private surfaces: Mesh<BufferGeometry, MeshPhongMaterial>[] = []
   private readonly atomGeometries = [
     new SphereGeometry(1, 24, 16),
     new SphereGeometry(1, 16, 10),
@@ -269,6 +274,7 @@ export class ThreeStructureRenderer {
 
   setView(view: RenderView) {
     this.center = view.center
+    for (const mesh of this.surfaces) mesh.position.set(...this.center).negate()
     const width = Math.max(1, Math.round(view.width))
     const height = Math.max(1, Math.round(view.height))
     const dprChanged = this.renderDpr !== view.dpr
@@ -306,6 +312,30 @@ export class ThreeStructureRenderer {
     this.model.matrixWorldNeedsUpdate = true
   }
 
+  setSurfaces(surfaces: SurfaceMesh[], opacity: number) {
+    for (const mesh of this.surfaces) {
+      this.disposeObject(mesh)
+      mesh.material.dispose()
+    }
+    this.surfaces = surfaces.filter(surface => surface.indices.length).map(surface => {
+      const geometry = new BufferGeometry()
+      geometry.setAttribute('position', new BufferAttribute(surface.positions, 3))
+      geometry.setIndex(new BufferAttribute(surface.indices, 1))
+      geometry.computeVertexNormals()
+      const material = new MeshPhongMaterial({
+        color: surface.positive ? 0xf5a623 : 0x1682e5, side: DoubleSide, transparent: true, opacity, depthWrite: false
+      })
+      const mesh = new Mesh(geometry, material)
+      mesh.position.set(...this.center).negate()
+      this.model.add(mesh)
+      return mesh
+    })
+  }
+
+  setSurfaceOpacity(opacity: number) {
+    for (const mesh of this.surfaces) mesh.material.opacity = opacity
+  }
+
   setSelectedAtoms(indices: readonly number[]) {
     this.selectedAtoms = indices
     this.updateSelection()
@@ -334,6 +364,7 @@ export class ThreeStructureRenderer {
   dispose() {
     if (this.disposed) return
     this.disposed = true
+    this.setSurfaces([], 0)
     for (const mesh of this.atomMeshes) this.disposeObject(mesh)
     this.disposeObject(this.atomPointCloud)
     for (const mesh of this.selectionMeshes) this.disposeObject(mesh)

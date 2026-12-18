@@ -274,6 +274,7 @@ import {
   type CanvasWindowType
 } from '../types/canvasBoard'
 import type { FileItem, PreviewType } from '../api/files'
+import { isTailCandidate } from '../api/fileTypes'
 import type { FilePreviewProvider } from '../api/filePreviewProviders'
 import { useCanvasViewport } from '../composables/useCanvasViewport'
 import { useSystemStore } from '../stores/system'
@@ -933,9 +934,9 @@ function setPreviewWindowPayload(windowState: CanvasWindowState, item: FileItem)
 }
 
 function updateFileManagerSelection(windowId: string, items: FileItem[], primary: FileItem | null) {
-  const selectedTailFile = primary?.type === 'file'
+  const selectedTailFile = primary && isTailCandidate(primary)
     ? primary
-    : items.find(item => item.type === 'file')
+    : items.find(isTailCandidate)
   updateWindow(windowId, windowState => {
     windowState.payload = {
       ...(windowState.payload ?? {}),

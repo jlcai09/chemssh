@@ -843,6 +843,12 @@ class StructureService:
             raise AppError("NOT_A_FILE", f"Path is not a file: {path}", 400)
         return path
 
+    def scientific_preview(self, raw_path: str, kind: str, force: bool, cancellation: StructureCancellationToken):
+        from backend.app.services.scientific_preview import read_scientific
+
+        path = self._resolve_structure_file(raw_path, 'scientific', force=force)
+        return read_scientific(path, kind, self.settings.viewer.ase.max_atoms, cancellation)
+
     def _resolve_structure_file(self, raw_path: str, fmt: str | None = None, *, force: bool = False) -> Path:
         if not self.settings.viewer.ase.enabled:
             raise AppError("ASE_VIEWER_DISABLED", "ASE structure preview is disabled", 400)

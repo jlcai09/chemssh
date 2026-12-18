@@ -108,6 +108,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Bottom, CaretBottom, CaretTop, Lock, Refresh, Search, Unlock } from '@element-plus/icons-vue'
 import { tailFile } from '../api/files'
+import { isImagePreviewPath } from '../api/fileTypes'
 import { isBackendOffline } from '../api/backendHealth'
 import { isBackendOfflineError } from '../api/http'
 import { t } from '../i18n'
@@ -136,7 +137,10 @@ let timer: number | undefined
 let refreshSerial = 0
 
 const isPinned = computed(() => Boolean(pinnedPath.value))
-const effectivePath = computed(() => pinnedPath.value ?? props.path ?? null)
+const effectivePath = computed(() => {
+  const path = pinnedPath.value ?? props.path
+  return path && !isImagePreviewPath(path) ? path : null
+})
 const title = computed(() => (effectivePath.value ? effectivePath.value.split(/[\\/]/).pop() : t('log.title')))
 const refreshButtonTooltip = computed(() =>
   autoRefresh.value
@@ -202,6 +206,7 @@ async function refresh(options: { background?: boolean } = {}) {
   const target = effectivePath.value
   const serial = ++refreshSerial
   if (!target) {
+    loading.value = false
     content.value = ''
     return
   }

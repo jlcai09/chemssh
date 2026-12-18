@@ -6,6 +6,7 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.api.js'
 import 'monaco-editor/min/vs/editor/editor.main.css'
+import 'monaco-editor/esm/vs/editor/contrib/find/browser/findController.js'
 
 // 语言贡献按需懒加载：避免首屏打包全部语言（markdown/python/shell/xml/yaml/css/html/json/typescript），
 // 仅在编辑器实际需要某种语言时动态 import 对应 contribution，显著缩小主包体积。

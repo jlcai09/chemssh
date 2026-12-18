@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 FileKind = Literal["file", "directory"]
-PreviewType = Literal["text", "structure", "file", "directory"]
+PreviewType = Literal["text", "structure", "image", "file", "directory"]
 
 
 class FileItem(BaseModel):
@@ -29,6 +29,15 @@ class DirectoryListing(BaseModel):
     path: str
     parent: Optional[str] = None
     items: list[FileItem]
+
+
+class FileVersionsRequest(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=128)
+
+
+class FileVersion(BaseModel):
+    mtime: str
+    size: Optional[int] = None
 
 
 class FileReadResponse(BaseModel):

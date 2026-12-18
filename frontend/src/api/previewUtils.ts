@@ -2,18 +2,18 @@ import { ElMessageBox } from 'element-plus'
 import { ApiError } from './http'
 import { t } from '../i18n'
 
-export type PreviewKind = 'text' | 'structure'
+export type PreviewKind = 'text' | 'structure' | 'image'
 
-export function isLargePreviewError(error: unknown, code: 'FILE_TOO_LARGE' | 'STRUCTURE_FILE_TOO_LARGE') {
+export function isLargePreviewError(error: unknown, code: 'FILE_TOO_LARGE' | 'STRUCTURE_FILE_TOO_LARGE' | 'IMAGE_TOO_LARGE') {
   return error instanceof ApiError && error.code === code
 }
 
 export async function confirmLargePreview(error: unknown, kind: PreviewKind) {
   const message = previewApiErrorMessage(error)
-  const title = kind === 'structure' ? t('preview.largeStructureTitle') : t('preview.largeFileTitle')
+  const title = kind === 'structure' ? t('preview.largeStructureTitle') : kind === 'image' ? t('preview.largeImageTitle') : t('preview.largeFileTitle')
   const body = kind === 'structure'
     ? t('preview.largeStructureMessage', { message })
-    : t('preview.largeFileMessage', { message })
+    : kind === 'image' ? t('preview.largeImageMessage', { message }) : t('preview.largeFileMessage', { message })
 
   try {
     await ElMessageBox.confirm(body, title, {
@@ -30,6 +30,7 @@ export async function confirmLargePreview(error: unknown, kind: PreviewKind) {
 export function previewApiErrorMessage(error: unknown) {
   if (error instanceof ApiError) {
     if (error.code === 'FILE_TOO_LARGE') return fileSizeLimitMessage(error.message, 'text') ?? t('error.fileTooLarge')
+    if (error.code === 'IMAGE_TOO_LARGE') return fileSizeLimitMessage(error.message, 'image') ?? t('error.fileTooLarge')
     if (error.code === 'STRUCTURE_FILE_TOO_LARGE') return fileSizeLimitMessage(error.message, 'structure') ?? t('error.structureFileTooLarge')
     if (error.code === 'STRUCTURE_TOO_MANY_FRAMES') return frameLimitMessage(error.message) ?? t('error.structureTooManyFrames')
     if (error.code === 'STRUCTURE_TOO_MANY_ATOMS') return atomLimitMessage(error.message) ?? t('error.structureTooManyAtoms')
@@ -48,9 +49,9 @@ function fileSizeLimitMessage(message: string, kind: PreviewKind) {
   if (!match) return null
   const size = formatByteCount(Number(match[1]))
   const limit = formatByteCount(Number(match[2]))
-  return kind === 'structure'
-    ? t('error.structureFileTooLargeDetail', { size, limit })
-    : t('error.fileTooLargeDetail', { size, limit })
+  if (kind === 'structure') return t('error.structureFileTooLargeDetail', { size, limit })
+  if (kind === 'image') return t('error.imageFileTooLargeDetail', { size, limit })
+  return t('error.fileTooLargeDetail', { size, limit })
 }
 
 function frameLimitMessage(message: string) {

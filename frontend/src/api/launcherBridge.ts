@@ -1,5 +1,6 @@
 import { API_BASE, ApiError, applyAuthQuery, authHeaders, fetchWithAuthRetry } from './http'
-import { isPathInsideWorkspace } from './workspaceScope'
+import { isPathAllowedInWorkspace, isPathInsideWorkspace } from './workspaceScope'
+import type { SystemInfo } from './system'
 import type { FileItem } from './files'
 
 export type LauncherBridgeCapabilities = {
@@ -48,7 +49,7 @@ let currentCapabilities: LauncherBridgeCapabilities | null = null
 
 export async function loadLauncherBridgeCapabilities(): Promise<LauncherBridgeCapabilities | null> {
   try {
-    const capabilities = await bridgeRequest<LauncherBridgeCapabilities>('/api/chemssh-bridge/capabilities')
+    const capabilities = await bridgeRequest<LauncherBridgeCapabilities>('/api/chemssh-bridge/capabilities', { cache: 'no-store' })
     if (!capabilities?.enabled) {
       currentCapabilities = null
       return null
@@ -80,9 +81,23 @@ export function launcherFileIconUrl(
   return url.toString()
 }
 
-export function openWithLocalApp(path: string): Promise<LauncherBridgeOpenResponse> {
-  const endpoint = currentCapabilities?.endpoints.open
-  if (!endpoint || !currentCapabilities?.features.open_default) {
+export function canLauncherOpenItem(
+  item: Pick<FileItem, 'type' | 'path'>,
+  mode: 'default' | 'text',
+  capabilities: LauncherBridgeCapabilities | null | undefined,
+  system: Pick<SystemInfo, 'workspace_root' | 'allow_outside_root'> | null
+) {
+  if (item.type !== 'file' || !capabilities?.enabled) return false
+  const endpoint = mode === 'text'
+    ? capabilities.features.open_text && capabilities.endpoints.open_text
+    : capabilities.features.open_default && capabilities.endpoints.open
+  const root = system?.workspace_root || capabilities.workspace_root
+  return Boolean(endpoint && root && isPathAllowedInWorkspace(item.path, root, system?.allow_outside_root === true))
+}
+
+export function openWithLocalApp(path: string, capabilities = currentCapabilities): Promise<LauncherBridgeOpenResponse> {
+  const endpoint = capabilities?.endpoints.open
+  if (!endpoint || !capabilities?.enabled || !capabilities.features.open_default) {
     throw new ApiError('LAUNCHER_BRIDGE_UNAVAILABLE', 'Launcher local open is unavailable')
   }
   return bridgeRequest<LauncherBridgeOpenResponse>(endpoint, {
@@ -91,9 +106,9 @@ export function openWithLocalApp(path: string): Promise<LauncherBridgeOpenRespon
   })
 }
 
-export function openWithNotepad(path: string): Promise<LauncherBridgeOpenResponse> {
-  const endpoint = currentCapabilities?.endpoints.open_text
-  if (!endpoint || !currentCapabilities?.features.open_text) {
+export function openWithNotepad(path: string, capabilities = currentCapabilities): Promise<LauncherBridgeOpenResponse> {
+  const endpoint = capabilities?.endpoints.open_text
+  if (!endpoint || !capabilities?.enabled || !capabilities.features.open_text) {
     throw new ApiError('LAUNCHER_BRIDGE_UNAVAILABLE', 'Launcher text open is unavailable')
   }
   return bridgeRequest<LauncherBridgeOpenResponse>(endpoint, {

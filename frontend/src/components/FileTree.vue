@@ -1108,7 +1108,7 @@ function itemTooltip(item: FileItem) {
 }
 
 function isPreviewableItem(item: FileItem) {
-  return item.preview_type === 'structure' || hasActivePreviewProvider(item, props.previewProviders)
+  return item.preview_type === 'structure' || item.preview_type === 'image' || hasActivePreviewProvider(item, props.previewProviders)
 }
 
 function systemIconUrl(item: FileItem | null) {

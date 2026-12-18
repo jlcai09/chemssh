@@ -108,6 +108,10 @@ tar -czf "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz" -C "$OUTPUT_DIR_ABS" "$RELEA
     zip -r -q "${RELEASE_NAME}.zip" "$RELEASE_NAME"
 )
 
+# Release publishing uses exactly these two archives and latest.json.
+rm -f "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz.sha256" \
+    "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.zip.sha256"
+
 echo ""
 echo "Step 5: Writing latest.json (used by chemssh-launcher one-click install/update)..."
 PYTHON_BIN=""

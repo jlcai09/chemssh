@@ -513,7 +513,7 @@ const atomIndexBase = ref<AtomIndexBase>(0)
 const supercellX = ref(1)
 const supercellY = ref(1)
 const supercellZ = ref(1)
-const wrapMode = ref<WrapMode>('off')
+const wrapMode = ref<WrapMode>(initialWrapMode())
 const selectedSourceAtoms = ref<number[]>([])
 const hasHiddenAtoms = ref(false)
 const followSelection = ref(false)
@@ -1725,8 +1725,13 @@ function resetSupercell() {
   supercellZ.value = 1
 }
 
+function initialWrapMode(): WrapMode {
+  return hasUsableCell(props.asePreview?.frame.cell) ? 'atom' : 'off'
+}
+
 function resetStructureSwitchState() {
   resetSupercell()
+  wrapMode.value = initialWrapMode()
   closeContextMenu()
   fragmentRequest?.abort()
   fragmentRequest = null

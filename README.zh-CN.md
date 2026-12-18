@@ -8,6 +8,9 @@
 
 ChemSSH 是本地信任模型工具。请用拥有目标文件的用户运行，除非明确要暴露服务，否则绑定 `127.0.0.1`，并尽量把 `workspace.root` 设小。
 
+> [!TIP]
+> **配套桌面启动器：** 可以直接使用配套的桌面端启动器 [**chemssh-launcher**](https://github.com/jlcai09/chemssh-launcher)，一键管理 SSH 连接、启动远端 `chemssh` 服务并打开工作区，无需手动配置 SSH 端口转发。
+
 ## 安装
 
 ### 生产环境（从发行版）
