@@ -1,0 +1,575 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Multipart, Query, State};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::Response;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::error::{AppError, AppResult};
+use crate::services::archive_service::{
+    build_zip_bytes, compress_entries, extract_archive, normalize_upload_rel_path,
+    probe_archive_tools,
+};
+use crate::services::file_service::{
+    build_file_item, collect_zip_entries, copy_paths_with_options, create_directory,
+    create_directory_named, delete_path, directory_versions, list_directory,
+    move_paths_with_options, read_image_bytes, read_text_file, rename_path, tail_file,
+    write_text_file, TransferItemSpec,
+};
+use crate::state::AppState;
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/list", get(list_files))
+        .route("/versions", post(versions))
+        .route("/read", get(read_file))
+        .route("/image", get(read_image))
+        .route("/write", post(write_file))
+        .route("/delete", delete(delete_entry))
+        .route("/rename", post(rename_entry))
+        .route("/move", post(move_entries))
+        .route("/copy", post(copy_entries))
+        .route("/archive-tools", get(archive_tools))
+        .route("/compress", post(compress))
+        .route("/extract", post(extract))
+        .route("/mkdir", post(mkdir))
+        .route("/upload", post(upload))
+        .route("/download", get(download))
+        .route("/download-archive", get(download_archive).post(download_selection))
+        .route("/download-selection", post(download_selection))
+        .route("/tail", get(tail))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default = "default_true")]
+    include_hidden: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct PathQuery {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TailQuery {
+    path: String,
+    #[serde(default)]
+    lines: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VersionsReq {
+    paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WriteReq {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameReq {
+    old_path: String,
+    new_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchTransferItemReq {
+    path: String,
+    #[serde(default)]
+    target_name: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchTransferReq {
+    #[serde(default)]
+    paths: Vec<String>,
+    target_directory: String,
+    #[serde(default)]
+    items: Vec<BatchTransferItemReq>,
+}
+
+fn resolve_transfer_specs(req: BatchTransferReq) -> (Vec<TransferItemSpec>, String) {
+    let specs = if !req.items.is_empty() {
+        req.items
+            .into_iter()
+            .map(|i| TransferItemSpec {
+                path: i.path,
+                target_name: i.target_name.filter(|s| !s.is_empty()),
+                overwrite: i.overwrite,
+            })
+            .collect()
+    } else {
+        req.paths
+            .into_iter()
+            .map(|path| TransferItemSpec {
+                path,
+                target_name: None,
+                overwrite: false,
+            })
+            .collect()
+    };
+    (specs, req.target_directory)
+}
+
+#[derive(Debug, Deserialize)]
+struct CompressReq {
+    paths: Vec<String>,
+    format: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtractReq {
+    path: String,
+    #[serde(default)]
+    target_directory: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MkdirReq {
+    path: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadSelectionReq {
+    paths: Vec<String>,
+}
+
+async fn list_files(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ListQuery>,
+) -> AppResult<Json<Value>> {
+    let resp = list_directory(&state.security, q.path.as_deref(), q.include_hidden)?;
+    Ok(Json(serde_json::to_value(resp).unwrap_or(json!({}))))
+}
+
+async fn versions(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VersionsReq>,
+) -> Json<Value> {
+    let map = directory_versions(&state.security, &req.paths);
+    let mut out = serde_json::Map::new();
+    for (k, v) in map {
+        let entry = match v {
+            Some(ver) => serde_json::to_value(ver).unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        out.insert(k, entry);
+    }
+    Json(Value::Object(out))
+}
+
+async fn read_file(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PathQuery>,
+) -> AppResult<Json<Value>> {
+    let resp = read_text_file(&state.security, &state.settings, &q.path)?;
+    Ok(Json(serde_json::to_value(resp).unwrap_or(json!({}))))
+}
+
+async fn read_image(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PathQuery>,
+) -> AppResult<Response> {
+    let (data, media_type) = read_image_bytes(&state.security, &state.settings, &q.path)?;
+    let mut resp = Response::new(Body::from(data));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(media_type));
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+    resp.headers_mut().insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+async fn write_file(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WriteReq>,
+) -> AppResult<Json<Value>> {
+    let item = write_text_file(&state.security, &req.path, &req.content)?;
+    Ok(Json(json!({
+        "success": true,
+        "path": item.path,
+        "item": item,
+    })))
+}
+
+async fn delete_entry(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PathQuery>,
+) -> AppResult<Json<Value>> {
+    delete_path(&state.security, &state.settings, &q.path)?;
+    Ok(Json(json!({
+        "success": true,
+        "path": q.path,
+    })))
+}
+
+async fn rename_entry(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RenameReq>,
+) -> AppResult<Json<Value>> {
+    let new_name = std::path::Path::new(&req.new_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&req.new_path);
+    let item = rename_path(&state.security, &req.old_path, new_name)?;
+    Ok(Json(json!({
+        "success": true,
+        "path": item.path,
+        "item": item,
+    })))
+}
+
+async fn move_entries(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BatchTransferReq>,
+) -> AppResult<Json<Value>> {
+    let (specs, target_dir) = resolve_transfer_specs(req);
+    let results = move_paths_with_options(&state.security, &specs, &target_dir)?;
+    let all_ok = results.iter().all(|r| r.ok);
+    Ok(Json(json!({
+        "success": all_ok,
+        "results": results,
+    })))
+}
+
+async fn copy_entries(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BatchTransferReq>,
+) -> AppResult<Json<Value>> {
+    let (specs, target_dir) = resolve_transfer_specs(req);
+    let results = copy_paths_with_options(&state.security, &specs, &target_dir)?;
+    let all_ok = results.iter().all(|r| r.ok);
+    Ok(Json(json!({
+        "success": all_ok,
+        "results": results,
+    })))
+}
+
+async fn archive_tools() -> Json<Value> {
+    Json(serde_json::to_value(probe_archive_tools()).unwrap_or(json!({})))
+}
+
+async fn compress(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompressReq>,
+) -> AppResult<Json<Value>> {
+    if req.paths.is_empty() {
+        return Err(AppError::bad_request("EMPTY_SELECTION", "No paths provided"));
+    }
+    let mut parent_dir: Option<PathBuf> = None;
+    let mut names = Vec::with_capacity(req.paths.len());
+    for raw in &req.paths {
+        let p = state.security.resolve_path(Some(raw))?;
+        let parent = p
+            .parent()
+            .ok_or_else(|| AppError::bad_request("INVALID_PATH", "Path has no parent"))?
+            .to_path_buf();
+        match &parent_dir {
+            Some(prev) if prev != &parent => {
+                return Err(AppError::bad_request(
+                    "MIXED_DIRECTORIES",
+                    "All paths to compress must reside in the same directory",
+                ));
+            }
+            None => parent_dir = Some(parent),
+            _ => {}
+        }
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| AppError::bad_request("INVALID_NAME", "Invalid entry name"))?
+            .to_string();
+        names.push(name);
+    }
+    let parent = parent_dir.expect("non-empty");
+    let fmt = req.format;
+    let custom_name = req.name;
+    let out = tokio::task::spawn_blocking(move || {
+        compress_entries(&parent, &names, &fmt, custom_name.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
+    let item = build_file_item(&out);
+    Ok(Json(json!({
+        "success": true,
+        "path": out.to_string_lossy(),
+        "item": item,
+    })))
+}
+
+async fn extract(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ExtractReq>,
+) -> AppResult<Json<Value>> {
+    let archive_path = state.security.resolve_path(Some(&req.path))?;
+    if !archive_path.is_file() {
+        return Err(AppError::not_found("FILE_NOT_FOUND", "Archive file not found"));
+    }
+    let target_dir = match req.target_directory.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(state.security.resolve_path(Some(raw))?),
+        _ => None,
+    };
+    let out = tokio::task::spawn_blocking(move || {
+        extract_archive(&archive_path, target_dir.as_deref())
+    })
+        .await
+        .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
+    let item = build_file_item(&out);
+    Ok(Json(json!({
+        "success": true,
+        "path": out.to_string_lossy(),
+        "item": item,
+    })))
+}
+
+async fn mkdir(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MkdirReq>,
+) -> AppResult<Json<Value>> {
+    let item = match req.name.as_deref() {
+        Some(name) if !name.is_empty() => {
+            create_directory_named(&state.security, &req.path, name)?
+        }
+        _ => create_directory(&state.security, &req.path)?,
+    };
+    Ok(Json(json!({
+        "success": true,
+        "path": item.path,
+        "item": item,
+    })))
+}
+
+async fn upload(
+    State(state): State<Arc<AppState>>,
+    mut multipart: Multipart,
+) -> AppResult<Json<Value>> {
+    let max_bytes = state
+        .settings
+        .workspace
+        .max_upload_size_mb
+        .saturating_mul(1024 * 1024);
+    let mut target_dir_raw: Option<String> = None;
+    let mut rel_path_raw: Option<String> = None;
+    let mut pending_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_uploaded = 0u64;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::bad_request("UPLOAD_ERROR", e.to_string()))?
+    {
+        let field_name = field.name().unwrap_or("").to_string();
+        match field_name.as_str() {
+            "path" | "directory" | "target_dir" => {
+                target_dir_raw = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| AppError::bad_request("UPLOAD_ERROR", e.to_string()))?,
+                );
+            }
+            "relative_path" => {
+                rel_path_raw = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| AppError::bad_request("UPLOAD_ERROR", e.to_string()))?,
+                );
+            }
+            "file" | "files" => {
+                let fname = field
+                    .file_name()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| "upload.bin".to_string());
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::bad_request("UPLOAD_ERROR", e.to_string()))?;
+                total_uploaded = total_uploaded.saturating_add(bytes.len() as u64);
+                if total_uploaded > max_bytes {
+                    return Err(AppError::payload_too_large(
+                        "UPLOAD_TOO_LARGE",
+                        format!(
+                            "Upload exceeds {} MB limit",
+                            state.settings.workspace.max_upload_size_mb
+                        ),
+                    ));
+                }
+                pending_files.push((fname, bytes.to_vec()));
+            }
+            _ => {}
+        }
+    }
+
+    let target_dir = state.security.resolve_path(target_dir_raw.as_deref())?;
+    tokio::fs::create_dir_all(&target_dir).await?;
+    let mut saved = Vec::new();
+    for (fname, data) in pending_files {
+        let rel_str = if let Some(rel) = rel_path_raw.as_deref().filter(|s| !s.trim().is_empty()) {
+            rel
+        } else {
+            &fname
+        };
+        let rel = normalize_upload_rel_path(rel_str)?;
+        let dst = target_dir.join(rel);
+        if !state.security.is_allowed(&dst) {
+            return Err(AppError::forbidden("FORBIDDEN_PATH", "Upload path escapes workspace"));
+        }
+        if let Some(parent) = dst.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(&dst, &data).await?;
+        saved.push(dst.to_string_lossy().to_string());
+    }
+    Ok(Json(json!({
+        "success": true,
+        "count": saved.len(),
+        "paths": saved,
+    })))
+}
+
+async fn download(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PathQuery>,
+) -> AppResult<Response> {
+    let path = state.security.resolve_path(Some(&q.path))?;
+    if !path.is_file() {
+        return Err(AppError::not_found("FILE_NOT_FOUND", "File not found"));
+    }
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download.bin")
+        .replace('"', "_");
+    let bytes = tokio::fs::read(&path).await?;
+    let mut resp = Response::new(Body::from(bytes));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        resp.headers_mut().insert(CONTENT_DISPOSITION, val);
+    }
+    Ok(resp)
+}
+
+async fn download_archive(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PathQuery>,
+) -> AppResult<Response> {
+    let path = state.security.resolve_path(Some(&q.path))?;
+    if !path.exists() {
+        return Err(AppError::not_found("FILE_NOT_FOUND", "Path not found"));
+    }
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive")
+        .to_string();
+    let max_bytes = state
+        .settings
+        .workspace
+        .max_upload_size_mb
+        .max(100)
+        .saturating_mul(1024 * 1024);
+    let zip_bytes = tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        collect_zip_entries(&path, &base_name, &mut entries)?;
+        build_zip_bytes(&entries, max_bytes)
+    })
+    .await
+    .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
+    let mut resp = Response::new(Body::from(zip_bytes));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    resp.headers_mut().insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"archive.zip\""),
+    );
+    Ok(resp)
+}
+
+async fn download_selection(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DownloadSelectionReq>,
+) -> AppResult<Response> {
+    if req.paths.is_empty() {
+        return Err(AppError::bad_request("EMPTY_SELECTION", "No paths selected"));
+    }
+    let mut resolved = Vec::new();
+    for raw in &req.paths {
+        let p = state.security.resolve_path(Some(raw))?;
+        if p.exists() {
+            resolved.push(p);
+        }
+    }
+    let max_bytes = state
+        .settings
+        .workspace
+        .max_upload_size_mb
+        .max(100)
+        .saturating_mul(1024 * 1024);
+    let zip_bytes = tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        for p in resolved {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("item")
+                .to_string();
+            collect_zip_entries(&p, &name, &mut entries)?;
+        }
+        build_zip_bytes(&entries, max_bytes)
+    })
+    .await
+    .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
+    let mut resp = Response::new(Body::from(zip_bytes));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    resp.headers_mut().insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"selection.zip\""),
+    );
+    Ok(resp)
+}
+
+async fn tail(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<TailQuery>,
+) -> AppResult<Json<Value>> {
+    let resp = tail_file(&state.security, &state.settings, &q.path, q.lines)?;
+    Ok(Json(serde_json::to_value(resp).unwrap_or(json!({}))))
+}

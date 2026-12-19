@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ChemSSH Release Archive Script
-# Creates a clean release archive with a pre-built frontend.
-# Version is automatically read from backend/app/__init__.py.
+# ChemSSH Rust Release Archive Script
+# Builds the Rust backend (`chemssh`) and Vue frontend (`frontend/dist`).
+# Version is read from Cargo.toml ([workspace.package].version).
 
 VERSION=$(
-    sed -n 's/^__version__[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' backend/app/__init__.py | head -n 1
+    sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1
 )
 
 if [ -z "$VERSION" ]; then
-    echo "Error: Could not read version from backend/app/__init__.py"
+    echo "Error: Could not read version from Cargo.toml"
     exit 1
 fi
 
@@ -26,8 +26,8 @@ copy_if_exists() {
     fi
 }
 
-echo "=== Creating ChemSSH Release Archive ==="
-echo "Version: ${VERSION} (from backend/app/__init__.py)"
+echo "=== Creating ChemSSH Rust Release Archive ==="
+echo "Version: ${VERSION} (from Cargo.toml)"
 echo ""
 
 if ! command -v zip >/dev/null 2>&1; then
@@ -52,7 +52,16 @@ if [ ! -f "frontend/dist/index.html" ]; then
 fi
 
 echo ""
-echo "Step 2: Staging release files..."
+echo "Step 2: Building Rust server..."
+cargo build --release --bin chemssh
+
+if [ ! -x "target/release/chemssh" ]; then
+    echo "Error: target/release/chemssh was not created"
+    exit 1
+fi
+
+echo ""
+echo "Step 3: Staging release files..."
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR_ABS=$(cd "$OUTPUT_DIR" && pwd)
 PACKAGE_DIR="${OUTPUT_DIR_ABS}/${RELEASE_NAME}"
@@ -69,12 +78,10 @@ esac
 
 mkdir -p "$PACKAGE_DIR"
 
-cp -R backend "$PACKAGE_DIR/"
-cp pyproject.toml "$PACKAGE_DIR/"
+cp target/release/chemssh "$PACKAGE_DIR/chemssh"
 cp config.yaml "$PACKAGE_DIR/"
 cp README.md "$PACKAGE_DIR/"
 cp README.zh-CN.md "$PACKAGE_DIR/"
-copy_if_exists constraints-oldlinux.txt "$PACKAGE_DIR/"
 copy_if_exists LICENSE "$PACKAGE_DIR/"
 
 if [ -d docs ]; then
@@ -88,62 +95,37 @@ mkdir -p "$PACKAGE_DIR/frontend"
 cp -R frontend/dist "$PACKAGE_DIR/frontend/"
 
 echo ""
-echo "Step 3: Cleaning staged files..."
-find "$PACKAGE_DIR" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-find "$PACKAGE_DIR" -type d -name ".pytest_cache" -exec rm -rf {} + 2>/dev/null || true
-find "$PACKAGE_DIR" -type d -name "*.egg-info" -exec rm -rf {} + 2>/dev/null || true
-find "$PACKAGE_DIR" -type f -name "*.pyc" -delete 2>/dev/null || true
-find "$PACKAGE_DIR" -type f -name ".DS_Store" -delete 2>/dev/null || true
-find "$PACKAGE_DIR" -type f -name ".chemssh-plugin-state.json" -delete 2>/dev/null || true
-
-echo ""
 echo "Step 4: Creating archives..."
 rm -f "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz" \
-    "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz.sha256" \
-    "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.zip" \
-    "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.zip.sha256"
+    "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.zip"
 tar -czf "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz" -C "$OUTPUT_DIR_ABS" "$RELEASE_NAME"
 (
     cd "$OUTPUT_DIR_ABS"
     zip -r -q "${RELEASE_NAME}.zip" "$RELEASE_NAME"
 )
 
-# Release publishing uses exactly these two archives and latest.json.
-rm -f "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz.sha256" \
-    "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.zip.sha256"
+TAR_SHA=$(sha256sum "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz" | awk '{print $1}')
+ZIP_SHA=$(sha256sum "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.zip" | awk '{print $1}')
 
-echo ""
-echo "Step 5: Writing latest.json (used by chemssh-launcher one-click install/update)..."
-PYTHON_BIN=""
-for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" --version >/dev/null 2>&1; then
-        PYTHON_BIN="$candidate"
-        break
-    fi
-done
-if [ -z "$PYTHON_BIN" ]; then
-    echo "Error: python3 or python is required to generate latest.json"
-    exit 1
-fi
-"$PYTHON_BIN" packaging/make_latest_json.py "$VERSION" "$OUTPUT_DIR_ABS"
+cat > "${OUTPUT_DIR_ABS}/latest.json" <<EOF
+{
+  "version": "${VERSION}",
+  "tag": "v${VERSION}",
+  "runtime": "rust",
+  "deps_fingerprint": "rust-binary",
+  "files": [
+    {
+      "name": "${RELEASE_NAME}.tar.gz",
+      "sha256": "${TAR_SHA}"
+    },
+    {
+      "name": "${RELEASE_NAME}.zip",
+      "sha256": "${ZIP_SHA}"
+    }
+  ]
+}
+EOF
 
 echo ""
 echo "=== Release Archive Created! ==="
-echo ""
-echo "Files:"
-echo "  ${OUTPUT_DIR}/${RELEASE_NAME}/"
-echo "  ${OUTPUT_DIR}/${RELEASE_NAME}.tar.gz"
-echo "  ${OUTPUT_DIR}/${RELEASE_NAME}.zip"
-echo "  ${OUTPUT_DIR}/latest.json"
-echo ""
-echo "Package size:"
-du -h "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz"
-du -h "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.zip"
-echo ""
-echo "Ready to upload to GitHub Releases!"
-echo ""
-echo "Upload command:"
-echo "  gh release create v${VERSION} \\"
-echo "    ${OUTPUT_DIR}/${RELEASE_NAME}.tar.gz \\"
-echo "    ${OUTPUT_DIR}/${RELEASE_NAME}.zip \\"
-echo "    ${OUTPUT_DIR}/latest.json"
+du -h "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.tar.gz" "${OUTPUT_DIR_ABS}/${RELEASE_NAME}.zip"
