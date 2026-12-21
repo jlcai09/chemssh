@@ -362,8 +362,13 @@ class FileService:
 
         root = self.security.root
         added_entries: set[str] = set()
+        base_name_counts: dict[str, int] = {}
+        for item in paths:
+            base_name_counts[item.name] = base_name_counts.get(item.name, 0) + 1
 
-        def archive_entry_name(entry_path: Path) -> str:
+        def archive_entry_name(top_path: Path, entry_path: Path) -> str:
+            if base_name_counts.get(top_path.name, 0) == 1:
+                return entry_path.relative_to(top_path.parent).as_posix()
             try:
                 return entry_path.relative_to(root).as_posix()
             except ValueError:
@@ -371,19 +376,19 @@ class FileService:
                 rel = entry_path.as_posix()[anchor_len:].lstrip("/")
                 return rel or entry_path.name
 
-        def add_directory(archive: zipfile.ZipFile, directory: Path) -> None:
+        def add_directory(archive: zipfile.ZipFile, top_path: Path, directory: Path) -> None:
             if directory == root:
                 return
-            arcname = archive_entry_name(directory).rstrip("/") + "/"
+            arcname = archive_entry_name(top_path, directory).rstrip("/") + "/"
             if arcname in added_entries:
                 return
             archive.writestr(arcname, b"")
             added_entries.add(arcname)
 
-        def add_file(archive: zipfile.ZipFile, file_path: Path) -> None:
+        def add_file(archive: zipfile.ZipFile, top_path: Path, file_path: Path) -> None:
             if file_path.is_symlink() or not file_path.is_file():
                 return
-            arcname = archive_entry_name(file_path)
+            arcname = archive_entry_name(top_path, file_path)
             if arcname in added_entries:
                 return
             with open_regular_file(file_path) as source, archive.open(arcname, mode="w") as destination:
@@ -396,18 +401,18 @@ class FileService:
                     if path.is_symlink():
                         continue
                     if path.is_file():
-                        add_file(archive, path)
+                        add_file(archive, path, path)
                         continue
 
                     descendants = sorted(path.rglob("*"), key=lambda item: item.as_posix())
-                    add_directory(archive, path)
+                    add_directory(archive, path, path)
                     for descendant in descendants:
                         if descendant.is_symlink():
                             continue
                         if descendant.is_dir():
-                            add_directory(archive, descendant)
+                            add_directory(archive, path, descendant)
                         elif descendant.is_file():
-                            add_file(archive, descendant)
+                            add_file(archive, path, descendant)
         except Exception:
             archive_path.unlink(missing_ok=True)
             raise

@@ -587,6 +587,38 @@ def test_download_selection_get_archives_multiple_paths(tmp_path: Path) -> None:
         assert "folder/nested.txt" in names
 
 
+def test_download_selection_single_dir_returns_named_zip(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    folder = tmp_path / "traj_test.tmp.ftraj"
+    folder.mkdir()
+    (folder / "header.bin").write_bytes(b"FTRAJ001")
+
+    response = client.get(
+        "/api/files/download-selection",
+        params=[("path", str(folder))],
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/zip"
+    assert 'filename="traj_test.tmp.ftraj.zip"' in response.headers.get("content-disposition", "")
+    with ZipFile(BytesIO(response.content)) as archive:
+        names = set(archive.namelist())
+        assert names == {"traj_test.tmp.ftraj/", "traj_test.tmp.ftraj/header.bin"}
+
+
+def test_preview_rejects_zip_disguised_ftraj_file(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    fake_ftraj = tmp_path / "packed.tmp.ftraj"
+    fake_ftraj.write_bytes(b"PK\x03\x04fake-zip")
+
+    response = client.get("/api/structures/ase/preview", params={"path": str(fake_ftraj)})
+
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["error"]["code"] == "FTRAJ_INVALID"
+    assert "ZIP archive" in payload["error"]["message"]
+
+
 def test_delete_directory_uses_native_rm_recursive(tmp_path: Path, monkeypatch) -> None:
     client = make_client(tmp_path)
     directory = tmp_path / "case"

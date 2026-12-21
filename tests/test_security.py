@@ -104,8 +104,17 @@ def test_file_service_allow_outside_root_parent_and_archive(tmp_path: Path) -> N
     try:
         with zipfile.ZipFile(archive) as zf:
             names = zf.namelist()
-            assert len(names) == 1
-            assert names[0].endswith("outside/hello.txt")
-            assert not names[0].startswith("/")
+            assert names == ["hello.txt"]
     finally:
         archive.unlink(missing_ok=True)
+
+    outside_dir = outside / "traj.tmp.ftraj"
+    outside_dir.mkdir()
+    (outside_dir / "header.bin").write_bytes(b"FTRAJ001")
+    dir_archive = open_fs.create_download_archive([str(outside_dir)])
+    try:
+        with zipfile.ZipFile(dir_archive) as zf:
+            names = set(zf.namelist())
+            assert names == {"traj.tmp.ftraj/", "traj.tmp.ftraj/header.bin"}
+    finally:
+        dir_archive.unlink(missing_ok=True)

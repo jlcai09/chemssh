@@ -458,6 +458,13 @@ class TerminalManager:
 
         security = WorkspaceSecurity(settings.workspace.root, allow_outside_root=settings.workspace.allow_outside_root)
         safe_cwd = security.resolve_path(cwd)
+        if not safe_cwd.exists():
+            logger.info(
+                "Terminal cwd does not exist, falling back to workspace root: %s -> %s",
+                safe_cwd,
+                security.root,
+            )
+            safe_cwd = security.root
         if not safe_cwd.is_dir():
             raise AppError("NOT_A_DIRECTORY", f"Terminal cwd is not a directory: {safe_cwd}", 400)
 

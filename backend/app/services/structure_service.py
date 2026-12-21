@@ -841,6 +841,23 @@ class StructureService:
             raise AppError("FILE_NOT_FOUND", f"File not found: {path}", 404)
         if path.is_symlink() or not path.is_file():
             raise AppError("NOT_A_FILE", f"Path is not a file: {path}", 400)
+        if path.suffix.lower() == ".ftraj":
+            try:
+                with path.open("rb") as handle:
+                    magic = handle.read(4)
+            except OSError:
+                magic = b""
+            if magic == b"PK\x03\x04":
+                raise AppError(
+                    "FTRAJ_INVALID",
+                    "FlashTraj (.ftraj) must be a directory containing header.bin, chunks.idx, and pos.bin; this file is a ZIP archive. Extract it first or rename it to .zip.",
+                    400,
+                )
+            raise AppError(
+                "FTRAJ_INVALID",
+                "FlashTraj (.ftraj) must be a directory containing header.bin, chunks.idx, and pos.bin, not a single file.",
+                400,
+            )
         return path
 
     def scientific_preview(self, raw_path: str, kind: str, force: bool, cancellation: StructureCancellationToken):
@@ -868,6 +885,23 @@ class StructureService:
                 return path
         if path.is_symlink() or not path.is_file():
             raise AppError("NOT_A_FILE", f"Path is not a file: {path}", 400)
+        if path.suffix.lower() == ".ftraj":
+            try:
+                with path.open("rb") as handle:
+                    magic = handle.read(4)
+            except OSError:
+                magic = b""
+            if magic == b"PK\x03\x04":
+                raise AppError(
+                    "FTRAJ_INVALID",
+                    "FlashTraj (.ftraj) must be a directory containing header.bin, chunks.idx, and pos.bin; this file is a ZIP archive. Extract it first or rename it to .zip.",
+                    400,
+                )
+            raise AppError(
+                "FTRAJ_INVALID",
+                "FlashTraj (.ftraj) must be a directory containing header.bin, chunks.idx, and pos.bin, not a single file.",
+                400,
+            )
         if _is_native_indexed_format(path, fmt):
             return path
 

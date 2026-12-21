@@ -1538,3 +1538,55 @@ def test_local_pty_read_decodes_split_utf8_and_drains_after_exit(monkeypatch: py
         if write_fd >= 0:
             os.close(write_fd)
         os.close(read_fd)
+
+
+def test_create_session_falls_back_to_root_when_cwd_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr("backend.app.services.terminal_service.LocalPtyTerminalProvider", FakeTerminalProvider)
+    monkeypatch.setattr("backend.app.services.terminal_service.load_launcher_proxy", lambda _port: None)
+    settings = Settings(workspace=WorkspaceConfig(root=tmp_path))
+    manager = TerminalManager()
+    missing_dir = tmp_path / "deleted_sub"
+
+    session = manager.create_session(settings, CLIENT_A, str(missing_dir), None, None, None)
+
+    assert session.cwd == str(tmp_path.resolve())
+    manager.close_session(session.session_id, CLIENT_A)
+
+
+def test_create_session_falls_back_to_root_for_deleted_external_cwd(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr("backend.app.services.terminal_service.LocalPtyTerminalProvider", FakeTerminalProvider)
+    monkeypatch.setattr("backend.app.services.terminal_service.load_launcher_proxy", lambda _port: None)
+    root = tmp_path / "workspace"
+    root.mkdir()
+    deleted_external = tmp_path / "elsewhere" / "removed"
+    settings = Settings(workspace=WorkspaceConfig(root=root, allow_outside_root=True))
+    manager = TerminalManager()
+
+    session = manager.create_session(settings, CLIENT_A, str(deleted_external), None, None, None)
+
+    assert session.cwd == str(root.resolve())
+    manager.close_session(session.session_id, CLIENT_A)
+
+
+def test_create_session_rejects_regular_file_cwd(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr("backend.app.services.terminal_service.LocalPtyTerminalProvider", FakeTerminalProvider)
+    monkeypatch.setattr("backend.app.services.terminal_service.load_launcher_proxy", lambda _port: None)
+    file_path = tmp_path / "not_a_dir.txt"
+    file_path.write_text("hi", encoding="utf-8")
+    settings = Settings(workspace=WorkspaceConfig(root=tmp_path))
+    manager = TerminalManager()
+
+    with pytest.raises(AppError) as exc_info:
+        manager.create_session(settings, CLIENT_A, str(file_path), None, None, None)
+
+    assert exc_info.value.code == "NOT_A_DIRECTORY"
+    assert exc_info.value.status_code == 400

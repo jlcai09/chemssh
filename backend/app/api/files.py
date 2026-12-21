@@ -153,16 +153,29 @@ def download_file(path: str, service: FileService = Depends(get_file_service)) -
     return FileResponse(target, filename=target.name)
 
 
+def _archive_download_filename(raw_paths: list[str], service: FileService) -> str:
+    if len(raw_paths) == 1:
+        try:
+            resolved = service.security.resolve_path(raw_paths[0], follow_final_symlink=False)
+            name = resolved.name.strip()
+            if name:
+                return name if name.lower().endswith(".zip") else f"{name}.zip"
+        except AppError:
+            pass
+    return "chemssh-selection.zip"
+
+
 @router.post("/download-archive")
 def download_archive(
     payload: DownloadArchiveRequest,
     service: FileService = Depends(get_file_service),
 ) -> FileResponse:
     archive = service.create_download_archive(payload.paths)
+    filename = _archive_download_filename(payload.paths, service)
     return FileResponse(
         archive,
         media_type="application/zip",
-        filename="chemssh-selection.zip",
+        filename=filename,
         background=BackgroundTask(lambda: archive.unlink(missing_ok=True)),
     )
 
@@ -176,14 +189,16 @@ def download_selection(
         try:
             target = service.resolve_download(path[0])
             return FileResponse(target, filename=target.name)
-        except AppError:
-            pass
+        except AppError as exc:
+            if exc.code != "NOT_A_FILE":
+                raise
 
     archive = service.create_download_archive(path)
+    filename = _archive_download_filename(path, service)
     return FileResponse(
         archive,
         media_type="application/zip",
-        filename="chemssh-selection.zip",
+        filename=filename,
         background=BackgroundTask(lambda: archive.unlink(missing_ok=True)),
     )
 

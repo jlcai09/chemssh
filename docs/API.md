@@ -1005,7 +1005,7 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 
 字段说明：
 
-- `cwd`：可选，终端启动目录；省略时使用工作区根目录。后端会通过 `WorkspaceSecurity` 校验路径必须留在工作区内。
+- `cwd`：可选，终端启动目录；省略时使用工作区根目录。后端会通过 `WorkspaceSecurity` 校验路径必须留在工作区内。若目录不存在，自动回落到工作区根目录；若目标路径存在但不是目录，则返回 `400 NOT_A_DIRECTORY`。
 - `shell`：可选，指定 shell；省略时使用后端默认 shell。
 - `rows` / `cols`：可选，初始终端尺寸；`rows` 范围为 `2..200`，`cols` 范围为 `20..500`。
 - `vim_compatibility`：可选，默认 `true`。只影响新建会话是否创建 `vi` / `vim` 兼容 shim，不影响已有终端。
