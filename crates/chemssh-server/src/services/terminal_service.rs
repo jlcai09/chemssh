@@ -198,6 +198,12 @@ impl TerminalManager {
                 "Terminal is disabled in server configuration",
             ));
         }
+        if !cwd.is_dir() {
+            return Err(AppError::bad_request(
+                "NOT_A_DIRECTORY",
+                format!("Terminal cwd is not a directory: {}", cwd.display()),
+            ));
+        }
         {
             let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() >= self.max_sessions {

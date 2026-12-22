@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -12,7 +13,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
+use crate::security::WorkspaceSecurity;
 use crate::services::client_cache::validate_client_id;
 use crate::services::terminal_service::{PendingSession, TerminalEvent};
 use crate::state::AppState;
@@ -65,6 +67,25 @@ fn resolve_client_id(headers: &HeaderMap, query_val: &str) -> String {
     "default".to_string()
 }
 
+fn resolve_terminal_cwd(security: &WorkspaceSecurity, raw_cwd: Option<&str>) -> AppResult<PathBuf> {
+    let mut cwd = security.resolve_path(raw_cwd)?;
+    if !cwd.exists() {
+        tracing::info!(
+            "Terminal cwd does not exist, falling back to workspace root: {} -> {}",
+            cwd.display(),
+            security.root.display()
+        );
+        cwd = security.root.clone();
+    }
+    if !cwd.is_dir() {
+        return Err(AppError::bad_request(
+            "NOT_A_DIRECTORY",
+            format!("Terminal cwd is not a directory: {}", cwd.display()),
+        ));
+    }
+    Ok(cwd)
+}
+
 async fn create_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -73,7 +94,7 @@ async fn create_session(
 ) -> AppResult<Json<Value>> {
     let raw_client = resolve_client_id(&headers, &q.client_id);
     let client_id = validate_client_id(&raw_client)?;
-    let cwd = state.security.resolve_path(req.cwd.as_deref())?;
+    let cwd = resolve_terminal_cwd(&state.security, req.cwd.as_deref())?;
     let rows = req.rows.unwrap_or(state.settings.terminal.default_rows);
     let cols = req.cols.unwrap_or(state.settings.terminal.default_cols);
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -186,7 +207,17 @@ async fn handle_ws(
         let _ = ws_tx.close().await;
         return;
     };
-    let (cwd, rows, cols) = (spec.cwd, spec.rows, spec.cols);
+    let (spec_cwd, rows, cols) = (spec.cwd, spec.rows, spec.cols);
+    let cwd = if spec_cwd.exists() {
+        spec_cwd
+    } else {
+        tracing::info!(
+            "Terminal cwd disappeared before spawn, falling back to workspace root: {} -> {}",
+            spec_cwd.display(),
+            state.security.root.display()
+        );
+        state.security.root.clone()
+    };
     let session = match state.terminal_manager.spawn_session(
         &state.settings,
         &client_id,

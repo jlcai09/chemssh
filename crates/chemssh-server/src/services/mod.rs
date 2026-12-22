@@ -1,6 +1,7 @@
 pub mod archive_service;
 pub mod client_cache;
 pub mod file_service;
+pub mod flashtraj;
 pub mod launcher_proxy;
 pub mod plugin_service;
 pub mod scheduler;

@@ -44,10 +44,7 @@ export function useTerminalTransfer() {
   }
 
   async function triggerTransferDownload(paths: string[]) {
-    const query =
-      paths.length === 1
-        ? `/api/files/download?path=${encodeURIComponent(paths[0])}`
-        : `/api/files/download-selection?${downloadSelectionQuery(paths)}`
+    const query = `/api/files/download-selection?${downloadSelectionQuery(paths)}`
     const response = await requestBlob(query)
     const url = URL.createObjectURL(response.blob)
     const link = document.createElement('a')

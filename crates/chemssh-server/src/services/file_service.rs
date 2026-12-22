@@ -74,6 +74,13 @@ pub struct BatchOpItemResult {
     pub error: Option<String>,
 }
 
+fn modified_iso(meta: &fs::Metadata) -> String {
+    meta.modified()
+        .ok()
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+        .unwrap_or_default()
+}
+
 fn modified_secs(meta: &fs::Metadata) -> f64 {
     meta.modified()
         .ok()
@@ -124,11 +131,7 @@ pub fn build_file_item(path: &Path) -> Option<FileItem> {
         "file"
     };
     let modified_at = modified_secs(&meta);
-    let mtime = meta
-        .modified()
-        .ok()
-        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
-        .unwrap_or_default();
+    let mtime = modified_iso(&meta);
     Some(FileItem {
         kind,
         preview_type,
@@ -195,7 +198,7 @@ pub fn list_directory(
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FileVersion {
-    pub mtime: f64,
+    pub mtime: String,
     pub size: u64,
 }
 
@@ -210,8 +213,8 @@ pub fn directory_versions(
             .ok()
             .and_then(|p| fs::metadata(p).ok())
             .map(|m| FileVersion {
-                mtime: modified_secs(&m),
-                size: m.len(),
+                mtime: modified_iso(&m),
+                size: if m.is_dir() { 0 } else { m.len() },
             });
         out.insert(raw.clone(), ver);
     }

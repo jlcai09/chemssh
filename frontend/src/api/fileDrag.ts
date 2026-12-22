@@ -40,19 +40,31 @@ export function getFileDragDownloadUrl(paths: string[], options: { forceArchive?
   return new URL(relative, window.location.href).href
 }
 
+export function sanitizeDownloadName(name: string) {
+  return name.replace(/[:\\/]/g, '_').replace(/[\u0000-\u001f]/g, '').trim() || 'download'
+}
+
 export function writeChemSSHFileDrag(dataTransfer: DataTransfer, items: FileItem[]) {
   const payload = createChemSSHFileDragPayload(items)
   activeChemSSHFileDragPayload = payload
   const paths = payload.paths
-  const downloadUrl = getFileDragDownloadUrl(paths, { forceArchive: paths.length === 1 && items[0]?.type === 'directory' })
-  const filename = paths.length === 1 ? items[0]?.name ?? 'chemssh-file' : 'chemssh-selection.zip'
+  const singleDirectory = paths.length === 1 && items[0]?.type === 'directory'
+  const downloadUrl = getFileDragDownloadUrl(paths, { forceArchive: singleDirectory })
+  const isArchive = paths.length !== 1 || singleDirectory
+  const rawFilename = paths.length === 1
+    ? (items[0]?.name ?? 'chemssh-file')
+    : 'chemssh-selection.zip'
+  const safeName = sanitizeDownloadName(rawFilename)
+  const filename = isArchive && !safeName.toLowerCase().endsWith('.zip')
+    ? `${safeName}.zip`
+    : safeName
 
   dataTransfer.effectAllowed = 'copyMove'
   dataTransfer.setData(CHEMSSH_FILE_DRAG_MIME, JSON.stringify(payload))
   dataTransfer.setData(CHEMSSH_FILE_PATHS_MIME, JSON.stringify(paths))
   dataTransfer.setData('text/plain', formatFileDragTerminalInput(paths))
   dataTransfer.setData('text/uri-list', downloadUrl)
-  const mediaType = paths.length === 1 && items[0]?.type === 'file' ? 'application/octet-stream' : 'application/zip'
+  const mediaType = isArchive ? 'application/zip' : 'application/octet-stream'
   dataTransfer.setData('DownloadURL', `${mediaType}:${filename}:${downloadUrl}`)
 }
 

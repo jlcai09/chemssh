@@ -79,7 +79,33 @@ async fn raw_http(
         .position(|w| w == b"\r\n\r\n")
         .expect("valid HTTP response");
     let head = String::from_utf8_lossy(&raw[..sep]).to_string();
-    let body_bytes = raw[sep + 4..].to_vec();
+    let raw_body = &raw[sep + 4..];
+    let is_chunked = head.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let body_bytes = if is_chunked {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < raw_body.len() {
+            let Some(rel_end) = raw_body[pos..].windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let size_line = std::str::from_utf8(&raw_body[pos..pos + rel_end]).unwrap_or("");
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
+            pos += rel_end + 2;
+            if size == 0 {
+                break;
+            }
+            let end = (pos + size).min(raw_body.len());
+            out.extend_from_slice(&raw_body[pos..end]);
+            pos = end + 2;
+        }
+        out
+    } else {
+        raw_body.to_vec()
+    };
     let status: u16 = head
         .lines()
         .next()
@@ -275,7 +301,30 @@ async fn health_auth_and_files_roundtrip() {
     let ext: Value = serde_json::from_slice(&body).unwrap();
     assert!(ext["path"].as_str().unwrap().contains("extracted_here"));
 
-    // versions returns {mtime, size} for files and directories
+    // versions returns {mtime (RFC3339), size} matching /api/files/list
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/files/list?path=.",
+        &[("Authorization", &auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let list_json: Value = serde_json::from_slice(&body).unwrap();
+    let hello_item = list_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "hello.txt")
+        .unwrap();
+    let dir_item = list_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "extracted_here")
+        .unwrap();
+
     let ver_body = serde_json::to_vec(&json!({ "paths": ["hello.txt", "extracted_here", "missing.txt"] })).unwrap();
     let (status, _, body) = raw_http(
         srv.addr,
@@ -287,9 +336,10 @@ async fn health_auth_and_files_roundtrip() {
     .await;
     assert_eq!(status, 200);
     let vers: Value = serde_json::from_slice(&body).unwrap();
-    assert!(vers["hello.txt"]["mtime"].is_f64());
-    assert!(vers["hello.txt"]["size"].as_u64().unwrap() > 0);
-    assert!(vers["extracted_here"]["mtime"].is_f64());
+    assert_eq!(vers["hello.txt"]["mtime"], hello_item["mtime"]);
+    assert_eq!(vers["hello.txt"]["size"], hello_item["size"]);
+    assert_eq!(vers["extracted_here"]["mtime"], dir_item["mtime"]);
+    assert_eq!(vers["extracted_here"]["size"], dir_item["size"]);
     assert!(vers["missing.txt"].is_null());
 
     // copy/move per-item target_name & overwrite
@@ -359,6 +409,21 @@ H 0.0 0.0 0.97 0.0 0.0 -0.05
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["n_frames"], 2);
     assert_eq!(v["n_atoms"], 2);
+    assert_eq!(v["initial_frame_index"], 1);
+
+    // Metrics via ?points=50 alias (Python compatibility)
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/metrics?path=water.extxyz&points=50",
+        &[("Authorization", &auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "metrics: {}", String::from_utf8_lossy(&body));
+    let mv: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(mv["n_frames"], 2);
+    assert_eq!(mv["available"], true);
 
     // Frame via ?index=1 alias (matches frontend)
     let (status, _, body) = raw_http(
@@ -420,9 +485,101 @@ Comment 2
     assert_eq!(status, 200, "volume: {}", String::from_utf8_lossy(&body));
     let meta_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
     let meta: Value = serde_json::from_slice(&body[4..4 + meta_len]).unwrap();
+    assert_eq!(meta["format"], json!("cube"));
+    assert_eq!(meta["periodic"], json!(false));
     assert_eq!(meta["shape"], json!([2, 2, 2]));
+    assert_eq!(meta["axes"], json!([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]));
     assert_eq!(meta["symbols"], json!(["H"]));
     assert_eq!(body.len() - 4 - meta_len, 8 * 4);
+
+    // CHGCAR_diff volume contract: detected as vasp-density, periodic +1 wrap, divided by cell volume
+    let chg = "\
+diff density
+1.0
+2.0 0.0 0.0
+0.0 2.0 0.0
+0.0 0.0 2.0
+H
+1
+Direct
+0.0 0.0 0.0
+
+2 2 2
+8.0 16.0 24.0 32.0 40.0
+48.0 56.0 64.0
+";
+    fs::write(srv.root.path().join("CHGCAR_diff"), chg).unwrap();
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/volume?path=CHGCAR_diff",
+        &[("Authorization", &auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "CHGCAR_diff volume: {}", String::from_utf8_lossy(&body));
+    let meta_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+    let meta: Value = serde_json::from_slice(&body[4..4 + meta_len]).unwrap();
+    assert_eq!(meta["format"], json!("vasp-density"));
+    assert_eq!(meta["periodic"], json!(true));
+    assert_eq!(meta["source_shape"], json!([2, 2, 2]));
+    assert_eq!(meta["shape"], json!([3, 3, 3]));
+    assert_eq!(body.len() - 4 - meta_len, 27 * 4);
+    assert!((meta["min"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+    assert!((meta["max"].as_f64().unwrap() - 8.0).abs() < 1e-5);
+
+    // Variable-topology extxyz: preview flags topology_stable=false, frames.bin returns variable-atoms-v1
+    let var_xyz = "\
+2
+Properties=species:S:1:pos:R:3:REF_forces:R:3 REF_energy=-10.0 pbc=\"F F F\"
+H 0 0 0 0.1 0.0 0.0
+O 1 0 0 0.0 0.2 0.0
+1
+Properties=species:S:1:pos:R:3:REF_forces:R:3 REF_energy=-5.0 pbc=\"F F F\"
+C 0 0 0 0.0 0.0 0.3
+";
+    fs::write(srv.root.path().join("var.extxyz"), var_xyz).unwrap();
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/preview?path=var.extxyz",
+        &[("Authorization", &auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let pv: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(pv["topology_stable"], json!(false));
+    assert_eq!(pv["frame"]["energy"], json!(-5.0));
+    assert!((pv["frame"]["fmax"].as_f64().unwrap() - 0.3).abs() < 1e-5);
+
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/frames.bin?path=var.extxyz&start=0&count=2",
+        &[("Authorization", &auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "var frames.bin failed");
+    assert!(body.starts_with(b"CWB1"));
+    let hlen = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+    let vh: Value = serde_json::from_slice(&body[8..8 + hlen]).unwrap();
+    assert_eq!(vh["frame_encoding"], json!("variable-atoms-v1"));
+    assert_eq!(vh["n_atoms"], json!(0));
+    assert_eq!(vh["topology_stable"], json!(false));
+
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/frames.bin-stream?path=var.extxyz&start=0&count=2&chunk_frames=2",
+        &[("Authorization", &auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body.starts_with(b"CWS1"));
+    assert_eq!(body[4], 1, "first CWS1 record should be CHUNK (1), not ERROR");
 
     // Terminal session lifecycle via X-ChemSSH-Client-Id header
     let term_req = serde_json::to_vec(&json!({ "cwd": ".", "rows": 24, "cols": 80 })).unwrap();
@@ -485,4 +642,289 @@ Comment 2
     )
     .await;
     assert_eq!(status, 200);
+
+    // Missing cwd falls back to workspace root
+    let missing_req =
+        serde_json::to_vec(&json!({ "cwd": "deleted/subdir", "rows": 24, "cols": 80 })).unwrap();
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "POST",
+        "/api/terminal/sessions",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+            ("X-ChemSSH-Client-Id", "term_client_1"),
+        ],
+        &missing_req,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let fallback: Value = serde_json::from_slice(&body).unwrap();
+    let expected_root = std::fs::canonicalize(srv.root.path())
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(fallback["cwd"].as_str(), Some(expected_root.as_str()));
+    let fallback_sid = fallback["session_id"].as_str().unwrap();
+    let (status, _, _) = raw_http(
+        srv.addr,
+        "DELETE",
+        &format!("/api/terminal/sessions/{fallback_sid}"),
+        &[
+            ("Authorization", &auth),
+            ("X-ChemSSH-Client-Id", "term_client_1"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Existing regular file as cwd returns 400 NOT_A_DIRECTORY
+    let file_req =
+        serde_json::to_vec(&json!({ "cwd": "water.extxyz", "rows": 24, "cols": 80 })).unwrap();
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "POST",
+        "/api/terminal/sessions",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+            ("X-ChemSSH-Client-Id", "term_client_1"),
+        ],
+        &file_req,
+    )
+    .await;
+    assert_eq!(status, 400);
+    let err_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(err_json["error"]["code"].as_str(), Some("NOT_A_DIRECTORY"));
+}
+
+#[test]
+fn flashtraj_real_fixture_reads_first_and_last_frame() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../idea/water_9999atoms_100k_fp32.ftraj");
+    if !dir.is_dir() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let reader = chemssh_server::services::flashtraj::FlashTrajReader::open(&dir, 2, 32, 2).unwrap();
+    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(reader.len(), 100_000);
+    let t1 = std::time::Instant::now();
+    let first = reader.read_frame(0).unwrap();
+    let last = reader.read_frame(99_999).unwrap();
+    let decode_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(first.n_atoms(), 9_999);
+    assert_eq!(last.n_atoms(), 9_999);
+    assert!(first.positions.iter().all(|v| v.is_finite()));
+    assert!(last.positions.iter().all(|v| v.is_finite()));
+    assert!(first.cell.is_some());
+    assert!(first.energy.is_some());
+    let energies = reader.energies();
+    assert_eq!(energies.len(), 100_000);
+    assert!(energies[0].is_some());
+    eprintln!(
+        "FlashTraj 6.6GB open={open_ms:.2}ms decode(0+99999)={decode_ms:.2}ms E0={:?} E_last={:?}",
+        first.energy, last.energy
+    );
+}
+
+#[tokio::test]
+async fn download_selection_get_handles_file_dir_and_multiple() {
+    let srv = spawn_server("dl-tok").await;
+    let auth = format!("Bearer {}", srv.token);
+    let sample = srv.root.path().join("sample.txt");
+    let dir = srv.root.path().join("traj_r1.tmp.ftraj");
+    fs::write(&sample, b"hello-world").unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("header.bin"), b"FTRAJ001").unwrap();
+
+    // Single regular file -> raw octet-stream download
+    let q_file = format!(
+        "/api/files/download-selection?path={}",
+        urlencoding::encode(sample.to_str().unwrap())
+    );
+    let (status, hdrs, body) =
+        raw_http(srv.addr, "GET", &q_file, &[("Authorization", &auth)], &[]).await;
+    assert_eq!(status, 200);
+    assert!(hdrs.to_ascii_lowercase().contains("application/octet-stream"));
+    assert_eq!(body, b"hello-world");
+
+    // Single directory -> named <dir>.zip with clean entry names
+    let q_dir = format!(
+        "/api/files/download-selection?path={}",
+        urlencoding::encode(dir.to_str().unwrap())
+    );
+    let (status, hdrs, body) =
+        raw_http(srv.addr, "GET", &q_dir, &[("Authorization", &auth)], &[]).await;
+    assert_eq!(status, 200);
+    let hdrs_lc = hdrs.to_ascii_lowercase();
+    assert!(hdrs_lc.contains("application/zip"));
+    assert!(hdrs_lc.contains("filename=\"traj_r1.tmp.ftraj.zip\""));
+    let mut za = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+    let names: Vec<String> = (0..za.len())
+        .map(|i| za.by_index(i).unwrap().name().to_string())
+        .collect();
+    assert!(names.iter().any(|n| n == "traj_r1.tmp.ftraj/header.bin"));
+
+    // Multiple paths -> chemssh-selection.zip
+    let q_multi = format!(
+        "/api/files/download-selection?path={}&path={}",
+        urlencoding::encode(sample.to_str().unwrap()),
+        urlencoding::encode(dir.to_str().unwrap())
+    );
+    let (status, hdrs, body) =
+        raw_http(srv.addr, "GET", &q_multi, &[("Authorization", &auth)], &[]).await;
+    assert_eq!(status, 200);
+    assert!(hdrs
+        .to_ascii_lowercase()
+        .contains("filename=\"chemssh-selection.zip\""));
+    let mut za = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+    let names: Vec<String> = (0..za.len())
+        .map(|i| za.by_index(i).unwrap().name().to_string())
+        .collect();
+    assert!(names.iter().any(|n| n == "sample.txt"));
+    assert!(names.iter().any(|n| n == "traj_r1.tmp.ftraj/header.bin"));
+}
+
+#[tokio::test]
+async fn preview_rejects_zip_disguised_ftraj_file() {
+    let srv = spawn_server("ftraj-tok").await;
+    let auth = format!("Bearer {}", srv.token);
+    let fake_ftraj = srv.root.path().join("packed.tmp.ftraj");
+    fs::write(&fake_ftraj, b"PK\x03\x04fake-zip").unwrap();
+
+    let q = format!(
+        "/api/structures/ase/preview?path={}",
+        urlencoding::encode(fake_ftraj.to_str().unwrap())
+    );
+    let (status, _, body) = raw_http(srv.addr, "GET", &q, &[("Authorization", &auth)], &[]).await;
+    assert_eq!(status, 400);
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "FTRAJ_INVALID");
+    assert!(payload["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("ZIP archive"));
+}
+
+#[tokio::test]
+async fn sse_and_streaming_brotli_cws_contracts() {
+    use base64::Engine as _;
+    use std::io::Read as _;
+
+    let root = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let mut settings = Settings::default();
+    settings.workspace.root = root.path().to_path_buf();
+    settings.workspace.allow_outside_root = false;
+    settings.security.enable_token = true;
+    settings.security.token = "stream-tok".to_string();
+    settings.client_cache.directory = Some(cache.path().to_path_buf());
+    settings.compression.brotli.enabled = true;
+    settings.server.idle_shutdown_seconds = 0;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (app, _state) = build_app(settings, addr.port());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let xyz = "\
+2
+Lattice=\"10 0 0 0 10 0 0 0 10\" Properties=species:S:1:pos:R:3 energy=-1.0 pbc=\"T T T\"
+H 0.0 0.0 0.0
+H 0.74 0.0 0.0
+2
+Lattice=\"10 0 0 0 10 0 0 0 10\" Properties=species:S:1:pos:R:3 energy=-0.9 pbc=\"T T T\"
+H 0.0 0.0 0.0
+H 0.76 0.0 0.0
+";
+    fs::write(root.path().join("h2.extxyz"), xyz).unwrap();
+    let auth = "Bearer stream-tok";
+
+    // SSE frames.stream must emit raw base64 CWB1 in `chunk` and `{"n_frames": N}` in `done`.
+    let (status, hdrs, body) = raw_http(
+        addr,
+        "GET",
+        "/api/structures/ase/frames.stream?path=h2.extxyz&start=0&count=2&chunk=1",
+        &[("Authorization", auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(hdrs.to_ascii_lowercase().contains("text/event-stream"));
+    let text = String::from_utf8(body).unwrap();
+    let mut chunk_count = 0usize;
+    let mut done_n_frames: Option<u64> = None;
+    for block in text.split("\n\n").filter(|b| !b.trim().is_empty()) {
+        let mut event = "";
+        let mut data = "";
+        for line in block.lines() {
+            if let Some(v) = line.strip_prefix("event: ") {
+                event = v.trim();
+            } else if let Some(v) = line.strip_prefix("data: ") {
+                data = v.trim();
+            }
+        }
+        match event {
+            "chunk" => {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .expect("SSE chunk data must be raw base64 CWB1");
+                assert!(raw.starts_with(b"CWB1"), "decoded SSE chunk must start with CWB1");
+                chunk_count += 1;
+            }
+            "done" => {
+                let v: Value = serde_json::from_str(data).unwrap();
+                done_n_frames = v["n_frames"].as_u64();
+            }
+            other => panic!("unexpected SSE event: {other}"),
+        }
+    }
+    assert_eq!(chunk_count, 2);
+    assert_eq!(done_n_frames, Some(2));
+
+    // Streaming CWS1 with Accept-Encoding: br must return valid brotli-compressed CWS1.
+    let (status, hdrs, body) = raw_http(
+        addr,
+        "GET",
+        "/api/structures/ase/frames.bin-stream?path=h2.extxyz&start=0&count=2&chunk_frames=1",
+        &[("Authorization", auth), ("Accept-Encoding", "br")],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        hdrs.to_ascii_lowercase().contains("content-encoding: br"),
+        "expected content-encoding: br, got:\n{hdrs}"
+    );
+    let mut decoded = Vec::new();
+    brotli::Decompressor::new(body.as_slice(), 4096)
+        .read_to_end(&mut decoded)
+        .expect("valid streaming brotli payload");
+    assert!(decoded.starts_with(b"CWS1"), "decompressed stream must start with CWS1");
+    let mut pos = 4usize;
+    let mut cws_chunks = 0usize;
+    let mut cws_done = 0usize;
+    while pos < decoded.len() {
+        let rec_type = decoded[pos];
+        let rec_len = u32::from_le_bytes(decoded[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        pos += 5;
+        let payload = &decoded[pos..pos + rec_len];
+        pos += rec_len;
+        match rec_type {
+            1 => {
+                assert!(payload.starts_with(b"CWB1"));
+                cws_chunks += 1;
+            }
+            2 => cws_done += 1,
+            other => panic!("unexpected CWS1 record type: {other}"),
+        }
+    }
+    assert_eq!(cws_chunks, 2);
+    assert_eq!(cws_done, 1);
+
+    handle.abort();
 }

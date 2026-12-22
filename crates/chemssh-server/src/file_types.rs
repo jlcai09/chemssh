@@ -68,20 +68,27 @@ pub fn is_vasp_xml_name(name: &str) -> bool {
     lower == "vasprun.xml" || lower == "vasp.xml"
 }
 
+const VASP_GRID_TOKENS: &[&str] = &[
+    "CHGCAR", "CHGDIFF", "CHG_DIFF", "CHG-DIFF", "DIFFCHG", "PARCHG", "AECCAR", "ELFCAR", "LOCPOT",
+];
+
 pub fn grid_format(name: &str) -> Option<&'static str> {
-    let upper = name.trim().to_ascii_uppercase();
-    if upper == "CHGCAR" || upper.starts_with("CHGCAR.") || upper.ends_with(".CHGCAR") {
-        return Some("chgcar");
-    }
-    if upper == "LOCPOT" || upper.starts_with("LOCPOT.") || upper.ends_with(".LOCPOT") {
-        return Some("locpot");
-    }
-    if upper == "ELFCAR" || upper.starts_with("ELFCAR.") || upper.ends_with(".ELFCAR") {
-        return Some("elfcar");
-    }
     let lower = lower_name(name);
     if lower.ends_with(".cube") || lower.ends_with(".cub") {
         return Some("cube");
+    }
+    let upper = name.trim().to_ascii_uppercase();
+    if upper.contains("ELFCAR") {
+        return Some("vasp-elf");
+    }
+    if upper.contains("LOCPOT") {
+        return Some("vasp-potential");
+    }
+    if upper == "CHG"
+        || upper.starts_with("CHG.")
+        || VASP_GRID_TOKENS.iter().any(|tok| upper.contains(tok))
+    {
+        return Some("vasp-density");
     }
     None
 }

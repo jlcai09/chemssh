@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Multipart, Query, State};
+use axum::extract::{Multipart, Query, RawQuery, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
 };
@@ -44,7 +44,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/upload", post(upload))
         .route("/download", get(download))
         .route("/download-archive", get(download_archive).post(download_selection))
-        .route("/download-selection", post(download_selection))
+        .route(
+            "/download-selection",
+            get(download_selection_query).post(download_selection),
+        )
         .route("/tail", get(tail))
 }
 
@@ -460,20 +463,25 @@ async fn upload(
     })))
 }
 
-async fn download(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<PathQuery>,
-) -> AppResult<Response> {
-    let path = state.security.resolve_path(Some(&q.path))?;
-    if !path.is_file() {
-        return Err(AppError::not_found("FILE_NOT_FOUND", "File not found"));
+fn sanitize_attachment_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if matches!(c, '"' | '\r' | '\n' | '/' | '\\') { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
     }
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("download.bin")
-        .replace('"', "_");
-    let bytes = tokio::fs::read(&path).await?;
+}
+
+async fn serve_single_file(path: &std::path::Path) -> AppResult<Response> {
+    let name = sanitize_attachment_name(
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("download.bin"),
+        "download.bin",
+    );
+    let bytes = tokio::fs::read(path).await?;
     let mut resp = Response::new(Body::from(bytes));
     resp.headers_mut().insert(
         CONTENT_TYPE,
@@ -485,57 +493,25 @@ async fn download(
     Ok(resp)
 }
 
-async fn download_archive(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<PathQuery>,
+async fn serve_zip_selection(
+    state: &AppState,
+    resolved: Vec<PathBuf>,
+    fallback_filename: &str,
 ) -> AppResult<Response> {
-    let path = state.security.resolve_path(Some(&q.path))?;
-    if !path.exists() {
-        return Err(AppError::not_found("FILE_NOT_FOUND", "Path not found"));
-    }
-    let base_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("archive")
-        .to_string();
-    let max_bytes = state
-        .settings
-        .workspace
-        .max_upload_size_mb
-        .max(100)
-        .saturating_mul(1024 * 1024);
-    let zip_bytes = tokio::task::spawn_blocking(move || {
-        let mut entries = Vec::new();
-        collect_zip_entries(&path, &base_name, &mut entries)?;
-        build_zip_bytes(&entries, max_bytes)
-    })
-    .await
-    .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
-    let mut resp = Response::new(Body::from(zip_bytes));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
-    resp.headers_mut().insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"archive.zip\""),
-    );
-    Ok(resp)
-}
-
-async fn download_selection(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<DownloadSelectionReq>,
-) -> AppResult<Response> {
-    if req.paths.is_empty() {
-        return Err(AppError::bad_request("EMPTY_SELECTION", "No paths selected"));
-    }
-    let mut resolved = Vec::new();
-    for raw in &req.paths {
-        let p = state.security.resolve_path(Some(raw))?;
-        if p.exists() {
-            resolved.push(p);
+    let filename = if resolved.len() == 1 {
+        let raw = resolved[0]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive");
+        let safe = sanitize_attachment_name(raw, "archive");
+        if safe.to_ascii_lowercase().ends_with(".zip") {
+            safe
+        } else {
+            format!("{safe}.zip")
         }
-    }
+    } else {
+        fallback_filename.to_string()
+    };
     let max_bytes = state
         .settings
         .workspace
@@ -557,13 +533,84 @@ async fn download_selection(
     .await
     .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
     let mut resp = Response::new(Body::from(zip_bytes));
+    *resp.status_mut() = StatusCode::OK;
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
-    resp.headers_mut().insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"selection.zip\""),
-    );
+    if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(CONTENT_DISPOSITION, val);
+    }
     Ok(resp)
+}
+
+async fn download(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PathQuery>,
+) -> AppResult<Response> {
+    let path = state.security.resolve_path(Some(&q.path))?;
+    if !path.is_file() {
+        return Err(AppError::not_found("FILE_NOT_FOUND", "File not found"));
+    }
+    serve_single_file(&path).await
+}
+
+async fn download_archive(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PathQuery>,
+) -> AppResult<Response> {
+    let path = state.security.resolve_path(Some(&q.path))?;
+    if !path.exists() {
+        return Err(AppError::not_found("FILE_NOT_FOUND", "Path not found"));
+    }
+    serve_zip_selection(&state, vec![path], "archive.zip").await
+}
+
+async fn download_selection_query(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_query): RawQuery,
+) -> AppResult<Response> {
+    let mut raw_paths = Vec::new();
+    if let Some(q) = raw_query {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            if k == "path" && !v.is_empty() {
+                raw_paths.push(v.into_owned());
+            }
+        }
+    }
+    if raw_paths.is_empty() {
+        return Err(AppError::bad_request("EMPTY_SELECTION", "No paths selected"));
+    }
+    let mut resolved = Vec::with_capacity(raw_paths.len());
+    for raw in &raw_paths {
+        let p = state.security.resolve_path(Some(raw))?;
+        if !p.exists() {
+            return Err(AppError::not_found("FILE_NOT_FOUND", format!("Path not found: {raw}")));
+        }
+        resolved.push(p);
+    }
+    if resolved.len() == 1 && resolved[0].is_file() {
+        return serve_single_file(&resolved[0]).await;
+    }
+    serve_zip_selection(&state, resolved, "chemssh-selection.zip").await
+}
+
+async fn download_selection(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DownloadSelectionReq>,
+) -> AppResult<Response> {
+    if req.paths.is_empty() {
+        return Err(AppError::bad_request("EMPTY_SELECTION", "No paths selected"));
+    }
+    let mut resolved = Vec::new();
+    for raw in &req.paths {
+        let p = state.security.resolve_path(Some(raw))?;
+        if p.exists() {
+            resolved.push(p);
+        }
+    }
+    if resolved.is_empty() {
+        return Err(AppError::not_found("FILE_NOT_FOUND", "Selected paths not found"));
+    }
+    serve_zip_selection(&state, resolved, "chemssh-selection.zip").await
 }
 
 async fn tail(

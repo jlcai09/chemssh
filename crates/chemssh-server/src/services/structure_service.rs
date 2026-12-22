@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -8,12 +10,94 @@ use strucio_core::{
     cartesian_to_fractional, detect_format, fractional_to_cartesian, is_nonzero_cell,
     symbol_for_number, AnyReader, CancelToken, FormatKind, Frame, FrameBatchF32, Volume,
 };
-use strucio_wire::{encode_cwb1, Cwb1Meta, PositionCodec};
+use strucio_wire::{encode_cwb1, encode_cwb1_variable, Cwb1Meta, PositionCodec};
 
 use crate::config::Settings;
 use crate::error::{AppError, AppResult};
 use crate::file_types::{detect_structure_kind, grid_format, is_flashtraj_dir};
 use crate::security::WorkspaceSecurity;
+use crate::services::flashtraj::FlashTrajReader;
+
+pub enum StructureReader {
+    Strucio(AnyReader),
+    FlashTraj(FlashTrajReader),
+}
+
+impl StructureReader {
+    pub fn format(&self) -> FormatKind {
+        match self {
+            Self::Strucio(r) => r.format(),
+            Self::FlashTraj(r) => r.format(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Strucio(r) => r.len(),
+            Self::FlashTraj(r) => r.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn report(&self) -> Option<&strucio_core::ScanReport> {
+        match self {
+            Self::Strucio(r) => r.report(),
+            Self::FlashTraj(r) => r.report(),
+        }
+    }
+
+    pub fn volume(&self) -> Option<&Volume> {
+        match self {
+            Self::Strucio(r) => r.volume(),
+            Self::FlashTraj(_) => None,
+        }
+    }
+
+    pub fn read_batch_f32(&self, indices: &[usize]) -> AppResult<Option<FrameBatchF32>> {
+        match self {
+            Self::Strucio(r) => Ok(r.read_batch_f32(indices)?),
+            Self::FlashTraj(r) => Ok(Some(r.read_batch_f32(indices)?)),
+        }
+    }
+
+    pub fn read_frame(&self, idx: usize) -> AppResult<Frame> {
+        match self {
+            Self::Strucio(r) => Ok(r.read_frame(idx)?),
+            Self::FlashTraj(r) => r.read_frame(idx),
+        }
+    }
+
+    pub fn energies(&self) -> AppResult<Vec<Option<f64>>> {
+        match self {
+            Self::Strucio(r) => Ok(r.energies()?),
+            Self::FlashTraj(r) => Ok(r.energies()),
+        }
+    }
+
+    pub fn fmax_all(&self, compute_missing: bool, cancel: Option<&CancelToken>) -> AppResult<Vec<Option<f64>>> {
+        match self {
+            Self::Strucio(r) => Ok(r.fmax_all(compute_missing, cancel)?),
+            Self::FlashTraj(r) => Ok(r.fmax_all()),
+        }
+    }
+
+    pub fn preferred_chunk_frames(&self, default_chunk: usize) -> usize {
+        match self {
+            Self::Strucio(_) => default_chunk,
+            Self::FlashTraj(r) => {
+                let upper = r.chunk_frames.min(default_chunk).max(1);
+                let min_div = upper.min(8);
+                (min_div..=upper)
+                    .rev()
+                    .find(|d| r.chunk_frames % d == 0)
+                    .unwrap_or(upper)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AseFrameDto {
@@ -235,7 +319,9 @@ fn parse_format_hint(raw: Option<&str>) -> Option<FormatKind> {
         "db" | "ase-db" => Some(FormatKind::AseDb),
         "xsf" => Some(FormatKind::Xsf),
         "cube" | "cub" => Some(FormatKind::Cube),
-        "chgcar" | "locpot" | "elfcar" => Some(FormatKind::Chgcar),
+        "chgcar" | "locpot" | "elfcar" | "vasp-density" | "vasp-elf" | "vasp-potential" => {
+            Some(FormatKind::Chgcar)
+        }
         "lammps-dump" | "lammps-dump-text" | "dump" => Some(FormatKind::LammpsDump),
         "lammps-data" | "data" => Some(FormatKind::LammpsData),
         "arc" | "dmol-arc" => Some(FormatKind::DmolArc),
@@ -353,6 +439,127 @@ fn check_size_limit(path: &Path, settings: &Settings, force: bool) -> AppResult<
     Ok(len > max_bytes && force)
 }
 
+const MAX_CACHED_READERS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReaderCacheKey {
+    path: PathBuf,
+    format: Option<FormatKind>,
+    size: u64,
+    mtime_ns: u128,
+    extra: (u64, usize, usize),
+}
+
+struct ReaderCache {
+    order: VecDeque<(ReaderCacheKey, Arc<StructureReader>)>,
+}
+
+impl ReaderCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::with_capacity(MAX_CACHED_READERS),
+        }
+    }
+
+    fn get(&mut self, key: &ReaderCacheKey) -> Option<Arc<StructureReader>> {
+        let pos = self.order.iter().position(|(k, _)| k == key)?;
+        let entry = self.order.remove(pos)?;
+        let reader = Arc::clone(&entry.1);
+        self.order.push_back(entry);
+        Some(reader)
+    }
+
+    fn insert(&mut self, key: ReaderCacheKey, reader: Arc<StructureReader>) {
+        if let Some(pos) = self.order.iter().position(|(k, _)| k == &key) {
+            self.order.remove(pos);
+        }
+        if self.order.len() >= MAX_CACHED_READERS {
+            self.order.pop_front();
+        }
+        self.order.push_back((key, reader));
+    }
+}
+
+fn reader_cache() -> &'static Mutex<ReaderCache> {
+    static CACHE: OnceLock<Mutex<ReaderCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ReaderCache::new()))
+}
+
+fn file_sig(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_ns))
+}
+
+fn ftraj_sidecars_digest(dir: &Path) -> u64 {
+    // FNV-1a 64-bit digest over every file FlashTrajReader may open.
+    const SIDECARS: &[&str] = &[
+        "header.bin",
+        "chunks.idx",
+        "pos.bin",
+        "forces.bin",
+        "cell.f32",
+        "energy.f64",
+        "step.i64",
+        "fmax.f32",
+    ];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for name in SIDECARS {
+        let sig = file_sig(&dir.join(name));
+        let (present, size, mtime) = match sig {
+            Some((s, m)) => (1u8, s, m),
+            None => (0u8, 0u64, 0u128),
+        };
+        for b in name.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for b in [present]
+            .into_iter()
+            .chain(size.to_le_bytes())
+            .chain(mtime.to_le_bytes())
+        {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn make_reader_cache_key(
+    path: &Path,
+    format: Option<FormatKind>,
+    is_ftraj: bool,
+    ftraj_cache_chunks: usize,
+    ftraj_cache_max_mb: usize,
+) -> Option<ReaderCacheKey> {
+    if is_ftraj {
+        let (h_size, h_mtime) = file_sig(&path.join("header.bin"))?;
+        let sidecars = ftraj_sidecars_digest(path);
+        Some(ReaderCacheKey {
+            path: path.to_path_buf(),
+            format: Some(FormatKind::FlashTraj),
+            size: h_size,
+            mtime_ns: h_mtime,
+            extra: (sidecars, ftraj_cache_chunks, ftraj_cache_max_mb),
+        })
+    } else {
+        let (size, mtime_ns) = file_sig(path)?;
+        Some(ReaderCacheKey {
+            path: path.to_path_buf(),
+            format,
+            size,
+            mtime_ns,
+            extra: (0, 0, 0),
+        })
+    }
+}
+
 pub fn open_reader(
     security: &WorkspaceSecurity,
     settings: &Settings,
@@ -360,7 +567,7 @@ pub fn open_reader(
     format_hint: Option<&str>,
     force: bool,
     cancel: Option<&CancelToken>,
-) -> AppResult<(std::path::PathBuf, AnyReader, bool)> {
+) -> AppResult<(std::path::PathBuf, Arc<StructureReader>, bool)> {
     if !settings.viewer.ase.enabled {
         return Err(AppError::forbidden(
             "STRUCTURE_VIEWER_DISABLED",
@@ -372,10 +579,51 @@ pub fn open_reader(
         return Err(AppError::not_found("FILE_NOT_FOUND", "Structure file not found"));
     }
     if is_flashtraj_dir(&path) {
-        return Err(AppError::unsupported_media_type(
-            "UNSUPPORTED_STRUCTURE",
-            "FlashTraj directory reading is not yet enabled in strucio-core",
-        ));
+        let cache_chunks = settings.viewer.ase.flashtraj_cache_chunks;
+        let cache_max_mb = settings.viewer.ase.flashtraj_cache_max_mb;
+        let key = make_reader_cache_key(
+            &path,
+            Some(FormatKind::FlashTraj),
+            true,
+            cache_chunks,
+            cache_max_mb,
+        );
+        if let Some(ref k) = key
+            && let Ok(mut guard) = reader_cache().lock()
+            && let Some(cached) = guard.get(k)
+        {
+            return Ok((path, cached, force));
+        }
+        let reader = Arc::new(StructureReader::FlashTraj(FlashTrajReader::open(
+            &path,
+            cache_chunks,
+            cache_max_mb,
+            settings.viewer.ase.flashtraj_num_threads,
+        )?));
+        if let Some(k) = key
+            && let Ok(mut guard) = reader_cache().lock()
+        {
+            guard.insert(k, Arc::clone(&reader));
+        }
+        return Ok((path, reader, force));
+    }
+    if path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ftraj"))
+    {
+        let mut magic = [0u8; 4];
+        let is_zip = std::fs::File::open(&path)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+            .is_ok()
+            && magic == *b"PK\x03\x04";
+        let msg = if is_zip {
+            "FlashTraj (.ftraj) must be a directory containing header.bin, chunks.idx, and pos.bin; this file is a ZIP archive. Extract it first or rename it to .zip."
+        } else {
+            "FlashTraj (.ftraj) must be a directory containing header.bin, chunks.idx, and pos.bin, not a single file."
+        };
+        return Err(AppError::bad_request("FTRAJ_INVALID", msg));
     }
     let overridden = check_size_limit(&path, settings, force)?;
     let hint = parse_format_hint(format_hint).or_else(|| {
@@ -383,7 +631,27 @@ pub fn open_reader(
         detect_structure_kind(name).and_then(|k| parse_format_hint(Some(k)))
     });
     let detected = hint.or_else(|| detect_format(&path));
-    let reader = AnyReader::open(&path, detected, cancel)?;
+    // Skip caching volumetric grids (cube/CHGCAR) so huge voxel buffers are not pinned in RAM.
+    let cacheable = !matches!(detected, Some(FormatKind::Cube | FormatKind::Chgcar));
+    let key = cacheable
+        .then(|| make_reader_cache_key(&path, detected, false, 0, 0))
+        .flatten();
+    if let Some(ref k) = key
+        && let Ok(mut guard) = reader_cache().lock()
+        && let Some(cached) = guard.get(k)
+    {
+        return Ok((path, cached, overridden));
+    }
+    let reader = Arc::new(StructureReader::Strucio(AnyReader::open(
+        &path, detected, cancel,
+    )?));
+    if cacheable
+        && !matches!(reader.format(), FormatKind::Cube | FormatKind::Chgcar)
+        && let Some(k) = key
+        && let Ok(mut guard) = reader_cache().lock()
+    {
+        guard.insert(k, Arc::clone(&reader));
+    }
     Ok((path, reader, overridden))
 }
 
@@ -405,7 +673,7 @@ pub fn preview(
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,
         ));
     }
-    let initial_idx = 0usize;
+    let initial_idx = n_frames - 1;
     let first = reader.read_frame(initial_idx)?;
     let n_atoms = first.n_atoms();
     if n_atoms > settings.viewer.ase.max_atoms && !force {
@@ -438,10 +706,28 @@ pub fn preview(
     };
     let digits = settings.viewer.ase.json_round_digits;
     let frame_dto = frame_to_dto(&first, initial_idx, true, digits);
+    let topology_stable = if n_frames <= 1 || reader.format() == FormatKind::FlashTraj {
+        true
+    } else {
+        let same_topo = |other: &Frame| {
+            other.numbers == first.numbers && other.pbc == first.pbc
+        };
+        let check_0 = reader.read_frame(0).map(|f| same_topo(&f)).unwrap_or(false);
+        let check_mid = if n_frames > 2 && check_0 {
+            reader
+                .read_frame(n_frames / 2)
+                .map(|f| same_topo(&f))
+                .unwrap_or(false)
+        } else {
+            check_0
+        };
+        check_0 && check_mid
+    };
     let has_global_metrics = matches!(
         reader.format(),
-        FormatKind::AseTraj | FormatKind::Outcar | FormatKind::AseDb
+        FormatKind::AseTraj | FormatKind::Outcar | FormatKind::AseDb | FormatKind::FlashTraj
     );
+    let preferred = reader.preferred_chunk_frames(settings.viewer.ase.binary_chunk_frames);
     Ok(AsePreviewResponse {
         path: path.to_string_lossy().to_string(),
         name,
@@ -451,14 +737,14 @@ pub fn preview(
         n_frames,
         n_atoms,
         initial_frame_index: initial_idx,
-        topology_stable: true,
+        topology_stable,
         size_limit_overridden,
         frame: frame_dto,
         file_incomplete,
         scan_completed,
         warnings,
         has_global_metrics,
-        preferred_chunk_frames: Some(settings.viewer.ase.binary_chunk_frames),
+        preferred_chunk_frames: Some(preferred),
     })
 }
 
@@ -591,7 +877,7 @@ pub fn read_frame_chunk(
 }
 
 pub fn encode_cwb1_chunk(
-    reader: &AnyReader,
+    reader: &StructureReader,
     path: &Path,
     start: usize,
     count: usize,
@@ -601,21 +887,21 @@ pub fn encode_cwb1_chunk(
 ) -> AppResult<(Vec<u8>, usize)> {
     let total = reader.len();
     let step = stride.max(1);
-    let mut frames = Vec::new();
+    let mut indices = Vec::new();
     let mut frame_indices = Vec::new();
     let mut idx = start;
-    while idx < total && frames.len() < count {
-        if let Some(tok) = cancel {
-            tok.check()?;
-        }
-        frames.push(reader.read_frame(idx)?);
+    while idx < total && indices.len() < count {
+        indices.push(idx);
         frame_indices.push(idx as i32);
         idx = idx.saturating_add(step);
     }
-    if frames.is_empty() {
+    if indices.is_empty() {
         return Err(AppError::bad_request("INVALID_FRAME_RANGE", "No frames in requested range"));
     }
-    let batch = FrameBatchF32::from_frames(&frames)?;
+    if let Some(tok) = cancel {
+        tok.check()?;
+    }
+
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -631,13 +917,58 @@ pub fn encode_cwb1_chunk(
         format: fmt,
         frame_indices: if step > 1 { Some(&frame_indices) } else { None },
     };
-    let encoded = encode_cwb1(&batch, &meta, codec)?;
+
+    if let Some(batch) = reader.read_batch_f32(&indices)? {
+        let encoded = encode_cwb1(&batch, &meta, codec)?;
+        return Ok((encoded, indices.len()));
+    }
+
+    let mut frames = Vec::with_capacity(indices.len());
+    for &frame_idx in &indices {
+        if let Some(tok) = cancel {
+            tok.check()?;
+        }
+        frames.push(reader.read_frame(frame_idx)?);
+    }
+    let first = &frames[0];
+    let uniform_topology = frames
+        .iter()
+        .skip(1)
+        .all(|f| f.numbers == first.numbers && f.pbc == first.pbc);
+    let encoded = if uniform_topology {
+        let batch = FrameBatchF32::from_frames(&frames)?;
+        encode_cwb1(&batch, &meta, codec)?
+    } else {
+        encode_cwb1_variable(&frames, &meta)?
+    };
     Ok((encoded, frames.len()))
 }
 
 // ---------------------------------------------------------------------------
 // Volumetric preview (CHGCAR / LOCPOT / ELFCAR / Gaussian cube)
 // ---------------------------------------------------------------------------
+
+const VOLUME_MAX_EDGE: usize = 112;
+const VOLUME_MAX_AXIS: usize = 65_536;
+const VOLUME_MAX_VOXELS: usize = 128_000_000;
+
+fn det3(c: &[f64; 9]) -> f64 {
+    c[0] * (c[4] * c[8] - c[5] * c[7])
+        - c[1] * (c[3] * c[8] - c[5] * c[6])
+        + c[2] * (c[3] * c[7] - c[4] * c[6])
+}
+
+fn linspace_round_indices(size: usize, max_edge: usize) -> Vec<usize> {
+    let n = size.min(max_edge);
+    if n <= 1 {
+        return vec![0];
+    }
+    let last = (size - 1) as f64;
+    let denom = (n - 1) as f64;
+    (0..n)
+        .map(|i| ((last * (i as f64) / denom).round() as usize).min(size - 1))
+        .collect()
+}
 
 pub fn volume_binary(
     security: &WorkspaceSecurity,
@@ -648,53 +979,152 @@ pub fn volume_binary(
 ) -> AppResult<Vec<u8>> {
     let path = security.resolve_path(Some(raw_path))?;
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if grid_format(name).is_none() {
+    let Some(grid_fmt) = grid_format(name) else {
         return Err(AppError::unsupported_media_type(
             "NOT_A_VOLUME",
             "File is not a supported volumetric grid (CHGCAR/LOCPOT/ELFCAR/cube)",
         ));
-    }
-    let (_, reader, _) = open_reader(security, settings, raw_path, None, force, cancel)?;
+    };
+    let (_, reader, _) = open_reader(security, settings, raw_path, Some(grid_fmt), force, cancel)?;
     let vol = reader.volume().ok_or_else(|| {
         AppError::unsupported_media_type("NO_VOLUME_DATA", "File does not contain volumetric grid data")
     })?;
-    Ok(encode_volume_blob(vol))
+    encode_volume_blob(vol, grid_fmt)
 }
 
-fn encode_volume_blob(vol: &Volume) -> Vec<u8> {
+fn encode_volume_blob(vol: &Volume, grid_fmt: &str) -> AppResult<Vec<u8>> {
     let (nx, ny, nz) = (vol.shape[0], vol.shape[1], vol.shape[2]);
+    if nx < 2 || ny < 2 || nz < 2 {
+        return Err(AppError::new(
+            "INVALID_SCIENTIFIC_DATA",
+            "Grid dimensions must each be >= 2",
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
+    let total_voxels = nx
+        .checked_mul(ny)
+        .and_then(|v| v.checked_mul(nz))
+        .ok_or_else(|| {
+            AppError::new(
+                "GRID_TOO_LARGE",
+                "Grid exceeds preview limits",
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            )
+        })?;
+    if total_voxels > VOLUME_MAX_VOXELS || nx.max(ny).max(nz) > VOLUME_MAX_AXIS {
+        return Err(AppError::new(
+            "GRID_TOO_LARGE",
+            "Grid exceeds preview limits",
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+        ));
+    }
+    let cell = vol.frame.cell.unwrap_or([0.0; 9]);
+    let cell_vol = det3(&cell).abs();
+    if !cell_vol.is_finite() || cell_vol < 1e-12 {
+        return Err(AppError::new(
+            "INVALID_SCIENTIFIC_DATA",
+            "Grid cell volume is invalid or degenerate",
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
+    let expected = nx.saturating_mul(ny).saturating_mul(nz);
+    if vol.data.len() != expected {
+        return Err(AppError::new(
+            "INVALID_SCIENTIFIC_DATA",
+            "Grid voxel buffer size mismatch",
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
+
+    let periodic = grid_fmt != "cube";
+    let density_scale = if grid_fmt == "vasp-density" {
+        1.0 / cell_vol
+    } else {
+        1.0
+    };
+
+    let idx0 = linspace_round_indices(nx, VOLUME_MAX_EDGE);
+    let idx1 = linspace_round_indices(ny, VOLUME_MAX_EDGE);
+    let idx2 = linspace_round_indices(nz, VOLUME_MAX_EDGE);
+    let (sx, sy, sz) = (idx0.len(), idx1.len(), idx2.len());
+    let (ox, oy, oz) = if periodic {
+        (sx + 1, sy + 1, sz + 1)
+    } else {
+        (sx, sy, sz)
+    };
+
+    let build_axis = |idxs: &[usize], size: usize| -> Vec<f64> {
+        let denom = if periodic { size } else { size - 1 } as f64;
+        let mut ax: Vec<f64> = idxs.iter().map(|&i| (i as f64) / denom).collect();
+        if periodic {
+            ax.push(1.0);
+        }
+        ax
+    };
+    let axes = vec![
+        build_axis(&idx0, nx),
+        build_axis(&idx1, ny),
+        build_axis(&idx2, nz),
+    ];
+
+    let mut grid = vec![0.0f32; ox * oy * oz];
     let mut min_val = f32::INFINITY;
     let mut max_val = f32::NEG_INFINITY;
-    for &v in &vol.data {
-        let vf = v as f32;
-        if vf.is_finite() {
-            if vf < min_val {
-                min_val = vf;
-            }
-            if vf > max_val {
-                max_val = vf;
+    for (gx, &ix) in idx0.iter().enumerate() {
+        for (gy, &iy) in idx1.iter().enumerate() {
+            for (gz, &iz) in idx2.iter().enumerate() {
+                let src_idx = if periodic {
+                    // VASP volumetric grids are stored in Fortran column-major order.
+                    ix + nx * (iy + ny * iz)
+                } else {
+                    // Gaussian cube files are stored in C row-major order.
+                    (ix * ny + iy) * nz + iz
+                };
+                let raw = vol.data[src_idx] as f64 * density_scale;
+                let vf = raw as f32;
+                if !vf.is_finite() {
+                    return Err(AppError::new(
+                        "INVALID_SCIENTIFIC_DATA",
+                        "Grid contains non-finite values",
+                        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    ));
+                }
+                if vf < min_val {
+                    min_val = vf;
+                }
+                if vf > max_val {
+                    max_val = vf;
+                }
+                grid[(gx * oy + gy) * oz + gz] = vf;
             }
         }
     }
-    if !min_val.is_finite() {
-        min_val = 0.0;
-        max_val = 0.0;
+    if periodic {
+        // Wrap-pad +1 along each axis to close the periodic unit cell, matching scientific_preview.py.
+        for gx in 0..sx {
+            for gy in 0..sy {
+                let src = grid[(gx * oy + gy) * oz];
+                grid[(gx * oy + gy) * oz + sz] = src;
+            }
+        }
+        for gx in 0..sx {
+            for gz in 0..oz {
+                let src = grid[(gx * oy) * oz + gz];
+                grid[(gx * oy + sy) * oz + gz] = src;
+            }
+        }
+        for gy in 0..oy {
+            for gz in 0..oz {
+                let src = grid[gy * oz + gz];
+                grid[(sx * oy + gy) * oz + gz] = src;
+            }
+        }
     }
-    let cell_rows: Vec<[f64; 3]> = vol
-        .frame
-        .cell
-        .map(|c| {
-            vec![
-                [c[0], c[1], c[2]],
-                [c[3], c[4], c[5]],
-                [c[6], c[7], c[8]],
-            ]
-        })
-        .unwrap_or_else(|| vec![[0.0; 3]; 3]);
-    let axes_rows: Vec<[f64; 3]> = vec![
-        [vol.grid_vectors[0], vol.grid_vectors[1], vol.grid_vectors[2]],
-        [vol.grid_vectors[3], vol.grid_vectors[4], vol.grid_vectors[5]],
-        [vol.grid_vectors[6], vol.grid_vectors[7], vol.grid_vectors[8]],
+
+    let cell_rows: Vec<[f64; 3]> = vec![
+        [cell[0], cell[1], cell[2]],
+        [cell[3], cell[4], cell[5]],
+        [cell[6], cell[7], cell[8]],
     ];
     let symbols: Vec<String> = vol
         .frame
@@ -709,11 +1139,11 @@ fn encode_volume_blob(vol: &Volume) -> Vec<u8> {
         .map(|p| [p[0], p[1], p[2]])
         .collect();
     let header = json!({
-        "format": "volume",
-        "periodic": vol.frame.pbc.iter().any(|&b| b),
+        "format": grid_fmt,
+        "periodic": periodic,
         "source_shape": [nx, ny, nz],
-        "shape": [nx, ny, nz],
-        "axes": axes_rows,
+        "shape": [ox, oy, oz],
+        "axes": axes,
         "origin": vol.origin,
         "cell": cell_rows,
         "symbols": symbols,
@@ -723,13 +1153,13 @@ fn encode_volume_blob(vol: &Volume) -> Vec<u8> {
     })
     .to_string()
     .into_bytes();
-    let mut out = Vec::with_capacity(4 + header.len() + vol.data.len() * 4);
+    let mut out = Vec::with_capacity(4 + header.len() + grid.len() * 4);
     out.extend_from_slice(&(header.len() as u32).to_le_bytes());
     out.extend_from_slice(&header);
-    for &v in &vol.data {
-        out.extend_from_slice(&(v as f32).to_le_bytes());
+    for &v in &grid {
+        out.extend_from_slice(&v.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
