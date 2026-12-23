@@ -480,6 +480,7 @@ jobs:
         if: needs.check-version.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.check-version.outputs.tag }}
           IS_TAG_PUSH: ${{ needs.check-version.outputs.is_tag_push }}
           TARGET_SHA: ${{ github.sha }}
@@ -488,8 +489,8 @@ jobs:
           set -euo pipefail
           # Only publish archives + latest.json (no standalone .sha256 files).
           ASSETS=(dist/*.tar.gz dist/*.zip dist/latest.json)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          if gh release view -R "$GH_REPO" "$TAG" >/dev/null 2>&1; then
+            gh release upload -R "$GH_REPO" "$TAG" "${ASSETS[@]}" --clobber
           else
             if [ "$IS_TAG_PUSH" = "true" ]; then
               TAG_ARGS=(--verify-tag)
@@ -498,13 +499,13 @@ jobs:
             fi
             if [ -n "$INPUT_NOTES" ]; then
               printf '%s\n\n' "$INPUT_NOTES" > release-notes.md
-              gh release create "$TAG" "${ASSETS[@]}" \
+              gh release create -R "$GH_REPO" "$TAG" "${ASSETS[@]}" \
                 "${TAG_ARGS[@]}" \
                 --title "ChemSSH $TAG" \
                 --notes-file release-notes.md \
                 --generate-notes
             else
-              gh release create "$TAG" "${ASSETS[@]}" \
+              gh release create -R "$GH_REPO" "$TAG" "${ASSETS[@]}" \
                 "${TAG_ARGS[@]}" \
                 --title "ChemSSH $TAG" \
                 --generate-notes
