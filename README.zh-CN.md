@@ -8,6 +8,9 @@
 
 ChemSSH 是本地信任模型工具。请用拥有目标文件的用户运行，除非明确要暴露服务，否则绑定 `127.0.0.1`，并尽量把 `workspace.root` 设小。
 
+> [!IMPORTANT]
+> **后端架构迁移（v0.4.0 起）：** 自 **0.4.0** 版本起，ChemSSH 后端已从 Python/FastAPI 切换至 **Rust**（`chemssh-server`）。发行包直接提供独立原生可执行文件（`chemssh` / `chemssh.exe`），不再需要安装 Python 运行环境。如需继续使用旧版 Python 后端（含进程内 Python 插件），请使用 `v0.3.x` 发行版。
+
 > [!TIP]
 > **配套桌面启动器：** 可以直接使用配套的桌面端启动器 [**chemssh-launcher**](https://github.com/jlcai09/chemssh-launcher)，一键管理 SSH 连接、启动远端 `chemssh` 服务并打开工作区，无需手动配置 SSH 端口转发。
 
@@ -17,37 +20,29 @@ ChemSSH 是本地信任模型工具。请用拥有目标文件的用户运行，
 
 **推荐大多数用户使用。**
 
-如果你从 [GitHub Releases](https://github.com/jlcai09/chemssh/releases) 下载了发行版，前端已经构建好了，只需要 Python：
+[GitHub Releases](https://github.com/jlcai09/chemssh/releases) 发布的归档包含独立可运行的 Rust 服务端二进制（`chemssh` / `chemssh.exe`）与预构建的 `frontend/dist/` 静态资源——无需安装 Python、Node.js 或 pnpm。
 
 ```bash
-# 1. 解压发行版
-tar -xzf chemssh-<version>.tar.gz
+# Linux / macOS
+tar -xzf chemssh-<version>-<target>.tar.gz
 cd chemssh-<version>
-
-# 2. 创建 Python 虚拟环境并安装
-python -m venv .venv
-source .venv/bin/activate  # Windows: .\.venv\Scripts\Activate.ps1
-python -m pip install -U pip
-python -m pip install -e ".[dev]"
-
-# 就这样！不需要 Node.js 或 pnpm。
+./chemssh --host 127.0.0.1 --port 8000 --workspace /path/to/workspace
 ```
 
-可选：如需启用 FlashTraj（`.ftraj/`）极速轨迹预览，可附加 `flashtraj` 可选依赖（`pip install -e ".[flashtraj]"` 或 `".[dev,flashtraj]"`）。
+```powershell
+# Windows (PowerShell)
+Expand-Archive chemssh-<version>-x86_64-pc-windows-msvc.zip -DestinationPath .
+cd chemssh-<version>
+.\chemssh.exe --host 127.0.0.1 --port 8000 --workspace D:\path\to\workspace
+```
 
-可选：如需解压 `.7z`，在 ChemSSH 环境中运行 `python -m pip install -e ".[7z]"`。创建 `.7z` 归档仍依赖系统 `7z` 命令，不需要安装这个可选项。
+归档创建格式（`tar`、`gzip`、`xz`、`zip`、`7z`）会按 `PATH`（Windows 上同时识别 `PATHEXT` 如 `.exe`）动态探测；缺少对应外部命令的格式不会出现在创建选项中。
 
-预构建的 `frontend/dist/` 目录包含所有优化后的静态文件。
+预构建的 `frontend/dist/` 目录包含所有优化后的静态文件，由服务端直接托管。
 
 #### 旧版 Linux 系统
 
-较新的 `numpy`/`scipy`/`matplotlib` wheel 针对更高版本的 glibc 构建。在较旧的发行版上，安装可能成功，但在导入时会报 `GLIBC_2.28 not found` 之类的错误。此时改用仓库自带的约束文件（需要 Python 3.10–3.12）：
-
-```bash
-python -m pip install -c constraints-oldlinux.txt -e ".[dev]"
-```
-
-`constraints-oldlinux.txt` 针对的是**旧版 glibc**：它把 `ase`、`numpy`、`scipy`、`matplotlib`、`contourpy`、`Pillow` 固定在仍发布 glibc 2.17（manylinux2014）兼容 wheel 的版本，适用于 CentOS 7、RHEL 7、Ubuntu 18.04 等旧发行版。
+Linux 发行二进制编译为全静态 `musl` 可执行文件（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`），不依赖系统 `glibc` 版本，可直接运行在 CentOS 7、RHEL 7、Ubuntu 18.04 等旧版发行版上。
 
 <details>
 <summary>从源码开发安装</summary>
@@ -56,33 +51,15 @@ python -m pip install -c constraints-oldlinux.txt -e ".[dev]"
 
 **仅供需要修改代码的开发者使用。**
 
-如果你克隆了代码仓库并想从源码构建：
-
-Windows PowerShell:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -U pip
-python -m pip install -e ".[dev]"
-
-pnpm.cmd --dir frontend install
-pnpm.cmd --dir frontend run build
-```
-
-Linux:
+前置依赖：Rust 工具链（stable）和 `pnpm`。
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -U pip
-python -m pip install -e ".[dev]"
-
-pnpm --dir frontend install
+cargo build --release --bin chemssh
+pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend run build
 ```
 
-在旧版 Linux 上从源码安装时，同样需要在 pip 安装步骤追加 `-c constraints-oldlinux.txt`。
+Windows PowerShell 下如需要可将 `pnpm` 替换为 `pnpm.cmd`；编译产物位于 `target\release\chemssh.exe`。
 
 </details>
 
@@ -125,7 +102,7 @@ scheduler:
 viewer:
   max_file_size_mb: 50         # 可在结构预览器中打开的文件大小上限（MB）
   ase:
-    enabled: true             # 是否启用 ASE 结构解析与预览
+    enabled: true             # 是否启用结构解析与预览（strucio-core，保留原有配置键名兼容）
     prefer_binary: true       # 优先使用二进制帧块传输，提升大结构/长轨迹性能
     max_atoms: 200000         # 单帧允许的最大原子数，超过则拒绝预览
     max_frames: 5000          # 允许加载的最大帧数，超过将被截断
@@ -162,19 +139,12 @@ client_cache:
 
 **仅供维护者创建发行包使用。**
 
-使用专用的发行版打包脚本（版本号自动从 `backend/app/__init__.py` 读取）：
+发行包由 GitHub Actions（`.github/workflows/release.yml`）多平台自动构建并发布，版本号从 `Cargo.toml`（`[workspace.package].version`）读取：
 
-**Linux/Mac/Windows (Git Bash):**
-```bash
-chmod +x create-release-archive.sh
-./create-release-archive.sh
-```
+- 推送与 `Cargo.toml` 一致的版本标签（例如 `v0.4.0`），自动完成构建、校验并发布 GitHub Release。
+- 也可以通过 `workflow_dispatch` 手动触发 **Release (Multi-Platform)**（默认 `dry_run: true`），只打包并生成 `latest.json` artifact 供检查，不创建 Release。
 
-Windows 用户请使用 Git Bash 运行 `.sh` 脚本。该脚本是受支持的发行打包入口，会同时生成 `.tar.gz` 和 `.zip` 格式。
-
-脚本会自动构建前端，创建 `release/chemssh-{版本号}/` 发行目录、`.tar.gz` 和 `.zip` 压缩包及校验和文件。发行包包含预构建的 `frontend/dist/`（用户无需 Node.js）。
-
-如果需要离线 PyInstaller runtime，并且希望后端代码保持明文、后续可直接替换更新，请阅读 [packaging/pyinstaller-external-backend.md](packaging/pyinstaller-external-backend.md)。
+Linux 发行二进制在 `rust:alpine` 容器内编译为全静态 `musl` 可执行文件（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`），避开旧版 Linux 系统的 glibc 版本限制；macOS 目标为 `aarch64-apple-darwin` 和 `x86_64-apple-darwin`；Windows 服务端目标为 `x86_64-pc-windows-msvc`（基于 `portable-pty` 的 ConPTY）。每个 Release 上传各平台的 `.tar.gz`、`.zip` 和 `latest.json`（不单独上传 `.sha256` 文件）。发行包内已包含预构建的 `frontend/dist/`，用户无需 Node.js。
 
 详细发行流程见 [docs/RELEASE.md](docs/RELEASE.md)。
 
@@ -207,7 +177,7 @@ chemssh --config config.yaml --check-port
 开发模式通常分别启动后端和前端：
 
 ```bash
-uvicorn backend.app.main:app --host 127.0.0.1 --port 8888 --reload
+cargo run --bin chemssh -- --config config.yaml --host 127.0.0.1 --port 8888
 pnpm.cmd --dir frontend run dev
 ```
 
@@ -242,11 +212,11 @@ http://localhost:8888
 
 - 工作区文件管理：浏览、新建文件夹/文件、上传文件或文件夹、下载单文件或 zip 选择集、重命名、删除、移动和复制。
 - 预览与编辑：Monaco 文本编辑、日志 tail、大文件确认流程，以及工作台/画板中统一的预览窗口。
-- 结构查看：后端用 ASE 解析常见分子和材料格式，前端用 Three.js 渲染结构和轨迹，支持 stick/sphere/line、晶胞显示、超胞/wrap、原子选择、测量、固定原子标记，以及稳定拓扑轨迹的二进制分帧传输。
+- 结构查看：后端使用 `strucio-core` 解析常见分子/材料格式与 FlashTraj（`.ftraj/`），前端用 Three.js 渲染结构和轨迹，支持 stick/sphere/line、晶胞显示、超胞/wrap、原子选择、测量、固定原子标记，以及稳定拓扑轨迹的二进制分帧传输。
 - 调度系统：默认 Slurm，也可配置 `scheduler.type: pbs`；支持队列列表、作业详情、取消、hold/release，以及通过 `sbatch` 或 `qsub` 提交脚本。
 - 终端：按浏览器 client 隔离的 WebSocket 终端 session，xterm.js UI，多标签，cwd 同步，拖入路径写入，浏览器侧上传/下载辅助，以及画板中文件管理器绑定。
 - 画板：持久化自由画板，窗口类型包括文件管理器、终端、预览、队列、tail 和插件；窗口布局与视口保存在 client cache。
-- 插件：扫描 `plugins/` 和配置目录中的 manifest，按需激活；可挂载 Python 后端路由、iframe 前端资源、文件预览 provider，并提供依赖状态与安装入口。
+- 插件：扫描 `plugins/` 和配置目录中的 manifest，按需托管插件 iframe 前端资源（自 v0.4.0 起 Rust 服务端不再在进程内执行 Python 插件后端）。
 - Launcher bridge：当 ChemSSH 通过兼容的 Launcher 同源代理打开时，前端可发现系统图标、本地打开动作和同步事件轮询能力。直接访问 ChemSSH 时这些能力会静默降级。
 - Client cache 隔离：偏好与画板按浏览器 `client_id` 和工作区 scope 存储，不同 origin、用户、主机或 `workspace.root` 不会复用过期路径和布局。
 
@@ -258,19 +228,21 @@ http://localhost:8888
 ## 项目结构
 
 ```text
-backend/app/                  FastAPI 应用、路由、服务、provider、模型
+crates/chemssh-server/src/    Rust 后端（Axum 应用、API 路由、服务、安全校验、文件类型识别）
+crates/chemssh-server/tests/  Rust 集成测试（api_smoke.rs）
 frontend/src/                 Vue 工作台、画板、终端、预览、API wrapper
 frontend/tests/               轻量前端逻辑测试
-plugins/cclib/                随仓库提供的示例插件
+plugins/cclib/                随仓库提供的示例插件（manifest 与前端资源）
 docs/API.md                   API 和窗口交互参考
 docs/PLUGIN_DEVELOPMENT.md    插件 manifest 与生命周期说明
-tests/                        pytest 后端测试
+docs/RELEASE.md               多平台 GitHub Actions 发行流程
+Cargo.toml                    Rust workspace 清单（版本号唯一来源）
 config.yaml                   示例运行配置
 ```
 
 ## 架构概览
 
-ChemSSH 是一个 FastAPI 应用；当前端构建完成后，后端会直接服务 `frontend/dist` 中的 Vue SPA。
+ChemSSH 是一个独立的 Rust 二进制应用（`chemssh-server`，基于 Axum/Tokio），可直接服务 `frontend/dist` 中的 Vue SPA。
 
 ```text
 Browser
@@ -279,10 +251,10 @@ Browser
         |
         | /api 下的 HTTP / WebSocket
         v
-FastAPI backend
-  routers: files, structures, queue, jobs, terminal, plugins, client-cache, system
-  services: 工作区安全文件操作、ASE 解析、调度器、插件 host、client cache
-  providers: local filesystem, local pty/winpty, Slurm, PBS
+Rust backend (chemssh-server)
+  api: files, structures, queue, jobs, terminal, plugins, client-cache, system
+  services: 工作区安全文件操作、strucio-core 解析、调度器、插件 host、client cache
+  platform: local filesystem、Unix openpty / Windows ConPTY (portable-pty)、Slurm、PBS
         |
         v
 workspace.root、调度命令、插件目录、cache/
@@ -290,7 +262,7 @@ workspace.root、调度命令、插件目录、cache/
 
 ## 后端技术路线
 
-后端使用 Python 3.10+、FastAPI、Uvicorn、Pydantic、PyYAML、ASE、NumPy、Brotli、`ptyprocess`，Windows 终端还使用 `pywinpty`。
+后端使用 Rust（`axum`、`tokio`、`serde`、`strucio-core`/`strucio-wire` 内置 SQLite、Unix 下使用 `nix`/`libc` PTY，Windows 下使用 `portable-pty` ConPTY）。
 
 所有后端收到的文件路径都会经过 `WorkspaceSecurity` 解析，必须留在 `workspace.root` 内。文件操作目前通过本地文件系统 provider 实现；ChemSSH 本体没有实现远程 SFTP 文件系统后端。
 
@@ -298,7 +270,7 @@ workspace.root、调度命令、插件目录、cache/
 
 - `/api/system/*`：运行环境信息和 CLI 端口复用所需的服务身份。
 - `/api/files/*`：目录列表、读写、上传/下载、打包下载、tail、移动和复制。
-- `/api/structures/ase/*`：ASE 预览、单帧、JSON 分帧和二进制分帧。
+- `/api/structures/ase/*`：结构预览、单帧、JSON 分帧和二进制分帧（保留路由前缀以兼容前端）。
 - `/api/queue/*` 与 `/api/jobs/*`：调度队列查看和作业提交。
 - `/api/terminal/*`：终端 session 与 WebSocket I/O。
 - `/api/plugins/*`：插件列表、激活、静态资源、插件 API 和依赖操作。
@@ -354,18 +326,17 @@ $HOME/.chemssh-launcher/terminal-proxy-<端口>.json
 
 ## 插件
 
-插件从项目 `plugins/` 和 `plugins.directories` 配置目录发现。发现阶段只读取 `chemssh-plugin.json`；只有用户打开或激活插件面板时，才加载 Python 后端和 iframe 资源。
+插件从项目 `plugins/` 和 `plugins.directories` 配置目录发现。发现阶段只读取 `chemssh-plugin.json`；只有用户打开或激活插件面板时，才按需托管 iframe 前端资源。
 
 激活后的插件可以提供：
 
 - `/api/plugins/{plugin_id}/assets` 下的静态前端资源；
-- `/api/plugins/{plugin_id}/api` 下的后端路由；
 - 通过 iframe postMessage 注册的文件管理器预览 provider；
-- Python 依赖状态/安装操作，模式包括 `host`、插件 `venv` 和 `external`。
+- 通过 `/api/plugins/{plugin_id}/dependencies` 和 `/api/plugins/{plugin_id}/dependencies/external` 读取依赖元数据并保存外部解释器路径。
 
-`plugins/cclib` 是随仓库提供的示例插件。它只有在插件被激活且 Python 依赖可用后，才会通过 cclib 尝试解析量子化学输出文件；仅仅把插件放在磁盘上不会自动接管所有文件预览。
+自 v0.4.0 起，Rust 服务端**不再**在进程内执行 Python 插件后端或挂载 `/api/plugins/{plugin_id}/api/*`；`POST /api/plugins/{plugin_id}/dependencies/install` 返回 HTTP `501`（`PYTHON_PLUGINS_UNSUPPORTED`）。`plugins/cclib` 作为示例清单和前端资源保留；如需运行 Python 插件后端请使用旧版 `v0.3.x`。
 
-插件设计和 manifest 细节见 `docs/PLUGIN_DEVELOPMENT.md`。
+插件设计和 manifest 细节见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)。
 
 ## 缓存与工作区 Scope
 
@@ -390,7 +361,7 @@ scope 基于浏览器 origin、用户名、主机名和 `workspace_root` 生成�
 常用命令：
 
 ```bash
-python -m pytest
+cargo test --workspace
 pnpm.cmd --dir frontend run build
 pnpm.cmd --dir frontend run dev
 pnpm.cmd --dir frontend run preview
@@ -399,8 +370,8 @@ pnpm.cmd --dir frontend run preview
 聚焦后端测试示例：
 
 ```bash
-python -m pytest tests/test_api.py
-python -m pytest tests/test_terminal.py tests/test_terminal_transfer.py
+cargo test --workspace --lib
+cargo test -p chemssh-server --test api_smoke
 ```
 
 根目录 `package.json` 还提供：
@@ -426,6 +397,6 @@ pnpm run frontend:preview
 
 - API 和窗口交互参考：[docs/API.md](docs/API.md)
 - 插件开发说明：[docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)
-- 服务运行时 FastAPI 文档：`http://127.0.0.1:8888/docs`
+- 多平台发行流程：[docs/RELEASE.md](docs/RELEASE.md)
 
 </details>

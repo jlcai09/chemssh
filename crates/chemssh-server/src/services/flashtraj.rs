@@ -1,9 +1,47 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+#[cfg(unix)]
+fn read_at_pos(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_at_pos(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+#[cfg(unix)]
+fn read_exact_at_pos(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_pos(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match read_at_pos(file, buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 use strucio_core::{FormatKind, Frame, FrameBatchF32, MetaValue, ScanReport};
 
@@ -678,7 +716,7 @@ impl FlashTrajReader {
     fn read_cell_f32(&self, frame_idx: usize, dst: &mut [f32]) {
         if let Some(ref f) = self.cell_file {
             let mut buf = [0u8; 36];
-            if f.read_exact_at(&mut buf, (frame_idx as u64) * 36).is_ok() {
+            if read_exact_at_pos(f, &mut buf, (frame_idx as u64) * 36).is_ok() {
                 for i in 0..9 {
                     dst[i] = f32::from_le_bytes(buf[i * 4..(i + 1) * 4].try_into().unwrap());
                 }
@@ -693,7 +731,7 @@ impl FlashTrajReader {
             .as_ref()
             .and_then(|f| {
                 let mut buf = [0u8; 8];
-                f.read_exact_at(&mut buf, (frame_idx as u64) * 8).ok()?;
+                read_exact_at_pos(f, &mut buf, (frame_idx as u64) * 8).ok()?;
                 let v = f64::from_le_bytes(buf);
                 v.is_finite().then_some(v as f32)
             })
@@ -705,7 +743,7 @@ impl FlashTrajReader {
             .as_ref()
             .and_then(|f| {
                 let mut buf = [0u8; 4];
-                f.read_exact_at(&mut buf, (frame_idx as u64) * 4).ok()?;
+                read_exact_at_pos(f, &mut buf, (frame_idx as u64) * 4).ok()?;
                 let v = f32::from_le_bytes(buf);
                 v.is_finite().then_some(v)
             })
@@ -720,8 +758,7 @@ impl FlashTrajReader {
         let mut scratch = WorkerScratch::new()?;
         let pos_len = entry.pos_comp_bytes as usize;
         scratch.comp_buf.resize(pos_len, 0);
-        self.pos_file
-            .read_exact_at(&mut scratch.comp_buf, entry.pos_offset)
+        read_exact_at_pos(&self.pos_file, &mut scratch.comp_buf, entry.pos_offset)
             .map_err(|e| AppError::internal("FTRAJ_IO_ERROR", format!("pos.bin read: {e}")))?;
         let pos = decode_block_cached(
             pos_len,
@@ -737,8 +774,7 @@ impl FlashTrajReader {
                 if let Some(frc_codec) = CodecId::from_raw(((entry.codec_flags >> 4) & 0x0f) as u8) {
                     let frc_len = entry.frc_comp_bytes as usize;
                     scratch.comp_buf.resize(frc_len, 0);
-                    ffile
-                        .read_exact_at(&mut scratch.comp_buf, entry.frc_offset)
+                    read_exact_at_pos(ffile, &mut scratch.comp_buf, entry.frc_offset)
                         .map_err(|e| AppError::internal("FTRAJ_IO_ERROR", format!("forces.bin read: {e}")))?;
                     Some(decode_block_cached(
                         frc_len,
@@ -797,7 +833,7 @@ impl FlashTrajReader {
 
         let cell = self.cell_file.as_ref().and_then(|f| {
             let mut buf = [0u8; 36];
-            f.read_exact_at(&mut buf, (frame_idx as u64) * 36).ok()?;
+            read_exact_at_pos(f, &mut buf, (frame_idx as u64) * 36).ok()?;
             let mut c = [0.0f64; 9];
             for i in 0..9 {
                 c[i] = f32::from_le_bytes(buf[i * 4..(i + 1) * 4].try_into().unwrap()) as f64;
@@ -807,7 +843,7 @@ impl FlashTrajReader {
 
         let energy = self.energy_file.as_ref().and_then(|f| {
             let mut buf = [0u8; 8];
-            f.read_exact_at(&mut buf, (frame_idx as u64) * 8).ok()?;
+            read_exact_at_pos(f, &mut buf, (frame_idx as u64) * 8).ok()?;
             let v = f64::from_le_bytes(buf);
             v.is_finite().then_some(v)
         });
@@ -819,7 +855,7 @@ impl FlashTrajReader {
         frame.forces = forces;
         if let Some(ref f) = self.step_file {
             let mut buf = [0u8; 8];
-            if f.read_exact_at(&mut buf, (frame_idx as u64) * 8).is_ok() {
+            if read_exact_at_pos(f, &mut buf, (frame_idx as u64) * 8).is_ok() {
                 frame
                     .info
                     .insert("step".to_string(), MetaValue::Int(i64::from_le_bytes(buf)));
@@ -989,8 +1025,7 @@ impl FlashTrajReader {
 
                 let pos_len = entry.pos_comp_bytes as usize;
                 scratch.comp_buf.resize(pos_len, 0);
-                self.pos_file
-                    .read_exact_at(&mut scratch.comp_buf, entry.pos_offset)
+                read_exact_at_pos(&self.pos_file, &mut scratch.comp_buf, entry.pos_offset)
                     .map_err(|e| AppError::internal("FTRAJ_IO_ERROR", format!("pos.bin read: {e}")))?;
                 let (dec_stride, _) = decode_block_prefix_words(
                     pos_len,
@@ -1030,8 +1065,7 @@ impl FlashTrajReader {
                 {
                     let frc_len = entry.frc_comp_bytes as usize;
                     scratch.comp_buf.resize(frc_len, 0);
-                    ffile
-                        .read_exact_at(&mut scratch.comp_buf, entry.frc_offset)
+                    read_exact_at_pos(ffile, &mut scratch.comp_buf, entry.frc_offset)
                         .map_err(|e| AppError::internal("FTRAJ_IO_ERROR", format!("forces.bin read: {e}")))?;
                     let (f_stride, _) = decode_block_prefix_words(
                         frc_len,
@@ -1117,7 +1151,7 @@ impl FlashTrajReader {
             let mut raw = vec![0u8; self.n_frames * 8];
             let mut off = 0usize;
             while off < raw.len() {
-                match f.read_at(&mut raw[off..], off as u64) {
+                match read_at_pos(f, &mut raw[off..], off as u64) {
                     Ok(0) => break,
                     Ok(n) => off += n,
                     Err(_) => break,
@@ -1140,7 +1174,7 @@ impl FlashTrajReader {
             let mut raw = vec![0u8; self.n_frames * 4];
             let mut off = 0usize;
             while off < raw.len() {
-                match f.read_at(&mut raw[off..], off as u64) {
+                match read_at_pos(f, &mut raw[off..], off as u64) {
                     Ok(0) => break,
                     Ok(n) => off += n,
                     Err(_) => break,

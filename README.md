@@ -8,6 +8,9 @@ Use it when you want one lightweight web UI for a simulation working directory: 
 
 ChemSSH is a local-trust tool. Run it as the user who owns the files, bind it to `127.0.0.1` unless you intentionally expose it, and keep `workspace.root` as small as practical.
 
+> [!IMPORTANT]
+> **Backend Migration (v0.4.0+):** Starting from version **0.4.0**, ChemSSH has migrated its backend from Python/FastAPI to **Rust** (`chemssh-server`). Release packages ship self-contained native binaries (`chemssh` / `chemssh.exe`) with no Python runtime required. If you still require the legacy Python backend (including in-process Python plugins), use the `v0.3.x` releases.
+
 > [!TIP]
 > **Companion Desktop Launcher Available:** You can directly use [**chemssh-launcher**](https://github.com/jlcai09/chemssh-launcher) to manage SSH connections, start remote `chemssh` instances, and open workspaces with one click—no manual SSH port forwarding required.
 
@@ -17,37 +20,29 @@ ChemSSH is a local-trust tool. Run it as the user who owns the files, bind it to
 
 **Recommended for most users.**
 
-If you downloaded a release package from [GitHub Releases](https://github.com/jlcai09/chemssh/releases), the frontend is already built. You only need Python:
+Release archives from [GitHub Releases](https://github.com/jlcai09/chemssh/releases) ship a self-contained Rust server binary (`chemssh` / `chemssh.exe`) together with the pre-built `frontend/dist/` assets — no Python, Node.js, or pnpm required.
 
 ```bash
-# 1. Extract the release package
-tar -xzf chemssh-<version>.tar.gz
+# Linux / macOS
+tar -xzf chemssh-<version>-<target>.tar.gz
 cd chemssh-<version>
-
-# 2. Create Python virtual environment and install
-python -m venv .venv
-source .venv/bin/activate  # Windows: .\.venv\Scripts\Activate.ps1
-python -m pip install -U pip
-python -m pip install -e ".[dev]"
-
-# That's it! No Node.js or pnpm needed.
+./chemssh --host 127.0.0.1 --port 8000 --workspace /path/to/workspace
 ```
 
-Optional: to enable FlashTraj (`.ftraj/`) trajectory preview, install with the `flashtraj` extra (`pip install -e ".[flashtraj]"` or `".[dev,flashtraj]"`).
+```powershell
+# Windows (PowerShell)
+Expand-Archive chemssh-<version>-x86_64-pc-windows-msvc.zip -DestinationPath .
+cd chemssh-<version>
+.\chemssh.exe --host 127.0.0.1 --port 8000 --workspace D:\path\to\workspace
+```
 
-Optional: to enable `.7z` extraction, run `python -m pip install -e ".[7z]"` in the ChemSSH environment. Creating `.7z` archives still requires the system `7z` command and does not require this extra.
+Archive creation formats (`tar`, `gzip`, `xz`, `zip`, `7z`) are probed dynamically from `PATH` (including Windows `PATHEXT` extensions such as `.exe`). On Windows, if a format's external command is unavailable it is omitted from the offered creation formats.
 
-The pre-built `frontend/dist/` directory contains all optimized static files.
+Optional: the pre-built `frontend/dist/` directory contains all optimized static files and is served directly by the binary.
 
 #### Old Linux systems
 
-Newer `numpy`/`scipy`/`matplotlib` wheels are built against a newer glibc. On older distributions the install can succeed but fail at import time with errors such as `GLIBC_2.28 not found`. Use the bundled constraints file instead (requires Python 3.10–3.12):
-
-```bash
-python -m pip install -c constraints-oldlinux.txt -e ".[dev]"
-```
-
-`constraints-oldlinux.txt` targets **old glibc**: it pins `ase`, `numpy`, `scipy`, `matplotlib`, `contourpy`, and `Pillow` to versions that still publish glibc 2.17 (manylinux2014) compatible wheels, for distributions such as CentOS 7, RHEL 7, and Ubuntu 18.04.
+Linux release binaries are compiled as fully static `musl` executables (`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`). They have no `glibc` version dependency and run directly on older distributions such as CentOS 7, RHEL 7, and Ubuntu 18.04.
 
 <details>
 <summary>Development install from source</summary>
@@ -56,33 +51,15 @@ python -m pip install -c constraints-oldlinux.txt -e ".[dev]"
 
 **Only for developers who want to modify the code.**
 
-If you cloned the repository and want to build from source:
-
-Windows PowerShell:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -U pip
-python -m pip install -e ".[dev]"
-
-pnpm.cmd --dir frontend install
-pnpm.cmd --dir frontend run build
-```
-
-Linux:
+Prerequisites: Rust toolchain (stable) and `pnpm`.
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -U pip
-python -m pip install -e ".[dev]"
-
-pnpm --dir frontend install
+cargo build --release --bin chemssh
+pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend run build
 ```
 
-On old Linux distributions, add `-c constraints-oldlinux.txt` to the pip install step as described above.
+On Windows PowerShell, replace `pnpm` with `pnpm.cmd` if needed; the compiled binary is `target\release\chemssh.exe`.
 
 </details>
 
@@ -125,7 +102,7 @@ scheduler:
 viewer:
   max_file_size_mb: 50         # Maximum file size that can be opened in the structure previewer (MB)
   ase:
-    enabled: true             # Whether to enable ASE structure parsing and preview
+    enabled: true             # Whether to enable structure parsing and preview (strucio-core; key kept for config compatibility)
     prefer_binary: true       # Prefer binary frame chunks for better performance on large structures/long trajectories
     max_atoms: 200000         # Maximum atoms per frame; preview is rejected beyond this
     max_frames: 5000          # Maximum number of frames loaded; excess is truncated
@@ -162,19 +139,12 @@ Set `security.enable_token: true` to require every `/api` HTTP request and `/api
 
 **For maintainers creating release packages.**
 
-Use the dedicated release archive script (version is read automatically from `backend/app/__init__.py`):
+Releases are built and published by GitHub Actions (`.github/workflows/release.yml`). Version is read from `Cargo.toml` (`[workspace.package].version`).
 
-**Linux/Mac/Windows (Git Bash):**
-```bash
-chmod +x create-release-archive.sh
-./create-release-archive.sh
-```
+- Push a version tag matching `Cargo.toml` (for example `v0.4.0`) to build all platforms, verify checksums, and publish the GitHub Release.
+- Or run **Release (Multi-Platform)** manually via `workflow_dispatch` with `dry_run: true` to build archives and inspect `latest.json` without publishing.
 
-On Windows, use Git Bash to run the `.sh` script. It is the supported release packaging entry point and generates both `.tar.gz` and `.zip` formats.
-
-This will build the frontend and create `release/chemssh-{VERSION}/`, `.tar.gz`, and `.zip` with checksums. The release package includes pre-built `frontend/dist/` (no Node.js required for users).
-
-For offline PyInstaller runtime packaging with replaceable plain-text backend code, see [packaging/pyinstaller-external-backend.md](packaging/pyinstaller-external-backend.md).
+Linux release binaries are built as fully static `musl` executables (`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`) inside `rust:alpine` containers to avoid glibc version requirements on older Linux systems. macOS builds target `aarch64-apple-darwin` and `x86_64-apple-darwin`. Windows server builds target `x86_64-pc-windows-msvc` (ConPTY via `portable-pty`). Release assets contain pre-built `frontend/dist/`, the `.tar.gz`/`.zip` archives per target, and `latest.json` (no separate `.sha256` files).
 
 See [docs/RELEASE.md](docs/RELEASE.md) for detailed release procedures.
 
@@ -207,7 +177,7 @@ chemssh --config config.yaml --check-port
 Development mode usually runs backend and frontend separately:
 
 ```bash
-uvicorn backend.app.main:app --host 127.0.0.1 --port 8888 --reload
+cargo run --bin chemssh -- --config config.yaml --host 127.0.0.1 --port 8888
 pnpm.cmd --dir frontend run dev
 ```
 
@@ -242,11 +212,11 @@ If an HPC login node uses a different loopback or internal address for the servi
 
 - Workspace file management: browse, create folders/files, upload files or folders, download single files or zip selections, rename, delete, move, and copy.
 - Preview and editing: Monaco-based text editing, log tailing, large-file confirmation, and unified preview windows in workspace and canvas views.
-- Structure viewing: ASE parses common molecular/material formats; Three.js renders structures and trajectories with stick/sphere/line modes, cell display, supercell/wrap controls, atom selection, measurements, fixed-atom markers, and binary frame chunks for stable trajectories.
+- Structure viewing: `strucio-core` parses common molecular/material formats and FlashTraj (`.ftraj/`); Three.js renders structures and trajectories with stick/sphere/line modes, cell display, supercell/wrap controls, atom selection, measurements, fixed-atom markers, and binary frame chunks for stable trajectories.
 - Scheduler integration: Slurm by default, PBS when `scheduler.type: pbs`; queue listing, job detail, cancel, hold/release, and script submission through `sbatch` or `qsub`.
 - Terminal: per-browser-client terminal sessions over WebSocket, xterm.js UI, tab management, cwd sync, drag-in path insertion, browser-mediated upload/download helpers, and optional canvas file-manager bindings.
 - Canvas board: persistent freeform boards with file manager, terminal, preview, queue, tail, and plugin windows; window layout and viewport are saved in client cache.
-- Plugins: manifest-scanned plugins under `plugins/` and configured plugin directories; activation is on demand, with optional Python backend routes, iframe frontend assets, preview-provider registration, and dependency management.
+- Plugins: manifest-scanned plugins under `plugins/` and configured plugin directories; the Rust server serves plugin frontend assets on demand (in-process Python plugin backends are not executed starting from v0.4.0).
 - Launcher bridge integration: when opened through a compatible Launcher same-origin proxy, the frontend can discover bridge capabilities for system icons, local open actions, and sync-event polling. Direct ChemSSH access degrades quietly when bridge endpoints are absent.
 - Client cache isolation: preferences and canvas boards are stored per browser `client_id` and per workspace scope, so different origins/users/hosts/workspace roots do not reuse stale paths and layouts.
 
@@ -258,19 +228,21 @@ If an HPC login node uses a different loopback or internal address for the servi
 ## Project Layout
 
 ```text
-backend/app/                  FastAPI app, routers, services, providers, models
+crates/chemssh-server/src/    Rust backend (Axum app, API routers, services, security, file types)
+crates/chemssh-server/tests/  Rust integration tests (api_smoke.rs)
 frontend/src/                 Vue workspace, canvas, terminal, preview, API wrappers
 frontend/tests/               lightweight frontend logic tests
-plugins/cclib/                bundled example plugin
+plugins/cclib/                bundled example plugin (manifest and frontend assets)
 docs/API.md                   endpoint and window-interaction reference
 docs/PLUGIN_DEVELOPMENT.md    plugin manifest/lifecycle notes
-tests/                        pytest backend tests
+docs/RELEASE.md               multi-platform GitHub Actions release notes
+Cargo.toml                    Rust workspace manifest (version source of truth)
 config.yaml                   example runtime configuration
 ```
 
 ## Architecture
 
-ChemSSH is a single FastAPI app that can serve the built Vue SPA from `frontend/dist`.
+ChemSSH is a single Rust binary (`chemssh-server`, built with Axum/Tokio) that serves the built Vue SPA from `frontend/dist`.
 
 ```text
 Browser
@@ -279,10 +251,10 @@ Browser
         |
         | HTTP / WebSocket under /api
         v
-FastAPI backend
-  routers: files, structures, queue, jobs, terminal, plugins, client-cache, system
-  services: workspace-safe file operations, ASE parsing, schedulers, plugin host, client cache
-  providers: local filesystem, local pty/winpty, Slurm, PBS
+Rust backend (chemssh-server)
+  api: files, structures, queue, jobs, terminal, plugins, client-cache, system
+  services: workspace-safe file operations, strucio-core parsing, schedulers, plugin host, client cache
+  platform: local filesystem, Unix openpty / Windows ConPTY (portable-pty), Slurm, PBS
         |
         v
 workspace.root, scheduler commands, plugin directories, cache/
@@ -290,7 +262,7 @@ workspace.root, scheduler commands, plugin directories, cache/
 
 ## Backend Path
 
-The backend stack is Python 3.10+, FastAPI, Uvicorn, Pydantic, PyYAML, ASE, NumPy, Brotli, `ptyprocess`, and `pywinpty` on Windows.
+The backend stack is Rust (`axum`, `tokio`, `serde`, `strucio-core`/`strucio-wire` with bundled SQLite, `nix`/`libc` PTY on Unix, and `portable-pty` ConPTY on Windows).
 
 All backend paths are resolved by `WorkspaceSecurity` and must remain inside `workspace.root`. File operations use the local filesystem provider; ChemSSH itself does not currently implement a remote SFTP filesystem backend.
 
@@ -298,7 +270,7 @@ The API surface is organized under `/api`:
 
 - `/api/system/*` for runtime info and server identity used by CLI port reuse.
 - `/api/files/*` for listing, reading, writing, upload/download, archive download, tail, move, and copy.
-- `/api/structures/ase/*` for ASE preview, single frame, JSON frame chunks, and binary frame chunks.
+- `/api/structures/ase/*` for structure preview, single frame, JSON frame chunks, and binary frame chunks (route prefix retained for compatibility).
 - `/api/queue/*` and `/api/jobs/*` for scheduler inspection and submission.
 - `/api/terminal/*` for terminal sessions and WebSocket I/O.
 - `/api/plugins/*` for plugin listing, activation, assets, plugin APIs, and dependency actions.
@@ -354,18 +326,17 @@ Terminal proxy state comes only from this file: proxy variables inherited from t
 
 ## Plugins
 
-Plugins are discovered from the project `plugins/` directory and any configured `plugins.directories`. Discovery reads only `chemssh-plugin.json`; Python backends and iframe assets are loaded only when the user opens or activates a plugin panel.
+Plugins are discovered from the project `plugins/` directory and any configured `plugins.directories`. Discovery reads only `chemssh-plugin.json`; iframe assets are served on demand when the user opens or activates a plugin panel.
 
 An activated plugin can provide:
 
 - static frontend assets served from `/api/plugins/{plugin_id}/assets`;
-- backend routes mounted under `/api/plugins/{plugin_id}/api`;
 - file-manager preview providers registered through the iframe postMessage protocol;
-- dependency status/install actions for Python dependencies in `host`, plugin `venv`, or `external` mode.
+- dependency metadata inspection and external interpreter path persistence via `/api/plugins/{plugin_id}/dependencies` and `/api/plugins/{plugin_id}/dependencies/external`.
 
-`plugins/cclib` is an included example plugin. It can parse quantum chemistry output through cclib only after the plugin is activated and its Python dependencies are available. It does not replace the default ASE preview for all files by merely being present on disk.
+Starting from v0.4.0, the Rust server does **not** execute in-process Python plugin backends or mount `/api/plugins/{plugin_id}/api/*`; `POST /api/plugins/{plugin_id}/dependencies/install` returns HTTP `501` (`PYTHON_PLUGINS_UNSUPPORTED`). `plugins/cclib` is included as an example manifest and frontend bundle; Python backend execution requires the legacy `v0.3.x` Python release.
 
-Plugin design and manifest details live in `docs/PLUGIN_DEVELOPMENT.md`.
+Plugin design and manifest details live in [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md).
 
 ## Cache And Workspace Scope
 
@@ -390,7 +361,7 @@ By default, server-side client cache is stored under `cache/` in the project roo
 Useful commands:
 
 ```bash
-python -m pytest
+cargo test --workspace
 pnpm.cmd --dir frontend run build
 pnpm.cmd --dir frontend run dev
 pnpm.cmd --dir frontend run preview
@@ -399,8 +370,8 @@ pnpm.cmd --dir frontend run preview
 Focused backend examples:
 
 ```bash
-python -m pytest tests/test_api.py
-python -m pytest tests/test_terminal.py tests/test_terminal_transfer.py
+cargo test --workspace --lib
+cargo test -p chemssh-server --test api_smoke
 ```
 
 The root `package.json` also exposes:
@@ -426,6 +397,6 @@ pnpm run frontend:preview
 
 - API and window interaction reference: [docs/API.md](docs/API.md)
 - Plugin development: [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)
-- FastAPI docs while running: `http://127.0.0.1:8888/docs`
+- Release workflow: [docs/RELEASE.md](docs/RELEASE.md)
 
 </details>

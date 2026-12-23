@@ -20,10 +20,8 @@ flate2.workspace = true
 futures-util.workspace = true
 http.workspace = true
 image.workspace = true
-libc.workspace = true
 lzma-rust2.workspace = true
 mime.workspace = true
-nix.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -44,5 +42,9 @@ uuid.workspace = true
 zip.workspace = true
 zstd.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+nix.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-# Reserved for future WindowsConPTY support.
+portable-pty.workspace = true

@@ -1,111 +1,76 @@
-# 发行版打包说明
+# 发行版打包与发布说明
 
-本文只说明如何在本地生成 ChemSSH 发行包。
-
-## 前提条件
-
-- Git
-- Python 3.10+
-- Node.js 与 pnpm（仅打包者需要，用于构建前端）
-- Windows 用户推荐使用 Git Bash（随 Git for Windows 安装）
+ChemSSH Rust 版（`0.4.0+`）通过 GitHub Actions 工作流 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 进行多平台构建和发布，不再维护本地 `create-release-archive.sh` 脚本。
 
 ## 更新版本号
 
-打包脚本会自动读取 `backend/app/__init__.py` 中的版本号。打包前如需变更版本，只修改这里：
+发布前修改根 [Cargo.toml](../Cargo.toml) 中的 `[workspace.package].version`（并确保 `Cargo.lock` 已同步），例如：
 
-```python
-__version__ = "0.3.5"
+```toml
+[workspace.package]
+version = "0.4.0"
 ```
 
-## 执行打包
+工作流会校验 git tag（去掉前缀 `v`）与 `Cargo.toml` 中的版本完全一致。
 
-在仓库根目录运行：
+## 触发发布
 
-```bash
-chmod +x create-release-archive.sh
-./create-release-archive.sh
-```
+1. **正式发版**：推送匹配版本号的 tag（如 `v0.4.0`），自动触发多平台构建、校验并创建/更新 GitHub Release。
+2. **手动演练（推荐在发版前执行）**：在 GitHub Actions 中手动触发 `Release (Multi-Platform)`（`workflow_dispatch`），保持默认 `dry_run: true`，只会构建各平台压缩包并生成 `latest.json` artifact，不会创建 Release。
 
-Windows 用户也推荐在 Git Bash 中运行同一个脚本。
+## 目标平台与老系统兼容
 
-## 打包产物
+| 目标平台 | 构建环境 | 链接方式 | 说明 |
+| --- | --- | --- | --- |
+| `x86_64-unknown-linux-musl` | `ubuntu-22.04` + `rust:alpine` | 全静态 musl（`+crt-static`） | 零 glibc 依赖，兼容 CentOS 7（glibc 2.17）等老系统 |
+| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` + `rust:alpine` | 全静态 musl（`+crt-static`） | 零 glibc 依赖 |
+| `aarch64-apple-darwin` | `macos-latest` | 系统动态链接（`MACOSX_DEPLOYMENT_TARGET=11.0`） | Apple Silicon |
+| `x86_64-apple-darwin` | `macos-latest` | 系统动态链接（`MACOSX_DEPLOYMENT_TARGET=11.0`） | Intel macOS |
+| `x86_64-pc-windows-msvc` | `windows-latest` | MSVC（ConPTY via `portable-pty`） | Windows 服务端（`chemssh.exe`） |
 
-脚本会在 `release/` 目录下生成以当前版本号命名的发行目录和压缩包，例如：
+- Linux 构建步骤会使用 `readelf` 强制校验二进制不含 `INTERP` 段和 `(NEEDED)` 动态依赖，并执行 `--version` 冒烟测试。
+- Windows 构建步骤会校验 `chemssh.exe --version`。
+
+## 产物结构与 `latest.json`
+
+前端（`frontend/dist/`）在 `build-frontend` job 中只构建一次，随后复用到各平台压缩包中。
+
+每个 Release 仅上传各平台的 `.tar.gz`、`.zip` 和 `latest.json`（不单独上传 `.sha256` 文件）：
 
 ```text
-release/
-├── chemssh-<version>/
-│   ├── backend/
-│   ├── frontend/
-│   │   └── dist/
-│   ├── plugins/
-│   ├── docs/
-│   ├── README.md
-│   ├── README.zh-CN.md
-│   ├── config.yaml
-│   ├── constraints-oldlinux.txt
-│   └── pyproject.toml
-├── chemssh-<version>.tar.gz
-├── chemssh-<version>.zip
-└── latest.json
+chemssh-<version>-x86_64-unknown-linux-musl.tar.gz
+chemssh-<version>-x86_64-unknown-linux-musl.zip
+chemssh-<version>-aarch64-unknown-linux-musl.tar.gz
+chemssh-<version>-aarch64-unknown-linux-musl.zip
+chemssh-<version>-aarch64-apple-darwin.tar.gz
+chemssh-<version>-aarch64-apple-darwin.zip
+chemssh-<version>-x86_64-apple-darwin.tar.gz
+chemssh-<version>-x86_64-apple-darwin.zip
+chemssh-<version>-x86_64-pc-windows-msvc.tar.gz
+chemssh-<version>-x86_64-pc-windows-msvc.zip
+latest.json
 ```
 
-发行包要点：
-
-- 包含已构建的 `frontend/dist/`
-- 不包含 `frontend/src/`
-- 不包含 `frontend/node_modules/`
-- 使用发行包的用户不需要安装 Node.js
-- 随包提供 `constraints-oldlinux.txt`，供旧版 Linux 用户规避 glibc 兼容问题（见下文）
-
-## latest.json（供 launcher 一键安装/更新）
-
-打包脚本最后一步会调用 `packaging/make_latest_json.py`，在 `release/` 下生成 `latest.json`，内容包括版本、tag、两个压缩包的 sha256 和 `deps_fingerprint`。
-
-- `deps_fingerprint` 由 `pyproject.toml` 的 `dependencies`、`requires-python`、`[project.scripts]` 和 `constraints-oldlinux.txt` 计算。指纹不变时，launcher 只覆盖程序文件，不重装依赖。
-- 创建 GitHub Release 时必须把 `latest.json` 一并上传（脚本末尾的上传命令已包含），launcher 通过 `releases/latest/download/latest.json` 读取它。
-- 压缩包顶层目录必须保持为 `chemssh-<version>/`，launcher 依赖这个布局。
-
-## 打包前检查
-
-- [ ] `backend/app/__init__.py` 中的版本号正确
-- [ ] 前端可以正常构建
-- [ ] 后端测试通过
-- [ ] README 或其他随包文档已更新
-- [ ] `create-release-archive.sh` 执行成功
-- [ ] `.tar.gz`、`.zip` 与 `latest.json` 已生成
-
-## 本地验证发行包
-
-打包后可在 `release/chemssh-<version>/` 中做一次最小验证：
-
-```bash
-cd release/chemssh-<version>
-python -m venv .venv
-source .venv/bin/activate
-pip install -U pip
-pip install -e ".[dev]"
-chemssh --config config.yaml
-```
-
-Windows PowerShell 激活虚拟环境时使用：
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-```
-
-### 旧版 Linux 系统（glibc 兼容）
-
-较新的 `numpy`、`scipy`、`matplotlib` wheel 针对更高版本的 glibc 构建。在 glibc 较旧的发行版（如 CentOS 7、RHEL 7、Ubuntu 18.04）上，普通安装可能成功，但在导入时报错：
+压缩包内部顶层目录统一保持为 `chemssh-<version>/`（供 `chemssh-launcher` 解压逻辑使用）：
 
 ```text
-ImportError: /lib64/libc.so.6: version `GLIBC_2.28' not found
+chemssh-<version>/
+├── chemssh
+├── frontend/
+│   └── dist/
+├── plugins/
+├── docs/
+├── README.md
+├── README.zh-CN.md
+├── LICENSE
+└── config.yaml
 ```
 
-这类系统安装时必须用随包的约束文件固定兼容版本（需要 Python 3.10–3.12）：
+`latest.json` 记录 `version`、`tag`、`runtime: "rust"`、`deps_fingerprint: "rust-binary"`、`dependencies.strucio`（从 `Cargo.lock` 读取）及 `files` 数组。每个文件条目保留 `name` 和 `sha256`，并附带 `target`、`os`、`arch`、`libc` 字段；`x86_64-unknown-linux-musl` 固定排在首位以兼容只读取首个 `.tar.gz` 的旧版启动器。
 
-```bash
-pip install -c constraints-oldlinux.txt -e ".[dev]"
-```
+## 发布前检查
 
-`constraints-oldlinux.txt` 针对的是**旧版 glibc**（Linux x86_64，glibc >= 2.17 / manylinux2014）：它把 `ase`、`numpy`、`scipy`、`matplotlib`、`contourpy`、`Pillow` 固定在仍发布该 glibc 兼容 wheel 的版本。验证发行包时如目标机器属于这一类，请用上面的命令代替 `pip install -e ".[dev]"`。
+- [ ] `Cargo.toml` 中 `[workspace.package].version` 与待推送的 `v*` tag 一致
+- [ ] `Cargo.lock` 已同步（含 `strucio-core` 版本）
+- [ ] 前端构建与 Rust 测试通过
+- [ ] 如为首次使用或修改了工作流，先以 `workflow_dispatch`（`dry_run: true`）验证全矩阵构建成功

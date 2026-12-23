@@ -47,14 +47,63 @@ impl SchedulerKind {
     }
 }
 
+fn current_user() -> Option<String> {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                std::env::var("USERNAME").ok().filter(|u| !u.is_empty())
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        })
+}
+
 pub fn command_exists(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
+    #[cfg(windows)]
+    let exts: Vec<String> = {
+        let has_ext = Path::new(name).extension().is_some();
+        if has_ext {
+            vec![String::new()]
+        } else {
+            let pathext = std::env::var("PATHEXT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+            let mut list: Vec<String> = pathext
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            list.insert(0, String::new());
+            list
+        }
+    };
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return true;
+        #[cfg(windows)]
+        {
+            for ext in &exts {
+                let candidate = dir.join(format!("{name}{ext}"));
+                if candidate.is_file() {
+                    return true;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return true;
+            }
         }
     }
     false
@@ -125,12 +174,10 @@ pub fn list_queue(configured: &str, all_users: bool) -> AppResult<(SchedulerKind
 fn list_slurm_jobs(all_users: bool) -> AppResult<Vec<QueueJob>> {
     let mut cmd = Command::new("squeue");
     cmd.args(["-o", "%i|%j|%u|%P|%T|%M|%D|%R|%Z|%o", "--noheader"]);
-    if !all_users {
-        if let Ok(user) = std::env::var("USER") {
-            if !user.is_empty() {
-                cmd.args(["-u", &user]);
-            }
-        }
+    if !all_users
+        && let Some(user) = current_user()
+    {
+        cmd.args(["-u", &user]);
     }
     let output = cmd
         .output()
@@ -173,12 +220,10 @@ fn list_slurm_jobs(all_users: bool) -> AppResult<Vec<QueueJob>> {
 fn list_pbs_jobs(all_users: bool) -> AppResult<Vec<QueueJob>> {
     let mut cmd = Command::new("qstat");
     cmd.args(["-f"]);
-    if !all_users {
-        if let Ok(user) = std::env::var("USER") {
-            if !user.is_empty() {
-                cmd.args(["-u", &user]);
-            }
-        }
+    if !all_users
+        && let Some(user) = current_user()
+    {
+        cmd.args(["-u", &user]);
     }
     let output = cmd
         .output()

@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use crate::error::{AppError, AppResult};
 use crate::security::WorkspaceSecurity;
 use crate::services::client_cache::validate_client_id;
-use crate::services::terminal_service::{PendingSession, TerminalEvent};
+use crate::services::terminal_service::{default_shell, PendingSession, TerminalEvent};
 use crate::state::AppState;
 
 pub const TERMINAL_READY_PROTOCOL: &str = "chemssh-terminal-ready";
@@ -106,7 +106,7 @@ async fn create_session(
         rows,
         cols,
     });
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+    let shell = default_shell(state.settings.terminal.shell.as_deref());
     Ok(Json(json!({
         "session_id": session_id,
         "client_id": client_id,
@@ -303,9 +303,10 @@ async fn handle_ws(
                             "queue_cwd" | "sync_cwd" => {
                                 if state.settings.terminal.allow_sync_cwd {
                                     let target = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                                    if let Ok(resolved) = state.security.resolve_path(Some(target)) {
-                                        let escaped = resolved.to_string_lossy().replace('\'', "'\\''");
-                                        let _ = session.write_input(format!("cd '{escaped}'\n").as_bytes());
+                                    if let Ok(resolved) = state.security.resolve_path(Some(target))
+                                        && let Some(cmd) = session.format_cd_command(&resolved)
+                                    {
+                                        let _ = session.write_input(cmd.as_bytes());
                                     }
                                 }
                             }

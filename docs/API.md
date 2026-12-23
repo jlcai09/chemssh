@@ -62,13 +62,16 @@ security:
 
 ```json
 {
-  "project_version": "0.1.0",
+  "project_version": "0.4.0",
   "username": "user",
   "hostname": "node01",
   "cwd": "/home/user/project",
-  "python_version": "3.12.7",
+  "runtime": "rust",
+  "python_version": "rust-0.4.0",
+  "strucio_version": "0.1.1",
   "scheduler": "slurm",
   "workspace_root": "/home/user",
+  "allow_outside_root": false,
   "max_upload_size_mb": 500
 }
 ```
@@ -189,16 +192,16 @@ CLI 参数：
 
 ### 压缩与解压
 
-后端用 `backend/app/services/archive_service.py` 生成压缩命令计划，并使用 Python 标准库及安全读取器处理解压；`FileService` 负责校验路径及隔离暂存。压缩工具能力由 `shutil.which` 探测（`tar` / `zstd` / `gzip` / `xz` / `zip` / `unzip` / `7z`），只有探测到的工具才会出现在压缩菜单里。
+后端用 `crates/chemssh-server/src/services/archive_service.rs` 生成压缩命令计划并处理解压；`file_service.rs` 负责校验路径及隔离暂存。压缩工具能力由 `scheduler::command_exists` 探测（`tar` / `zstd` / `gzip` / `xz` / `zip` / `unzip` / `7z`，Windows 上同时识别 `PATHEXT` 扩展），只有探测到的工具才会出现在压缩菜单里。
 
 - `GET /api/files/archive-tools`：`formats` 列出可使用的压缩格式，工具布尔值表示对应命令是否安装（`seven_zip` 对应 `7z`）。`extract_suffixes` 单独列出当前后端能安全解压的后缀（含前导点），不依赖压缩命令是否安装。
 - `POST /api/files/compress`：`{"paths":[...],"target_directory":"/workspace/project","format":"tar.zst"}`。所有路径必须是当前目录的直接子项；只选单个文件或文件夹时，压缩包以原始名称加格式后缀命名（如 `notes.txt.tar.zst`、`data.zip`）；选中多个时使用 `archive.<format>`。已存在时依次追加 `_new`（`notes.txt_new.tar.zst`、`archive_new.zip`……），绝不覆盖。`tar.zst` 走两步：先 `tar -cf` 生成临时 tar（`.chemssh-archive-<token>.tar`），再 `zstd -1 -f` 压缩，最后删除临时文件；`-1` 是最低压缩档。`tar.gz` / `tar.xz` / `tar` 各用一条 `tar` 命令；`zip` 用 `zip -r`，`7z` 用 `7z a -y`。
 - 压缩工具在目标目录内的私有临时子目录生成归档；命令全部成功后才以不覆盖的原子操作发布。优先用硬链接发布；文件系统不支持硬链接时，回退到同目录的不覆盖原子重命名。若最终文件名在执行期间被占用，返回 `PATH_EXISTS`（409）；如果硬链接和排他重命名均不可用，返回 `ARCHIVE_PUBLISH_UNSUPPORTED`（500），不以可能覆盖目标的方式发布。失败时清理临时文件。传给归档命令的选择项统一加 `./` 前缀，避免 `-` 开头的名称被 zip/7z 等工具当作选项。外部归档命令超时返回 `ARCHIVE_TIMEOUT`（504），POSIX 上同时终止该命令所在的进程组。
-- `POST /api/files/extract`：`{"path":"/workspace/project/archive.tar.zst","target_directory":"/workspace/project"}`。支持 ZIP、TAR 及其 gzip/XZ/Zstandard 变体、单流 `.gz`/`.xz`/`.zst` 和具备 `py7zr` 安全读取依赖时的 `.7z`。单流仅生成一个去掉压缩后缀的文件。仅接受普通归档文件，不跟随最终符号链接；归档成员仅允许相对路径下的普通文件或目录，拒绝绝对路径、`..`、链接及特殊文件。每个归档最多 100,000 项、展开总量最多 10 GiB、路径深度最多 64。内容在隔离目录中全部校验后才发布；遇到同名目标返回 `PATH_EXISTS`（409），不覆盖已有文件。不支持的格式返回 `ARCHIVE_FORMAT_UNAVAILABLE`。`target_directory` 省略时解压到压缩包所在目录。
+- `POST /api/files/extract`：`{"path":"/workspace/project/archive.tar.zst","target_directory":"/workspace/project"}`。支持 ZIP、TAR 及其 gzip/XZ/Zstandard 变体、单流 `.gz`/`.xz`/`.zst` 和本机已检测到 `7z` 工具时的 `.7z`。单流仅生成一个去掉压缩后缀的文件。仅接受普通归档文件，不跟随最终符号链接；归档成员仅允许相对路径下的普通文件或目录，拒绝绝对路径、`..`、链接及特殊文件。每个归档最多 100,000 项、展开总量最多 10 GiB、路径深度最多 64。内容在隔离目录中全部校验后才发布；遇到同名目标返回 `PATH_EXISTS`（409），不覆盖已有文件。不支持的格式返回 `ARCHIVE_FORMAT_UNAVAILABLE`。`target_directory` 省略时解压到压缩包所在目录。
 
 执行失败返回 `ARCHIVE_FAILED`，正文带上命令与该命令 stderr 的前 500 字节；超时上限 600 秒（`ARCHIVE_TIMEOUT`）。命令一律以 argv 形式执行，不经过 shell，因此文件名里的空格和符号不会被解释。
 
-前端封装：`getArchiveTools()`、`compressPaths(paths, targetDirectory, format)`、`extractArchive(path, targetDirectory)`；`canExtractName(name, tools)` 根据响应的 `extract_suffixes` 判断是否可解压。低于 Python 3.14 时使用 `backports.zstd`；`.7z` 安全读取依赖 `py7zr`，默认不安装，可在 ChemSSH 环境中运行 `python -m pip install -e ".[7z]"` 启用。解压可用后缀独立于本机压缩命令，`extract_suffixes` 不含 `.7z` 表示安全读取器不可用。
+前端封装：`getArchiveTools()`、`compressPaths(paths, targetDirectory, format)`、`extractArchive(path, targetDirectory)`；`canExtractName(name, tools)` 根据响应的 `extract_suffixes` 判断是否可解压。解压可用后缀独立于本机压缩命令，`extract_suffixes` 不含 `.7z` 表示当前系统未检测到 `7z` 工具。
 
 ### `POST /api/files/mkdir`
 
@@ -565,7 +568,7 @@ VASP 读取第一个标量场，不解析后续增广占据或自旋通道。`va
 
 前端封装：`frontend/src/api/structures.ts` 的 `readStructureFrameChunk()` 解析二进制信封；需要从任意二进制块取单帧时使用 `frameFromStructureChunk(chunk, localIndex)`，它同时兼容固定拓扑块和 `variable-atoms-v1` 可变拓扑块。只有调用方已确认块级 `frame_encoding === "variable-atoms-v1"` 时才直接使用 `frameFromVariableStructureChunk(chunk, localIndex)`。新增模块不要自行解析 `CWB1` 信封，统一使用这些封装。
 
-支持格式由 `backend/app/services/file_types.py` 与 ASE / 可选 `flashtraj` 能力共同决定。当前常见格式包括 `flashtraj`（`.ftraj/` 目录）、`xyz`、`extxyz`、`traj`、`pdb`、`mol`、`sdf`、`cif`、`xsd`、`xtd`、`arc`、`db`，并强制识别 `POSCAR`、`CONTCAR`、`XDATCAR`、`OUTCAR` 等 VASP 文件名。`traj`、`db` 与 `flashtraj` 在后端共享线程安全只读句柄池（`StructureReaderPool`，LRU 12 个、空闲 TTL 120s）：`.traj` 固定拓扑走 Raw-ULM 直通数组打包（无势能修正约束时不构造 `Atoms`），`.db` 走只读 SQLite 批量 BLOB 解码并按存活 `rowid` 顺序索引（兼容删行后的非连续 ID），`.ftraj/` 复用带 C++ 4 槽位解压块 LRU 的 `flashtraj.Reader` 并在追加写入时原地增量 `refresh()`。
+支持格式由 `crates/chemssh-server/src/file_types.rs` 与 `strucio-core` / 内置 FlashTraj 读取能力共同决定。当前常见格式包括 `flashtraj`（`.ftraj/` 目录）、`xyz`、`extxyz`、`traj`、`pdb`、`mol`、`sdf`、`cif`、`xsd`、`xtd`、`arc`、`db`，并强制识别 `POSCAR`、`CONTCAR`、`XDATCAR`、`OUTCAR` 等 VASP 文件名。
 
 XSD 周期结构会优先走后端快速解析器。解析器读取 `Atom3d XYZ` 作为分数坐标、`SpaceGroup` 的 `AVector`/`BVector`/`CVector` 作为晶胞，并把 `Atom3d RestrictedProperties="FractionalXYZ"` 或 `CompleteRestriction`/`Restriction` 的 `RestrictsObjects=... RestrictsProperties="FractionalXYZ"` 转换为 `frame.fixed_indices`。`RestrictsObjects` 中的 `count+start`（如 `3+6`）表示从 `start` 开始的 `count` 个连续对象 ID；`RestrictsProperties` 与展开后的 ID 按位置一一对应，也兼容单个属性覆盖整条 restriction。当前结构协议只表达整原子固定，不表达单轴固定。
 
@@ -800,57 +803,35 @@ Debug 诊断事件类型仅在后端以 `--debug` 启动，或配置 `server.deb
 
 ### `GET /api/plugins/{plugin_id}/dependencies`
 
-返回插件 Python 依赖状态。宿主会读取插件清单与插件状态文件，报告当前有效依赖模式、Python 解释器、requirements 路径、已安装包和缺失包。
+返回插件依赖元数据与运行时状态。自 `v0.4.0` 起 Rust 服务端不执行进程内 Python 插件后端，`python_backend_supported` 返回 `false`；对声明了 Python 后端的插件，`status` 返回 `frontend_only`。
 
 ```json
 {
-  "plugin_id": "cclib",
-  "python": {
-    "mode": "host",
-    "manifest_mode": "host",
-    "python": "<repo-root>/.venv/Scripts/python.exe",
-    "requirements": "<repo-root>/plugins/cclib/backend/requirements.txt",
-    "packages": [
-      { "name": "cclib", "version": "1.8.1" }
-    ],
-    "missing": [],
-    "satisfied": true
-  }
+  "id": "cclib",
+  "runtime": "rust",
+  "python_backend_supported": false,
+  "backend_type": "python",
+  "frontend_mode": "bundled",
+  "python": { "mode": "host", "requirements": "backend/requirements.txt" },
+  "external_python": null,
+  "status": "frontend_only",
+  "message": "Rust backend serves plugin frontend assets; Python plugin backends are not executed in-process."
 }
 ```
 
 ### `POST /api/plugins/{plugin_id}/dependencies/install`
 
-安装插件 Python 依赖。请求体：
-
-```json
-{
-  "mode": "host"
-}
-```
-
-或：
-
-```json
-{
-  "mode": "venv",
-  "venv": ".venv"
-}
-```
-
-`host` 会修改运行 chemssh 的当前 Python 环境；`venv` 会创建或复用插件目录内的虚拟环境。安装结果会写入插件状态文件，不改写插件清单。
+自 `v0.4.0` 起 Rust 服务端已移除进程内 Python 依赖安装，该接口返回 HTTP `501`（`PYTHON_PLUGINS_UNSUPPORTED`）。
 
 ### `POST /api/plugins/{plugin_id}/dependencies/external`
 
-保存并校验外部 Python 解释器路径：
+保存外部 Python 解释器路径到插件状态文件（供元数据记录与兼容性保留）：
 
 ```json
 {
   "python": "D:/envs/cclib/python.exe"
 }
 ```
-
-该接口只验证解释器可运行并保存配置；需要 external 执行能力的插件应在自己的后端实现里读取该配置。
 
 ### `GET /api/plugins/{plugin_id}/assets/{path}`
 
@@ -957,7 +938,7 @@ Debug 诊断事件类型仅在后端以 `--debug` 启动，或配置 `server.deb
 
 ## 终端
 
-终端后端接口见 `frontend/src/api/terminal.ts` 和 `backend/app/api/terminal.py`。前端组件为 `frontend/src/components/terminal/TerminalPanel.vue`。
+终端后端接口见 `frontend/src/api/terminal.ts` 和 `crates/chemssh-server/src/api/terminal.rs`。前端组件为 `frontend/src/components/terminal/TerminalPanel.vue`。
 
 终端会话按浏览器 client id 轻量隔离。前端通过 `frontend/src/api/clientSession.ts` 在 `localStorage` 中保存 `chemssh.clientId.v1`，并在终端 HTTP 请求中发送：
 
@@ -1069,7 +1050,7 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 - 目录同步不向 PTY 注入 `cd`、按键或信号。仅 Linux Bash 5.2 / GNU Readline 8.2 可用本机 `cc` 编译并加载可选钩子，在安全的空白主提示符应用切换，并仅在简单、单行、含 `\\w`/`\\W` 且无动态展开的提示符上尝试安全重绘；复杂或自定义动态提示符不重绘。钩子不可用时，Bash 和 fish 在下一次正常生成主提示符时切换，空白时可按一次 Enter；fish 的 `fish_prompt` 事件早于用户自定义 prompt 函数，因此包含嵌套 `read` 的自定义 prompt 中，请求可能在该 `read` 等待期间应用。两条路径都只取该会话最新的待处理目标；草稿不被清除或自动提交，前台程序退出前不切换。前端在切换确认后显示 Shell 实际目录，提示符未重绘时仍可对照该目录。其他 Shell 返回 `TERMINAL_SYNC_UNSUPPORTED`。
 - 终端接收文件拖放时，会向当前活跃 tab 写入输入数据。当前约定是路径串前置一个空格，多个绝对路径用空格连接，例如 ` /abs/a /abs/b`。
 - 终端支持“中键粘贴当前终端选区文本”。该行为依赖宿主环境放行中键事件；常规浏览器通常会拦截为自动滚屏，自定义 WebView2 启动器可通过关闭默认中键滚轮后启用。
-- 终端启动时会清理 ChemSSH 服务进程继承来的 Python/Conda 激活状态：移除 `VIRTUAL_ENV`、`CONDA_*`、`PYTHONHOME` 以及这些环境对应的 `PATH` 片段，避免服务运行在 `.venv` 时污染 Web Terminal。清理发生在 shell 启动前；用户自己的 `/etc/profile`、`~/.bash_profile`、`~/.profile`，以及它们加载的 `.bashrc` 后续主动激活环境时不受影响，行为应与普通 SSH 登录保持一致。
+- 终端代理变量仅通过 Launcher 写入的 `terminal-proxy-<port>.json` 注入；启动前会剥离服务进程继承的代理变量。Unix 下使用 `openpty`，Windows 下使用 `portable-pty`（ConPTY）。
 
 如果新增终端相关模块，优先通过已有 websocket 消息发送：
 
@@ -1186,8 +1167,8 @@ frontend/src/api/clientCache.ts
 后端实现：
 
 ```text
-backend/app/api/client_cache.py
-backend/app/services/client_cache_service.py
+crates/chemssh-server/src/api/client_cache.rs
+crates/chemssh-server/src/services/client_cache.rs
 ```
 
 默认保存位置：
@@ -1548,7 +1529,7 @@ function handleDrop(event: DragEvent) {
 - 插件预览 provider 的类型与轻量匹配工具在 `frontend/src/api/filePreviewProviders.ts`；文件列表组件通过 `previewProviders` 属性接收当前 active providers。
 - 需要下载时优先使用 `downloadUrl(path)` 或 `downloadSelectionUrl(paths)`，不要硬编码接口地址。
 - 需要预览结构时，先看 `preview_type === 'structure'`，同时兼容 VASP 强制文件名。
-- VASP 强制结构文件名由后端 `file_types.py` 统一判断：文件名（不区分大小写）只要包含 `POSCAR`、`CONTCAR`、`XDATCAR`、`OUTCAR` 任一子串就按结构候选处理，不要求词边界或分隔符，例如 `XDATCAR2`、`case_CONTCAR_001`、`case_xdatcar_backup`、`POSCAR.bak`、`goodCONTCAR`、`MYPOSCAR.bak` 都算结构。只要文件名包含这些片段，即使带 `.txt` 等文本扩展也按结构候选处理，例如 `notes_about_POSCAR.txt`。代价是文件名中偶然包含这些词的非结构文件也会被判为结构。
+- VASP 强制结构文件名由后端 `crates/chemssh-server/src/file_types.rs` 统一判断：文件名（不区分大小写）只要包含 `POSCAR`、`CONTCAR`、`XDATCAR`、`OUTCAR` 任一子串就按结构候选处理，不要求词边界或分隔符，例如 `XDATCAR2`、`case_CONTCAR_001`、`case_xdatcar_backup`、`POSCAR.bak`、`goodCONTCAR`、`MYPOSCAR.bak` 都算结构。只要文件名包含这些片段，即使带 `.txt` 等文本扩展也按结构候选处理，例如 `notes_about_POSCAR.txt`。代价是文件名中偶然包含这些词的非结构文件也会被判为结构。
 - VASP XML 结构预览仅对 `vasp.xml` / `vasprun.xml` 返回 `format: "vasp-xml"`；普通 `.xml` 文件按文本预览处理。
 - 大文件预览必须走确认流程，确认后才使用 `force=true`。
 - 所有路径展示可以是绝对路径；所有后端请求仍会做工作区越界校验。

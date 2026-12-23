@@ -2,8 +2,8 @@
 
 ## Project Quick Start
 
-- chemssh is a FastAPI + Vue 3 workspace app for computational chemistry workflows.
-- Backend code lives in `backend/app`; frontend code lives in `frontend/src`; tests live in `tests`; API and interaction notes live in `docs/API.md`.
+- chemssh is a Rust (`chemssh-server`, Axum/Tokio) + Vue 3 workspace app for computational chemistry workflows (migrated from Python/FastAPI starting at v0.4.0).
+- Backend code lives in `crates/chemssh-server/src`; backend integration tests live in `crates/chemssh-server/tests`; frontend code lives in `frontend/src`; API and interaction notes live in `docs/API.md`.
 - Read `docs/API.md` before adding a new window/module. It documents backend endpoints, frontend API wrappers, and window-to-window file drag behavior.
 
 ## Encoding And Editing
@@ -15,34 +15,34 @@
 
 ## Backend
 
-- Framework: FastAPI.
-- API routers: `backend/app/api`.
-- Pydantic models: `backend/app/models`.
-- Business logic: `backend/app/services`.
-- Filesystem safety is enforced through `WorkspaceSecurity`; all file paths must stay inside `workspace.root`.
-- File type detection is in `backend/app/services/file_types.py`.
+- Runtime: Rust (`axum`, `tokio`, `serde`, `strucio-core`/`strucio-wire` with bundled SQLite).
+- API routers: `crates/chemssh-server/src/api`.
+- Business logic & platform services: `crates/chemssh-server/src/services`.
+- Filesystem safety is enforced through `WorkspaceSecurity` (`crates/chemssh-server/src/security.rs`); all file paths must stay inside `workspace.root` (with Windows `\\?\` verbatim stripping and case-insensitive component containment).
+- File type detection is in `crates/chemssh-server/src/file_types.rs`.
 
 Common verification:
 
-```powershell
-.\.venv\Scripts\python -m pytest tests\test_api.py
+```bash
+cargo test --workspace
 ```
 
-Run a narrower test file when the change is focused. Use the full test suite for cross-cutting backend changes:
+Run a narrower test target when the change is focused:
 
-```powershell
-.\.venv\Scripts\python -m pytest
+```bash
+cargo test --workspace --lib
+cargo test -p chemssh-server --test api_smoke
 ```
 
 ## Terminal Environment
 
-- Terminals are created by `backend/app/services/terminal_service.py` through `LocalPtyTerminalProvider`. The provider inherits `os.environ`, drops the ChemSSH service virtualenv/conda state, then applies proxy variables.
-- Proxy variables reach a terminal only through the launcher bridge file `$HOME/.chemssh-launcher/terminal-proxy-<port>.json`, parsed by `backend/app/providers/terminal/launcher_proxy.py`. Inherited proxy variables are dropped first, so a stopped launcher session cannot leak a dead reverse channel into a new tab.
-- The bridge path uses the **effective** `settings.server.port`; `backend/app/cli.py` writes `--host/--port` back into settings and passes the effective options to its Uvicorn reload worker. Do not resolve the port from the config file when reading the bridge.
+- Terminals are created by `crates/chemssh-server/src/services/terminal_service.rs` (Unix `openpty` via `nix`/`libc`, Windows ConPTY via `portable-pty`).
+- Proxy variables reach a terminal only through the launcher bridge file `$HOME/.chemssh-launcher/terminal-proxy-<port>.json` (on Windows: `%USERPROFILE%`, falling back to `HOMEDRIVE`+`HOMEPATH`, or a Windows-absolute `HOME`), parsed by `crates/chemssh-server/src/services/launcher_proxy.rs`. Inherited proxy variables are dropped first, so a stopped launcher session cannot leak a dead reverse channel into a new tab.
+- The bridge path uses the **effective** `settings.server.port` passed from `crates/chemssh-server/src/main.rs` after applying `--host/--port` overrides. Do not resolve the port from the config file when reading the bridge.
 - Bridge validation fails open to "no proxy": wrong version, a URL that is not a bare `http://<loopback>:<port>` (credentials, any path including a trailing `/`, query, or fragment all fail), a port outside `1-65535`, an oversized, unreadable, or unreachable endpoint, unknown env keys, or NUL bytes all mean the terminal starts without the proxy and no error is raised. Each rejection logs a reason at info level without echoing the payload.
 - Read the bridge outside the terminal manager lock; the file read and TCP probe must not block other terminal operations.
 - Never log bridge contents or proxy credentials.
-- bash receives the exports appended to the generated `--rcfile` after login profiles; other shells rely on the process environment.
+- On Unix, bash receives the exports appended to the generated `--rcfile` after login profiles; other shells and Windows rely on the process environment.
 
 
 ## Frontend
@@ -66,7 +66,7 @@ Run a narrower test file when the change is focused. Use the full test suite for
 ### File Type And Preview Standards
 
 - Backend file type detection is the source of truth. Use `FileItem.preview_type` and `FileItem.format` returned by `listFiles()` / drag payloads before falling back to names or extensions.
-- Do not create per-window structure/text extension allowlists. Shared frontend fallback helpers live in `frontend/src/api/fileTypes.ts`; update that file only when the backend `backend/app/services/file_types.py` capability changes.
+- Do not create per-window structure/text extension allowlists. Shared frontend fallback helpers live in `frontend/src/api/fileTypes.ts`; update that file only when the backend `crates/chemssh-server/src/file_types.rs` capability changes.
 - Workspace and canvas preview behavior should stay aligned. New canvas/file-manager modules should pass through the existing `FileItem` metadata (`preview_type`, `format`, `extension`) instead of passing only a path when the metadata is available.
 - Tail/log-opening heuristics are only for choosing a convenience window such as Tail. They must not be reused as file preview type standards.
 

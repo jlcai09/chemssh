@@ -218,7 +218,7 @@ impl PluginService {
             plugin.root.clone()
         };
         let target = normalize_with_real_prefix(&base_dir.join(requested));
-        if !target.starts_with(&plugin.root) {
+        if !crate::security::path_is_within(&target, &plugin.root) {
             return Err(AppError::forbidden(
                 "FORBIDDEN_ASSET_PATH",
                 "Plugin asset path escapes plugin directory",

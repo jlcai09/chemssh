@@ -460,19 +460,11 @@ pub fn rename_path(
             "Cannot rename workspace root directory",
         ));
     }
-    if new_name.is_empty()
-        || new_name == "."
-        || new_name == ".."
-        || new_name.contains('/')
-        || new_name.contains('\\')
-        || new_name.contains('\0')
-    {
-        return Err(AppError::bad_request("INVALID_NAME", "Invalid target name"));
-    }
+    let clean_name = validate_single_name(new_name)?;
     let parent = src
         .parent()
         .ok_or_else(|| AppError::bad_request("INVALID_PATH", "Path has no parent"))?;
-    let dst = parent.join(new_name);
+    let dst = parent.join(clean_name);
     if !security.is_allowed(&dst) {
         return Err(AppError::forbidden("FORBIDDEN_PATH", "Target outside workspace"));
     }
@@ -500,6 +492,13 @@ fn validate_single_name(name: &str) -> AppResult<&str> {
         || name.contains('\0')
     {
         return Err(AppError::bad_request("INVALID_NAME", "Invalid target name"));
+    }
+    #[cfg(windows)]
+    if crate::security::is_windows_invalid_filename(name) {
+        return Err(AppError::bad_request(
+            "INVALID_NAME",
+            format!("Invalid Windows file name: {name}"),
+        ));
     }
     Ok(name)
 }

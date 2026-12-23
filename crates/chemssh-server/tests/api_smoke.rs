@@ -148,6 +148,7 @@ async fn health_auth_and_files_roundtrip() {
     assert_eq!(status, 200);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["project_version"], "0.4.0");
+    assert_eq!(v["strucio_version"], "0.1.1");
 
     // Write / read / list / tail / rename / delete
     let write_body = serde_json::to_vec(&json!({

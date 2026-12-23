@@ -33,8 +33,14 @@ pub struct LauncherProxy {
 
 pub fn bridge_path(port: u16, home: Option<PathBuf>) -> PathBuf {
     let base = home
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/"));
+        .or_else(crate::config::home_dir)
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                PathBuf::from(".")
+            } else {
+                PathBuf::from("/")
+            }
+        });
     base.join(BRIDGE_DIR_NAME)
         .join(format!("terminal-proxy-{port}.json"))
 }

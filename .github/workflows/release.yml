@@ -1,0 +1,511 @@
+name: Release (Multi-Platform)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build archives and generate latest.json without publishing a GitHub Release"
+        type: boolean
+        default: true
+      notes:
+        description: "Optional extra release notes prepended to generated notes"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    name: Verify tag & manifest versions
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      strucio_version: ${{ steps.check.outputs.strucio_version }}
+      should_publish: ${{ steps.check.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: check
+        shell: python
+        run: |
+          import os, tomllib
+          from pathlib import Path
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          version = cargo["workspace"]["package"]["version"]
+
+          lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+          strucio_version = next(
+              (pkg["version"] for pkg in lock.get("package", []) if pkg.get("name") == "strucio-core"),
+              "",
+          )
+          assert strucio_version, "Could not find strucio-core version in Cargo.lock"
+
+          ref = os.environ["GITHUB_REF"]
+          event = os.environ["GITHUB_EVENT_NAME"]
+          dry_run = "${{ inputs.dry_run }}" == "true"
+
+          if event == "push" and ref.startswith("refs/tags/v"):
+              tag = ref.removeprefix("refs/tags/")
+              tag_ver = tag.removeprefix("v")
+              assert tag_ver == version, f"Tag {tag} does not match Cargo.toml version {version}"
+              should_publish = "true"
+              is_tag_push = "true"
+          else:
+              tag = f"v{version}"
+              should_publish = "false" if dry_run else "true"
+              is_tag_push = "false"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"tag={tag}\n")
+              fh.write(f"strucio_version={strucio_version}\n")
+              fh.write(f"should_publish={should_publish}\n")
+              fh.write(f"is_tag_push={is_tag_push}\n")
+
+          print(f"Verified chemssh {version} (tag={tag}, strucio={strucio_version}, should_publish={should_publish}, is_tag_push={is_tag_push})")
+
+  build-frontend:
+    name: Build frontend dist
+    needs: check-version
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Build frontend
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend run build
+          test -f frontend/dist/index.html
+      - name: Upload frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build-binaries:
+    name: Build (${{ matrix.target }})
+    needs: [check-version, build-frontend]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux targets are built inside official multi-arch `rust:alpine` containers
+          # with `-C target-feature=+crt-static` so the resulting binaries are fully static
+          # musl executables with ZERO glibc dependency (compatible with CentOS 7 / glibc 2.17+).
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+            platform: linux
+            arch: x86_64
+            libc: musl
+            build_mode: alpine-static
+            bin_name: chemssh
+            smoke_test: true
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            platform: linux
+            arch: aarch64
+            libc: musl
+            build_mode: alpine-static
+            bin_name: chemssh
+            smoke_test: true
+          # macOS targets build natively / cross-compile on Apple Silicon runners.
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            platform: macos
+            arch: aarch64
+            libc: system
+            build_mode: native
+            bin_name: chemssh
+            smoke_test: true
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            platform: macos
+            arch: x86_64
+            libc: system
+            build_mode: native
+            bin_name: chemssh
+            smoke_test: false
+          # Windows server target (uses ConPTY via portable-pty).
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            platform: windows
+            arch: x86_64
+            libc: msvc
+            build_mode: windows
+            bin_name: chemssh.exe
+            smoke_test: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      # --- Linux static musl build (glibc-free, CentOS 7+ compatible) ---
+      - name: Build static musl binary in Alpine container
+        if: matrix.build_mode == 'alpine-static'
+        env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" target
+          RUSTFLAGS_VAR="CARGO_TARGET_$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')_RUSTFLAGS"
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+
+          docker run --rm \
+            -v "$PWD:/work" \
+            -v "$HOME/.cargo:/cargo" \
+            -w /work \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_TERM_COLOR=always \
+            -e TARGET="$TARGET" \
+            -e EXPECTED_VERSION="$EXPECTED_VERSION" \
+            -e HOST_UID="$HOST_UID" \
+            -e HOST_GID="$HOST_GID" \
+            -e "${RUSTFLAGS_VAR}=-C target-feature=+crt-static" \
+            rust:alpine \
+            sh -euxc '
+              apk add --no-cache gcc musl-dev linux-headers binutils
+              rustc --version
+              cargo build --release --locked --target "$TARGET" --bin chemssh
+              BIN="target/$TARGET/release/chemssh"
+              test -x "$BIN"
+
+              # Fail if the binary is dynamically linked (PT_INTERP or DT_NEEDED).
+              readelf -l "$BIN"
+              if readelf -l "$BIN" | grep -q "INTERP"; then
+                echo "Error: $BIN still has a dynamic interpreter (INTERP)" >&2
+                exit 1
+              fi
+              if readelf -d "$BIN" | grep -q "(NEEDED)"; then
+                echo "Error: $BIN still has dynamic library dependencies (NEEDED)" >&2
+                readelf -d "$BIN" >&2
+                exit 1
+              fi
+
+              # Smoke test native static binary inside the container.
+              OUT="$("$BIN" --version)"
+              echo "Version output: $OUT"
+              test "$OUT" = "chemssh $EXPECTED_VERSION"
+
+              # Ensure host runner owns generated files for artifact staging/cleanup.
+              chown -R "$HOST_UID:$HOST_GID" target
+            '
+
+      # --- macOS & Windows toolchain ---
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.build_mode == 'native' || matrix.build_mode == 'windows'
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.build_mode == 'native' || matrix.build_mode == 'windows'
+
+      - name: Build macOS binary
+        if: matrix.build_mode == 'native'
+        env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_VERSION: ${{ needs.check-version.outputs.version }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          SMOKE_TEST: ${{ matrix.smoke_test }}
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo build --release --locked --target "$TARGET" --bin chemssh
+          BIN="target/$TARGET/release/chemssh"
+          test -x "$BIN"
+          file "$BIN"
+          otool -L "$BIN"
+          if [ "$SMOKE_TEST" = "true" ]; then
+            OUT="$("$BIN" --version)"
+            echo "Version output: $OUT"
+            test "$OUT" = "chemssh $EXPECTED_VERSION"
+          fi
+
+      - name: Build Windows binary
+        if: matrix.build_mode == 'windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          rustc --version
+          cargo build --release --locked --target $env:TARGET --bin chemssh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = "target\$env:TARGET\release\chemssh.exe"
+          if (-not (Test-Path $bin)) { throw "Missing binary: $bin" }
+          $out = (& $bin --version).Trim()
+          Write-Host "Version output: $out"
+          if ($out -ne "chemssh $env:EXPECTED_VERSION") {
+            throw "Unexpected version output: $out (expected chemssh $env:EXPECTED_VERSION)"
+          }
+
+      # --- Package release archives (keep internal top-level dir as chemssh-<version>/) ---
+      - name: Stage and create release archives (Unix)
+        if: matrix.platform != 'windows'
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+          LIBC: ${{ matrix.libc }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          set -euo pipefail
+          STAGE_ROOT="release-out"
+          PKG_DIR="${STAGE_ROOT}/chemssh-${VERSION}"
+          ARCHIVE_STEM="chemssh-${VERSION}-${TARGET}"
+
+          rm -rf "$STAGE_ROOT"
+          mkdir -p "$PKG_DIR/frontend" "$PKG_DIR/docs"
+
+          cp "target/${TARGET}/release/${BIN_NAME}" "$PKG_DIR/${BIN_NAME}"
+          chmod +x "$PKG_DIR/${BIN_NAME}"
+          cp config.yaml README.md README.zh-CN.md "$PKG_DIR/"
+          [ -f LICENSE ] && cp LICENSE "$PKG_DIR/"
+          [ -d plugins ] && cp -R plugins "$PKG_DIR/"
+          find docs -maxdepth 1 -type f -name "*.md" -exec cp {} "$PKG_DIR/docs/" \;
+          cp -R frontend/dist "$PKG_DIR/frontend/"
+
+          tar -czf "${STAGE_ROOT}/${ARCHIVE_STEM}.tar.gz" -C "$STAGE_ROOT" "chemssh-${VERSION}"
+          (
+            cd "$STAGE_ROOT"
+            zip -r -q "${ARCHIVE_STEM}.zip" "chemssh-${VERSION}"
+          )
+          rm -rf "$PKG_DIR"
+
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          stage = Path("release-out")
+          stem = f"chemssh-{os.environ['VERSION']}-{os.environ['TARGET']}"
+          target = os.environ["TARGET"]
+          platform = os.environ["PLATFORM"]
+          arch = os.environ["ARCH"]
+          libc = os.environ["LIBC"]
+
+          files = []
+          for ext in (".tar.gz", ".zip"):
+              name = f"{stem}{ext}"
+              digest = hashlib.sha256((stage / name).read_bytes()).hexdigest()
+              files.append({
+                  "name": name,
+                  "sha256": digest,
+                  "target": target,
+                  "os": platform,
+                  "arch": arch,
+                  "libc": libc,
+              })
+
+          meta = {
+              "target": target,
+              "os": platform,
+              "arch": arch,
+              "libc": libc,
+              "files": files,
+          }
+          (stage / f"meta-{target}.json").write_text(
+              json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+          ls -lh "$STAGE_ROOT"
+
+      - name: Stage and create release archives (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+          LIBC: ${{ matrix.libc }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          $stageRoot = "release-out"
+          $pkgDir = Join-Path $stageRoot "chemssh-$env:VERSION"
+          $archiveStem = "chemssh-$env:VERSION-$env:TARGET"
+
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Force -Path (Join-Path $pkgDir "frontend"), (Join-Path $pkgDir "docs") | Out-Null
+
+          Copy-Item "target\$env:TARGET\release\$env:BIN_NAME" (Join-Path $pkgDir $env:BIN_NAME)
+          Copy-Item "config.yaml", "README.md", "README.zh-CN.md" $pkgDir
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" $pkgDir }
+          if (Test-Path "plugins") { Copy-Item -Recurse "plugins" (Join-Path $pkgDir "plugins") }
+          Get-ChildItem -Path "docs" -Filter "*.md" -File | Copy-Item -Destination (Join-Path $pkgDir "docs")
+          Copy-Item -Recurse "frontend\dist" (Join-Path $pkgDir "frontend\dist")
+
+          tar -czf "$stageRoot\$archiveStem.tar.gz" -C $stageRoot "chemssh-$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path $pkgDir -DestinationPath "$stageRoot\$archiveStem.zip" -Force
+          Remove-Item -Recurse -Force $pkgDir
+
+          $files = @()
+          foreach ($ext in @(".tar.gz", ".zip")) {
+            $name = "$archiveStem$ext"
+            $hash = (Get-FileHash -Path (Join-Path $stageRoot $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $files += [ordered]@{
+              name = $name
+              sha256 = $hash
+              target = $env:TARGET
+              os = $env:PLATFORM
+              arch = $env:ARCH
+              libc = $env:LIBC
+            }
+          }
+          $meta = [ordered]@{
+            target = $env:TARGET
+            os = $env:PLATFORM
+            arch = $env:ARCH
+            libc = $env:LIBC
+            files = $files
+          }
+          $metaJson = $meta | ConvertTo-Json -Depth 5
+          [System.IO.File]::WriteAllText((Join-Path $stageRoot "meta-$env:TARGET.json"), $metaJson, [System.Text.UTF8Encoding]::new($false))
+          Get-ChildItem -Path $stageRoot
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: release-out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-release:
+    name: Assemble latest.json & publish Release
+    needs: [check-version, build-binaries]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate latest.json and verify checksums
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+          STRUCIO_VERSION: ${{ needs.check-version.outputs.strucio_version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          dist = Path("dist")
+          target_order = [
+              "x86_64-unknown-linux-musl",
+              "aarch64-unknown-linux-musl",
+              "aarch64-apple-darwin",
+              "x86_64-apple-darwin",
+              "x86_64-pc-windows-msvc",
+          ]
+          order_index = {t: i for i, t in enumerate(target_order)}
+
+          files = []
+          for meta_path in sorted(dist.glob("meta-*.json")):
+              meta = json.loads(meta_path.read_text(encoding="utf-8"))
+              for entry in meta["files"]:
+                  archive = dist / entry["name"]
+                  assert archive.is_file(), f"Missing archive: {archive}"
+                  actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+                  assert actual == entry["sha256"], (
+                      f"SHA-256 mismatch for {entry['name']}: expected {entry['sha256']}, got {actual}"
+                  )
+                  files.append(entry)
+
+          assert files, "No release archives found"
+          # Keep x86_64-unknown-linux-musl first for legacy launchers that pick the first .tar.gz.
+          files.sort(key=lambda e: (order_index.get(e["target"], 999), e["name"]))
+
+          manifest = {
+              "version": os.environ["VERSION"],
+              "tag": os.environ["TAG"],
+              "runtime": "rust",
+              "deps_fingerprint": "rust-binary",
+              "dependencies": {
+                  "strucio": os.environ["STRUCIO_VERSION"],
+              },
+              "files": files,
+          }
+          (dist / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print((dist / "latest.json").read_text(encoding="utf-8"))
+          PY
+
+          rm -f dist/meta-*.json
+          ls -lh dist
+
+      - name: Upload assembled release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chemssh-release-bundle
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: needs.check-version.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+          IS_TAG_PUSH: ${{ needs.check-version.outputs.is_tag_push }}
+          TARGET_SHA: ${{ github.sha }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          # Only publish archives + latest.json (no standalone .sha256 files).
+          ASSETS=(dist/*.tar.gz dist/*.zip dist/latest.json)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            if [ "$IS_TAG_PUSH" = "true" ]; then
+              TAG_ARGS=(--verify-tag)
+            else
+              TAG_ARGS=(--target "$TARGET_SHA")
+            fi
+            if [ -n "$INPUT_NOTES" ]; then
+              printf '%s\n\n' "$INPUT_NOTES" > release-notes.md
+              gh release create "$TAG" "${ASSETS[@]}" \
+                "${TAG_ARGS[@]}" \
+                --title "ChemSSH $TAG" \
+                --notes-file release-notes.md \
+                --generate-notes
+            else
+              gh release create "$TAG" "${ASSETS[@]}" \
+                "${TAG_ARGS[@]}" \
+                --title "ChemSSH $TAG" \
+                --generate-notes
+            fi
+          fi

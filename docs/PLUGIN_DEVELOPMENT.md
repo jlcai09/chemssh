@@ -1,5 +1,8 @@
 # chemssh 插件开发规范
 
+> [!IMPORTANT]
+> **后端架构迁移说明（v0.4.0 起）：** 自 **0.4.0** 版本起，ChemSSH 后端已切换至 **Rust**（`chemssh-server`）。当前 Rust 服务端支持插件发现（`chemssh-plugin.json`）与前端静态资源托管（`/api/plugins/{plugin_id}/assets`），但**不再在进程内执行 Python 插件后端或安装 Python 依赖**（`POST /api/plugins/{plugin_id}/dependencies/install` 返回 HTTP `501` / `PYTHON_PLUGINS_UNSUPPORTED`）。下方关于 Python 后端入口与依赖安装的内容仅适用于旧版 `v0.3.x` Python 后端及清单兼容性参考。
+
 本文档描述 chemssh 插件系统的目标设计与开发约定。它用于指导后续实现插件宿主、标签页式工作区，以及第三方插件开发。
 
 插件系统的核心目标是：

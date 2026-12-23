@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::config::{expand_user_path, resolve_lexical_or_real};
+use crate::config::{expand_user_path, resolve_lexical_or_real, strip_windows_verbatim_prefix};
 use crate::error::{AppError, AppResult};
 
 static SCRIPT_NAME_RE: LazyLock<Regex> =
@@ -98,7 +98,7 @@ impl WorkspaceSecurity {
         if self.allow_outside_root {
             return true;
         }
-        path.starts_with(&self.root)
+        path_is_within(path, &self.root)
     }
 
     pub fn is_allowed(&self, path: &Path) -> bool {
@@ -106,7 +106,7 @@ impl WorkspaceSecurity {
             return true;
         }
         let resolved = normalize_with_real_prefix(path);
-        resolved.starts_with(&self.root)
+        path_is_within(&resolved, &self.root)
     }
 
     pub fn validate_child_name(&self, name: &str, field: &str) -> AppResult<String> {
@@ -128,6 +128,13 @@ impl WorkspaceSecurity {
                 format!("{field} may contain only letters, numbers, dot, underscore and dash"),
             ));
         }
+        #[cfg(windows)]
+        if is_windows_invalid_filename(name) {
+            return Err(AppError::bad_request(
+                "INVALID_NAME",
+                format!("Invalid Windows {field}: {name}"),
+            ));
+        }
         Ok(name.to_string())
     }
 
@@ -145,7 +152,9 @@ impl WorkspaceSecurity {
     }
 
     pub fn relative_display(&self, path: &Path) -> String {
-        if let Ok(rel) = path.strip_prefix(&self.root) {
+        let norm_path = strip_windows_verbatim_prefix(path);
+        let norm_root = strip_windows_verbatim_prefix(&self.root);
+        if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
             let s = rel.to_string_lossy();
             if s.is_empty() {
                 ".".to_string()
@@ -153,7 +162,7 @@ impl WorkspaceSecurity {
                 s.to_string()
             }
         } else {
-            path.to_string_lossy().to_string()
+            norm_path.to_string_lossy().to_string()
         }
     }
 }
@@ -216,15 +225,126 @@ fn must_follow_final_component(raw_value: &str, candidate: &Path) -> bool {
     )
 }
 
+pub fn path_is_within(path: &Path, root: &Path) -> bool {
+    let p_norm = strip_windows_verbatim_prefix(path);
+    let r_norm = strip_windows_verbatim_prefix(root);
+    #[cfg(windows)]
+    {
+        if let (Some(ps), Some(rs)) = (p_norm.to_str(), r_norm.to_str()) {
+            return path_is_within_windows_str(ps, rs);
+        }
+    }
+    p_norm.starts_with(&r_norm)
+}
+
+#[cfg(any(windows, test))]
+pub fn path_is_within_windows_str(path: &str, root: &str) -> bool {
+    use crate::config::strip_windows_verbatim_str;
+
+    fn split_win_components(s: &str) -> Vec<String> {
+        let stripped = strip_windows_verbatim_str(s).unwrap_or_else(|| s.to_string());
+        let normalized = stripped.replace('/', "\\");
+        let is_unc = normalized.starts_with(r"\\");
+        let raw_parts: Vec<String> = normalized
+            .split('\\')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(|part| part.to_lowercase())
+            .collect();
+        let (root_len, initial): (usize, Vec<String>) = if is_unc && raw_parts.len() >= 2 {
+            let mut out = Vec::with_capacity(raw_parts.len() - 1);
+            out.push(format!(r"\\{}\{}", raw_parts[0], raw_parts[1]));
+            (1, out)
+        } else if raw_parts
+            .first()
+            .is_some_and(|p| p.len() == 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':')
+        {
+            (1, vec![raw_parts[0].clone()])
+        } else {
+            (0, Vec::new())
+        };
+        let start = if is_unc && raw_parts.len() >= 2 {
+            2
+        } else if root_len == 1 {
+            1
+        } else {
+            0
+        };
+        let mut out = initial;
+        for part in &raw_parts[start..] {
+            if part == ".." {
+                if out.len() > root_len {
+                    out.pop();
+                }
+            } else {
+                out.push(part.clone());
+            }
+        }
+        out
+    }
+
+    let p_parts = split_win_components(path);
+    let r_parts = split_win_components(root);
+    if r_parts.is_empty() || p_parts.len() < r_parts.len() {
+        return false;
+    }
+    p_parts[..r_parts.len()] == r_parts[..]
+}
+
+pub fn is_windows_invalid_filename(name: &str) -> bool {
+    if name.ends_with('.') || name.ends_with(' ') {
+        return true;
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20)
+    {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
+    )
+}
+
 /// Resolves symlinks along existing prefixes and lexically collapses `.` / `..` on any missing tail.
 pub fn normalize_with_real_prefix(path: &Path) -> PathBuf {
-    let lexical = lexical_normalize(path);
+    let lexical = lexical_normalize(&strip_windows_verbatim_prefix(path));
     if let Ok(real) = std::fs::canonicalize(&lexical) {
-        return real;
+        return strip_windows_verbatim_prefix(&real);
     }
     // Check raw path as well in case `..` crossed a symlink.
     if let Ok(real) = std::fs::canonicalize(path) {
-        return real;
+        return strip_windows_verbatim_prefix(&real);
     }
     let mut existing = lexical.as_path();
     let mut tail = Vec::new();
@@ -246,16 +366,72 @@ pub fn normalize_with_real_prefix(path: &Path) -> PathBuf {
         let parent = existing.parent().unwrap_or(Path::new("/"));
         let name = existing.file_name().unwrap_or_default();
         std::fs::canonicalize(parent)
-            .unwrap_or_else(|_| parent.to_path_buf())
+            .map(|p| strip_windows_verbatim_prefix(&p))
+            .unwrap_or_else(|_| strip_windows_verbatim_prefix(parent))
             .join(name)
     } else {
-        std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf())
+        std::fs::canonicalize(existing)
+            .map(|p| strip_windows_verbatim_prefix(&p))
+            .unwrap_or_else(|_| strip_windows_verbatim_prefix(existing))
     };
     let mut out = base;
     for part in tail.into_iter().rev() {
         out.push(part);
     }
-    out
+    strip_windows_verbatim_prefix(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_containment_handles_verbatim_and_case() {
+        assert!(path_is_within_windows_str(
+            r"\\?\C:\Work\Sub\file.xyz",
+            r"c:\work"
+        ));
+        assert!(path_is_within_windows_str(
+            r"C:/work/sub",
+            r"\\?\C:\Work"
+        ));
+        assert!(!path_is_within_windows_str(
+            r"C:\workspace\file",
+            r"C:\work"
+        ));
+        assert!(path_is_within_windows_str(
+            r"\\?\UNC\Server\Share\proj\a",
+            r"\\server\share\proj"
+        ));
+        assert!(path_is_within_windows_str(
+            r"C:\Work\Übung\file.xyz",
+            r"c:\work\übung"
+        ));
+        assert!(!path_is_within_windows_str(
+            r"C:\work\..\outside",
+            r"C:\work"
+        ));
+        assert!(!path_is_within_windows_str(
+            r"\\server\share\proj\..\..\other",
+            r"\\server\share\proj"
+        ));
+    }
+
+    #[test]
+    fn windows_invalid_filename_checks_reserved_and_trailing() {
+        assert!(is_windows_invalid_filename("CON"));
+        assert!(is_windows_invalid_filename("CONIN$"));
+        assert!(is_windows_invalid_filename("conout$.txt"));
+        assert!(is_windows_invalid_filename("nul.txt"));
+        assert!(is_windows_invalid_filename("COM1"));
+        assert!(is_windows_invalid_filename("COM¹.txt"));
+        assert!(is_windows_invalid_filename("lpt³"));
+        assert!(is_windows_invalid_filename("foo."));
+        assert!(is_windows_invalid_filename("foo "));
+        assert!(is_windows_invalid_filename("bad:name"));
+        assert!(!is_windows_invalid_filename("calc.inp"));
+        assert!(!is_windows_invalid_filename("console.log"));
+    }
 }
 
 pub fn lexical_normalize(path: &Path) -> PathBuf {

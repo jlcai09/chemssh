@@ -284,15 +284,110 @@ pub struct Settings {
     pub client_cache: ClientCacheConfig,
 }
 
+pub fn is_windows_absolute_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    if (s.starts_with(r"\\") || s.starts_with("//")) && s.len() > 2 {
+        let third = bytes[2];
+        return third != b'\\' && third != b'/';
+    }
+    false
+}
+
+/// Converts Windows verbatim prefixes (`\\?\C:\...`, `\\?\UNC\server\share\...`) to ordinary paths.
+pub fn strip_windows_verbatim_str(s: &str) -> Option<String> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str()
+        && let Some(stripped) = strip_windows_verbatim_str(s)
+    {
+        return PathBuf::from(stripped);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(any(windows, test))]
+fn select_windows_home_dir(
+    userprofile: Option<std::ffi::OsString>,
+    homedrive: Option<std::ffi::OsString>,
+    homepath: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(profile) = userprofile.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    if let (Some(drive), Some(path)) = (
+        homedrive.filter(|v| !v.is_empty()),
+        homepath.filter(|v| !v.is_empty()),
+    ) {
+        let mut combined = drive;
+        combined.push(path);
+        if combined.to_str().is_some_and(is_windows_absolute_str) {
+            return Some(PathBuf::from(combined));
+        }
+    }
+    if let Some(h) = home.filter(|v| !v.is_empty())
+        && h.to_str().is_some_and(is_windows_absolute_str)
+    {
+        return Some(PathBuf::from(h));
+    }
+    None
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        select_windows_home_dir(
+            std::env::var_os("USERPROFILE"),
+            std::env::var_os("HOMEDRIVE"),
+            std::env::var_os("HOMEPATH"),
+            std::env::var_os("HOME"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
 pub fn expand_user_path(path: &Path) -> PathBuf {
     if let Some(s) = path.to_str() {
         if s == "~" {
-            if let Ok(home) = std::env::var("HOME") {
-                return PathBuf::from(home);
+            if let Some(home) = home_dir() {
+                return home;
             }
-        } else if let Some(rest) = s.strip_prefix("~/") {
-            if let Ok(home) = std::env::var("HOME") {
-                return PathBuf::from(home).join(rest);
+        } else if let Some(rest) = s.strip_prefix("~/").or_else(|| {
+            if cfg!(windows) {
+                s.strip_prefix("~\\")
+            } else {
+                None
+            }
+        }) {
+            if let Some(home) = home_dir() {
+                return home.join(rest);
             }
         }
     }
@@ -309,7 +404,7 @@ pub fn resolve_lexical_or_real(path: &Path) -> PathBuf {
             .join(expanded)
     };
     if let Ok(real) = std::fs::canonicalize(&abs) {
-        return real;
+        return strip_windows_verbatim_prefix(&real);
     }
     // Walk up until an existing ancestor can be canonicalized, then re-attach tail.
     let mut existing = abs.as_path();
@@ -325,7 +420,9 @@ pub fn resolve_lexical_or_real(path: &Path) -> PathBuf {
             _ => break,
         }
     }
-    let mut base = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    let mut base = std::fs::canonicalize(existing)
+        .map(|p| strip_windows_verbatim_prefix(&p))
+        .unwrap_or_else(|_| strip_windows_verbatim_prefix(existing));
     for part in tail.into_iter().rev() {
         let s = part.to_string_lossy();
         if s == "." {
@@ -437,5 +534,58 @@ impl Settings {
             self.client_cache.directory = Some(resolve_lexical_or_real(dir));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Users\demo"),
+            Some(r"C:\Users\demo".to_string())
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\work"),
+            Some(r"\\server\share\work".to_string())
+        );
+        assert_eq!(strip_windows_verbatim_str(r"C:\Users\demo"), None);
+        assert_eq!(strip_windows_verbatim_str("/home/demo"), None);
+    }
+
+    #[test]
+    fn windows_home_prefers_native_vars_over_posix_home() {
+        let picked = select_windows_home_dir(
+            Some("C:\\Users\\alice".into()),
+            Some("C:".into()),
+            Some("\\Users\\fallback".into()),
+            Some("/home/alice".into()),
+        );
+        assert_eq!(picked, Some(PathBuf::from(r"C:\Users\alice")));
+
+        let fallback_drive = select_windows_home_dir(
+            None,
+            Some("D:".into()),
+            Some("\\home\\bob".into()),
+            Some("/home/bob".into()),
+        );
+        assert_eq!(fallback_drive, Some(PathBuf::from(r"D:\home\bob")));
+
+        let malformed_drive_relative = select_windows_home_dir(
+            None,
+            Some("D:".into()),
+            Some("home\\bob".into()),
+            None,
+        );
+        assert_eq!(malformed_drive_relative, None);
+
+        let ignore_posix = select_windows_home_dir(None, None, None, Some("/home/msys".into()));
+        assert_eq!(ignore_posix, None);
+
+        let allow_native_home =
+            select_windows_home_dir(None, None, None, Some(r"C:\Users\native".into()));
+        assert_eq!(allow_native_home, Some(PathBuf::from(r"C:\Users\native")));
     }
 }

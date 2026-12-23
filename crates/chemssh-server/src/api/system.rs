@@ -20,14 +20,46 @@ async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-async fn info(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let username = std::env::var("USER")
+fn current_username() -> String {
+    std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "unknown".to_string());
-    let hostname = nix::unistd::gethostname()
-        .ok()
-        .and_then(|s| s.into_string().ok())
-        .unwrap_or_else(|| "localhost".to_string());
+        .or_else(|_| {
+            #[cfg(windows)]
+            {
+                std::env::var("USERNAME")
+            }
+            #[cfg(not(windows))]
+            {
+                Err(std::env::VarError::NotPresent)
+            }
+        })
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+fn current_hostname() -> String {
+    #[cfg(unix)]
+    {
+        nix::unistd::gethostname()
+            .ok()
+            .and_then(|s| s.into_string().ok())
+            .unwrap_or_else(|| "localhost".to_string())
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "localhost".to_string())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        "localhost".to_string()
+    }
+}
+
+async fn info(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let username = current_username();
+    let hostname = current_hostname();
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().to_string())
@@ -40,6 +72,7 @@ async fn info(State(state): State<Arc<AppState>>) -> Json<Value> {
         "project_version": APP_VERSION,
         "python_version": format!("rust-{}", env!("CARGO_PKG_VERSION")),
         "runtime": "rust",
+        "strucio_version": env!("CHEMSSH_STRUCIO_VERSION"),
         "scheduler": scheduler,
         "workspace_root": state.settings.workspace.root.to_string_lossy(),
         "allow_outside_root": state.settings.workspace.allow_outside_root,
@@ -53,6 +86,7 @@ async fn identity(State(state): State<Arc<AppState>>) -> Json<Value> {
         "app": "chemssh",
         "runtime": "rust",
         "project_version": APP_VERSION,
+        "strucio_version": env!("CHEMSSH_STRUCIO_VERSION"),
         "pid": std::process::id(),
         "scheduler": scheduler,
         "workspace_root": state.settings.workspace.root.to_string_lossy(),
