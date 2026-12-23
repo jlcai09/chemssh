@@ -30,6 +30,7 @@ jobs:
       tag: ${{ steps.check.outputs.tag }}
       strucio_version: ${{ steps.check.outputs.strucio_version }}
       should_publish: ${{ steps.check.outputs.should_publish }}
+      is_tag_push: ${{ steps.check.outputs.is_tag_push }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
