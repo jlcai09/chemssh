@@ -106,13 +106,14 @@ viewer:
     prefer_binary: true       # 优先使用二进制帧块传输，提升大结构/长轨迹性能
     max_atoms: 200000         # 单帧允许的最大原子数，超过则拒绝预览
     max_frames: 5000          # 允许加载的最大帧数，超过将被截断
-    binary_chunk_frames: 32   # 二进制流式传输时每块包含的帧数
+    binary_chunk_frames: 128  # 二进制流式传输时每块包含的帧数
 
 terminal:
   enabled: true               # 是否启用内置终端
   shell: null                 # 指定登录 shell（如 /bin/bash）；null 表示使用系统默认 shell
   max_sessions: 10            # 单个浏览器 client_id 允许的最大终端会话数
   allow_sync_cwd: true        # 是否允许终端与文件管理器同步当前工作目录
+  load_bash_profile: true     # 是否在 bash 终端中加载 /etc/profile 与 ~/.bash_profile（~/.bash_login、~/.profile）
 
 security:
   enable_token: false         # 是否对所有 /api HTTP 请求与 /api WebSocket 连接启用 token 鉴权

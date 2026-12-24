@@ -43,7 +43,7 @@ fn read_exact_at_pos(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::i
     Ok(())
 }
 
-use strucio_core::{FormatKind, Frame, FrameBatchF32, MetaValue, ScanReport};
+use strucio_core::{CancelToken, FormatKind, Frame, FrameBatchF32, MetaValue, ScanReport};
 
 use crate::error::{AppError, AppResult};
 
@@ -690,9 +690,9 @@ impl FlashTrajReader {
 
     fn find_chunk(&self, frame_idx: usize) -> AppResult<(usize, usize)> {
         if frame_idx >= self.n_frames {
-            return Err(AppError::bad_request(
-                "FRAME_OUT_OF_RANGE",
-                format!("Frame index {frame_idx} out of range ({})", self.n_frames),
+            return Err(AppError::not_found(
+                "FRAME_INDEX_OUT_OF_RANGE",
+                format!("Frame index is outside range: {frame_idx} ({})", self.n_frames),
             ));
         }
         let target = frame_idx as u64;
@@ -1169,7 +1169,12 @@ impl FlashTrajReader {
     }
 
     pub fn fmax_all(&self) -> Vec<Option<f64>> {
+        self.fmax_all_with_cancel(None)
+    }
+
+    pub fn fmax_all_with_cancel(&self, cancel: Option<&CancelToken>) -> Vec<Option<f64>> {
         let mut fmax = vec![None; self.n_frames];
+        let mut filled = 0usize;
         if let Some(ref f) = self.fmax_file {
             let mut raw = vec![0u8; self.n_frames * 4];
             let mut off = 0usize;
@@ -1185,6 +1190,90 @@ impl FlashTrajReader {
                 let v = f32::from_le_bytes(raw[i * 4..(i + 1) * 4].try_into().unwrap()) as f64;
                 if v.is_finite() {
                     fmax[i] = Some(v);
+                    filled += 1;
+                }
+            }
+        }
+        // Fall back to computing per-frame max force norm from forces.bin when fmax.f32 is missing.
+        if filled < self.n_frames
+            && let Some(ref frc_file) = self.frc_file
+            && self.n_atoms > 0
+            && let Some(stride) = self.n_atoms.checked_mul(3)
+        {
+            let mut scratch = WorkerScratch::new().ok();
+            for (chunk_idx, entry) in self.chunks.iter().enumerate() {
+                if let Some(tok) = cancel
+                    && tok.is_cancelled()
+                {
+                    break;
+                }
+                let start = entry.start_frame as usize;
+                let count = entry.n_frames as usize;
+                let end = start.saturating_add(count).min(self.n_frames);
+                if start >= end {
+                    continue;
+                }
+                let any_missing = fmax[start..end].iter().any(Option::is_none);
+                if !any_missing {
+                    continue;
+                }
+                let cached_frc = {
+                    let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    cache
+                        .iter()
+                        .find(|c| c.chunk_idx == chunk_idx && c.frc.is_some())
+                        .cloned()
+                };
+                if let Some(cached) = cached_frc {
+                    if let Some(ref frc) = cached.frc {
+                        for local in 0..(end - start) {
+                            if fmax[start + local].is_none()
+                                && let Some(v) = frc.row_fmax(local * stride, self.n_atoms)
+                                && v.is_finite()
+                            {
+                                fmax[start + local] = Some(v as f64);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if entry.frc_comp_bytes == 0 {
+                    continue;
+                }
+                let Some(frc_codec) = CodecId::from_raw(((entry.codec_flags >> 4) & 0x0f) as u8) else {
+                    continue;
+                };
+                let Some(ref mut sc) = scratch else {
+                    continue;
+                };
+                let frc_len = entry.frc_comp_bytes as usize;
+                sc.comp_buf.resize(frc_len, 0);
+                if read_exact_at_pos(frc_file, &mut sc.comp_buf, entry.frc_offset).is_err() {
+                    continue;
+                }
+                if let Ok((dec_stride, _)) = decode_block_prefix_words(
+                    frc_len,
+                    frc_codec,
+                    count,
+                    end - start,
+                    self.n_atoms,
+                    self.frc_scale,
+                    sc,
+                ) {
+                    for local in 0..(end - start) {
+                        if fmax[start + local].is_none()
+                            && let Some(v) = decoded_row_fmax(
+                                frc_codec,
+                                self.frc_scale,
+                                sc,
+                                local * dec_stride,
+                                self.n_atoms,
+                            )
+                            && v.is_finite()
+                        {
+                            fmax[start + local] = Some(v as f64);
+                        }
+                    }
                 }
             }
         }

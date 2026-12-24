@@ -167,7 +167,7 @@ test('fixed binary without dense reads the unaligned target as compact frame and
   assert.equal(budget.totalBytes, 0)
   assert.deepEqual(
     requests.map(({ start, count }) => ({ start, count })),
-    [{ start: 47, count: 32 }, { start: 48, count: 32 }, { start: 15, count: 32 }]
+    [{ start: 47, count: 53 }, { start: 48, count: 52 }, { start: 0, count: 47 }]
   )
   harness.unmount()
 })
@@ -182,19 +182,19 @@ test('JSON also advances by actual count and prefetches bidirectionally without 
   }, preview('json'))
   await harness.viewer.setFrame(47)
   await flush()
-  assert.deepEqual(requests, [47, 48, 15])
+  assert.deepEqual(requests, [47, 48, 0])
   assert.equal(harness.viewer.current.positions[0][0], 47)
   harness.unmount()
 })
 
 test('on-demand trajectory starting at the last frame prefetches the preceding chunk backward', async () => {
-  const budget = new cacheHelpers.TrajectoryCacheBudget(20000, 20000)
+  const budget = new cacheHelpers.TrajectoryCacheBudget(100000, 100000)
   const requests: Array<{ start: number, count: number }> = []
   const lastPreview: AsePreviewResponse = {
     ...preview(),
-    n_frames: 1000,
-    initial_frame_index: 999,
-    frame: frame(999)
+    n_frames: 5000,
+    initial_frame_index: 4999,
+    frame: frame(4999)
   }
   const harness = viewerHarness(budget, {
     readStructureFrameChunk: async (_source: unknown, _path: string, start: number, count: number) => {
@@ -216,27 +216,27 @@ test('on-demand trajectory starting at the last frame prefetches the preceding c
       return {
         header: {
           version: 1, dtype: 'float32-le', int_dtype: 'int32-le', start, count,
-          n_frames_total: 1000, n_atoms: 1, topology_stable: true,
+          n_frames_total: 5000, n_atoms: 1, topology_stable: true,
           symbols: ['H'], numbers: [1], pbc: [true, true, true], arrays: {}
         },
         buffer: new ArrayBuffer(0), dataStart: 0, positions, cells, tags, energy, fmax
       }
     }
   }, lastPreview)
-  // Dense reservation for 1000 frames of 1 atom (~62KB) exceeds 20KB budget -> on-demand mode.
+  // Dense reservation for 5000 frames of 1 atom (~310KB) exceeds 100KB budget -> on-demand mode.
   harness.viewer.resetAseState()
   await flush()
   assert.equal(harness.viewer.store, null)
   assert.equal(harness.viewer.onDemand, true)
   assert.equal(harness.viewer.status, 'viewer.onDemandCachedFrames')
-  assert.deepEqual(requests, [{ start: 967, count: 32 }])
-  assert.equal(harness.viewer.frameCache.has(998), true)
-  assert.equal(harness.viewer.frameCache.has(967), true)
-  // Stepping backward within the 31-frame runway should hit cache with zero extra requests.
-  await harness.viewer.setFrame(998)
+  assert.deepEqual(requests, [{ start: 4871, count: 128 }])
+  assert.equal(harness.viewer.frameCache.has(4998), true)
+  assert.equal(harness.viewer.frameCache.has(4871), true)
+  // Stepping backward within the 127-frame runway should hit cache with zero extra requests.
+  await harness.viewer.setFrame(4998)
   await flush()
   assert.equal(requests.length, 1)
-  assert.equal(harness.viewer.current.frame_index, 998)
+  assert.equal(harness.viewer.current.frame_index, 4998)
   assert.equal(cacheHelpers.isCompactAseFrame(harness.viewer.current), true)
   harness.unmount()
 })
@@ -623,9 +623,82 @@ test('scrubbing in on-demand mode requests a single frame first and defers neigh
   await flush()
   assert.deepEqual(requests, [
     { start: 47, count: 1 },
-    { start: 48, count: 32 },
-    { start: 15, count: 32 }
+    { start: 48, count: 52 },
+    { start: 0, count: 47 }
   ])
+  harness.unmount()
+})
+
+test('stepping through cached frames near the boundary keeps the in-flight forward prefetch alive', async () => {
+  const budget = new cacheHelpers.TrajectoryCacheBudget(200000, 200000)
+  const makeChunk = (start: number, count: number): AseFrameChunk => {
+    const positions = new Float32Array(count * 3)
+    const cells = new Float32Array(count * 9)
+    const tags = new Int32Array(count)
+    const energy = new Float32Array(count)
+    const fmax = new Float32Array(count)
+    for (let i = 0; i < count; i += 1) {
+      positions[i * 3] = start + i
+      cells[i * 9] = 1
+      cells[i * 9 + 4] = 1
+      cells[i * 9 + 8] = 1
+      tags[i] = start + i
+      energy[i] = start + i
+      fmax[i] = (start + i) / 2
+    }
+    return {
+      header: {
+        version: 1, dtype: 'float32-le', int_dtype: 'int32-le', start, count,
+        n_frames_total: 1000, n_atoms: 1, topology_stable: true,
+        symbols: ['H'], numbers: [1], pbc: [true, true, true], arrays: {}
+      },
+      buffer: new ArrayBuffer(0), dataStart: 0, positions, cells, tags, energy, fmax
+    }
+  }
+  const bigPreview: AsePreviewResponse = {
+    ...preview(),
+    n_frames: 1000,
+    initial_frame_index: 0,
+    topology_stable: false,
+    frame: frame(0)
+  }
+  const pendingNext = deferred<AseFrameChunk>()
+  const requests: Array<{ start: number, count: number, signal: AbortSignal }> = []
+  const harness = viewerHarness(budget, {
+    readStructureFrameChunk: async (_source: unknown, _path: string, start: number, count: number, _format: unknown, _force: boolean, options: { signal: AbortSignal }) => {
+      requests.push({ start, count, signal: options.signal })
+      if (start === 129) return pendingNext.promise
+      return makeChunk(start, count)
+    }
+  }, bigPreview)
+  harness.viewer.resetAseState()
+  await flush()
+  // Opening frame 0 prefetches [1..128] (128 frames forward).
+  assert.deepEqual(requests.map(({ start, count }) => ({ start, count })), [{ start: 1, count: 128 }])
+  // Step to frame 65: forward runway is 63 (< lowWatermark 64), triggering prefetch [129..256].
+  await harness.viewer.setFrame(65)
+  await flush()
+  assert.deepEqual(requests.map(({ start, count }) => ({ start, count })), [
+    { start: 1, count: 128 },
+    { start: 129, count: 128 }
+  ])
+  const prefetchSignal = requests[1].signal
+  // Stepping forward through cached frames 66..68 must NOT abort or duplicate the in-flight prefetch.
+  await harness.viewer.setFrame(66)
+  await harness.viewer.setFrame(67)
+  await harness.viewer.setFrame(68)
+  await flush()
+  assert.equal(prefetchSignal.aborted, false)
+  assert.equal(requests.length, 2)
+  // Once the prefetch resolves, frame 129 is already cached for zero-latency stepping.
+  pendingNext.resolve(makeChunk(129, 128))
+  await flush()
+  assert.equal(harness.viewer.frameCache.has(129), true)
+  assert.equal(harness.viewer.frameCache.has(256), true)
+  await harness.viewer.setFrame(129)
+  await flush()
+  assert.equal(harness.viewer.current.frame_index, 129)
+  assert.equal(requests.length, 2)
   harness.unmount()
 })
 

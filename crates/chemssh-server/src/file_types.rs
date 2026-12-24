@@ -5,7 +5,8 @@ use std::path::Path;
 pub const FLASHTRAJ_HEADER_MAGIC: &[u8; 8] = b"FTRAJ001";
 
 pub const IMAGE_EXTENSIONS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp", ".tif", ".tiff", ".ico",
+    ".png", ".apng", ".jpg", ".jpeg", ".jfif", ".gif", ".svg", ".webp", ".avif", ".bmp", ".tif",
+    ".tiff", ".ico",
 ];
 
 pub const TIFF_EXTENSIONS: &[&str] = &[".tif", ".tiff"];
@@ -13,8 +14,9 @@ pub const TIFF_EXTENSIONS: &[&str] = &[".tif", ".tiff"];
 pub const VASP_STRUCTURE_TOKENS: &[&str] = &["POSCAR", "CONTCAR", "XDATCAR", "OUTCAR"];
 
 pub const STRUCTURE_EXTENSIONS: &[&str] = &[
-    ".xyz", ".extxyz", ".traj", ".cif", ".pdb", ".xsd", ".vasp", ".arc", ".db", ".ftraj",
-    ".xsf", ".cube", ".cub", ".data", ".lammps", ".dump",
+    ".xyz", ".extxyz", ".traj", ".cif", ".pdb", ".mol", ".sdf", ".xsd", ".xtd", ".vasp", ".arc",
+    ".gen", ".db", ".ftraj", ".xsf", ".cube", ".cub", ".data", ".lammps", ".dump", ".gjf", ".com",
+    ".pwi",
 ];
 
 pub const STRUCTURE_FILENAMES: &[&str] = &["CHGCAR", "LOCPOT", "ELFCAR", "AECCAR0", "AECCAR1", "AECCAR2"];
@@ -28,7 +30,7 @@ pub const TEXT_EXTENSIONS: &[&str] = &[
 
 pub const TEXT_FILENAMES: &[&str] = &[
     "INCAR", "KPOINTS", "POSCAR", "CONTCAR", "POTCAR", "OSZICAR", "OUTCAR", "PROCAR",
-    "DOSCAR", "EIGENVAL", "XDATCAR", "WAVECAR", "CHG", "CHGCAR", "LOCPOT", "ELFCAR",
+    "DOSCAR", "EIGENVAL", "XDATCAR", "CHG", "CHGCAR", "LOCPOT", "ELFCAR",
     "Makefile", "README", "LICENSE", "Dockerfile",
 ];
 
@@ -98,6 +100,10 @@ pub fn is_flashtraj_dir(path: &Path) -> bool {
         return false;
     }
     let header = path.join("header.bin");
+    let chunks_idx = path.join("chunks.idx");
+    if !header.is_file() || !chunks_idx.is_file() {
+        return false;
+    }
     let Ok(mut f) = File::open(header) else {
         return false;
     };
@@ -138,10 +144,12 @@ pub fn is_text_name(name: &str) -> bool {
 pub fn image_content_type(name: &str) -> &'static str {
     match file_extension(name).as_str() {
         ".png" => "image/png",
-        ".jpg" | ".jpeg" => "image/jpeg",
+        ".apng" => "image/apng",
+        ".jpg" | ".jpeg" | ".jfif" => "image/jpeg",
         ".gif" => "image/gif",
         ".svg" => "image/svg+xml",
         ".webp" => "image/webp",
+        ".avif" => "image/avif",
         ".bmp" => "image/bmp",
         ".tif" | ".tiff" => "image/tiff",
         ".ico" => "image/x-icon",
@@ -171,14 +179,20 @@ pub fn detect_structure_kind(name: &str) -> Option<&'static str> {
         ".traj" => Some("ase-traj"),
         ".cif" => Some("cif"),
         ".pdb" => Some("pdb"),
+        ".mol" => Some("mol"),
+        ".sdf" => Some("sdf"),
         ".xsd" => Some("xsd"),
+        ".xtd" => Some("xtd"),
         ".vasp" => Some("vasp"),
         ".arc" => Some("dmol-arc"),
+        ".gen" => Some("gen"),
         ".db" => Some("ase-db"),
         ".ftraj" => Some("flashtraj"),
         ".xsf" => Some("xsf"),
         ".data" | ".lammps" => Some("lammps-data"),
         ".dump" => Some("lammps-dump"),
+        ".gjf" | ".com" => Some("gaussian-in"),
+        ".pwi" => Some("espresso-in"),
         _ => None,
     }
 }

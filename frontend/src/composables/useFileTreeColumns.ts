@@ -2,14 +2,19 @@ import { computed, onBeforeUnmount, ref, type Ref } from 'vue'
 
 export type ColumnResizeTarget = 'name-size' | 'size-time'
 
+export const FILE_TREE_WIDE_MIN_WIDTH = 440
+export const FILE_TREE_MEDIUM_MIN_WIDTH = 280
+
 const DEFAULT_SIZE_COLUMN_WIDTH = 88
 const DEFAULT_TIME_COLUMN_WIDTH = 152
 const MIN_NAME_COLUMN_WIDTH = 160
+const MIN_NAME_COLUMN_WIDTH_MEDIUM = 120
 const MIN_SIZE_COLUMN_WIDTH = 64
 const MAX_SIZE_COLUMN_WIDTH = 168
 const MIN_TIME_COLUMN_WIDTH = 112
 const MAX_TIME_COLUMN_WIDTH = 260
 const FILE_ICON_COLUMN_WIDTH = 34
+const FILE_ICON_COLUMN_WIDTH_MEDIUM = 30
 const FILE_COLUMN_RESIZER_WIDTH = 10
 
 function clamp(value: number, min: number, max: number) {
@@ -36,11 +41,15 @@ export function useFileTreeColumns(treeRef: Ref<HTMLElement | null>) {
   function maxSizeColumnWidth() {
     const width = treeRef.value?.getBoundingClientRect().width ?? 0
     if (width <= 0) return MAX_SIZE_COLUMN_WIDTH
-    const reserved =
-      FILE_ICON_COLUMN_WIDTH +
-      FILE_COLUMN_RESIZER_WIDTH * 2 +
-      MIN_NAME_COLUMN_WIDTH +
-      timeColumnWidth.value
+    const isTimeColumnVisible = width >= FILE_TREE_WIDE_MIN_WIDTH
+    const reserved = isTimeColumnVisible
+      ? FILE_ICON_COLUMN_WIDTH +
+        FILE_COLUMN_RESIZER_WIDTH * 2 +
+        MIN_NAME_COLUMN_WIDTH +
+        timeColumnWidth.value
+      : FILE_ICON_COLUMN_WIDTH_MEDIUM +
+        FILE_COLUMN_RESIZER_WIDTH +
+        MIN_NAME_COLUMN_WIDTH_MEDIUM
     return Math.min(MAX_SIZE_COLUMN_WIDTH, Math.max(MIN_SIZE_COLUMN_WIDTH, width - reserved))
   }
 

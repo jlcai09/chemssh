@@ -12,20 +12,21 @@ use base64::Engine;
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use strucio_core::CancelToken;
 use strucio_wire::{
     encode_cws_chunk_header, encode_cws_done, encode_cws_error, encode_cws_header, PositionCodec,
 };
 
 use crate::error::{AppError, AppResult};
 use crate::services::structure_service::{
-    encode_cwb1_chunk, evaluate_dynamic_display, frequencies_json, metrics, open_reader, preview,
-    query_fragments, read_frame_chunk, read_single_frame, volume_binary, AseDynamicDisplayRequest,
-    AseFragmentRequest,
+    encode_cwb1_chunk, evaluate_dynamic_display, frame_chunk_count, frequencies_json, metrics,
+    open_reader, preview, query_fragments, read_frame_chunk, read_single_frame,
+    stream_binary_chunk_count, volume_binary, AseDynamicDisplayRequest, AseFragmentRequest,
 };
 use crate::state::AppState;
 
-pub const CWB1_MEDIA_TYPE: &str = "application/x-chemssh-structure-batch";
-pub const CWS1_MEDIA_TYPE: &str = "application/x-chemssh-structure-stream";
+pub const CWB1_MEDIA_TYPE: &str = "application/vnd.chemssh.structure+bin";
+pub const CWS1_MEDIA_TYPE: &str = "application/vnd.chemssh.structure+stream";
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -70,7 +71,7 @@ struct MetricsQuery {
 }
 
 fn default_max_points() -> usize {
-    2000
+    512
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,19 +135,54 @@ fn resolve_codec(raw: Option<&str>) -> PositionCodec {
 }
 
 fn accepts_brotli(headers: &HeaderMap) -> bool {
-    headers
-        .get(axum::http::header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').any(|p| p.trim().starts_with("br")))
-        .unwrap_or(false)
+    let mut br_q: Option<f32> = None;
+    let mut star_q: Option<f32> = None;
+    for header_val in headers.get_all(axum::http::header::ACCEPT_ENCODING) {
+        let Ok(s) = header_val.to_str() else { continue };
+        for part in s.split(',') {
+            let mut segs = part.split(';');
+            let Some(name) = segs.next().map(|v| v.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            let mut q = 1.0_f32;
+            for p in segs {
+                if let Some((k, v)) = p.trim().split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("q") {
+                        q = v.trim().parse::<f32>().ok().unwrap_or(0.0).clamp(0.0, 1.0);
+                        break;
+                    }
+                }
+            }
+            if name == "br" {
+                br_q = Some(q);
+            } else if name == "*" {
+                star_q = Some(q);
+            }
+        }
+    }
+    br_q.or(star_q).unwrap_or(0.0) > 0.0
+}
+
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+fn flat_error_json(code: &str, message: &str) -> String {
+    json!({ "code": code, "message": message }).to_string()
 }
 
 async fn get_frequencies(
     State(state): State<Arc<AppState>>,
     Query(q): Query<PathForceQuery>,
 ) -> AppResult<Response> {
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
     let val = tokio::task::spawn_blocking(move || {
-        frequencies_json(&state.security, &state.settings, &q.path, q.force, None)
+        frequencies_json(&state.security, &state.settings, &q.path, q.force, Some(&cancel))
     })
     .await
     .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
@@ -164,8 +200,10 @@ async fn get_volume(
     State(state): State<Arc<AppState>>,
     Query(q): Query<PathForceQuery>,
 ) -> AppResult<Response> {
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
     let data = tokio::task::spawn_blocking(move || {
-        volume_binary(&state.security, &state.settings, &q.path, q.force, None)
+        volume_binary(&state.security, &state.settings, &q.path, q.force, Some(&cancel))
     })
     .await
     .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
@@ -183,6 +221,8 @@ async fn ase_preview(
     State(state): State<Arc<AppState>>,
     Query(q): Query<PreviewQuery>,
 ) -> AppResult<Json<Value>> {
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
     let resp = tokio::task::spawn_blocking(move || {
         preview(
             &state.security,
@@ -190,7 +230,7 @@ async fn ase_preview(
             &q.path,
             q.format.as_deref(),
             q.force,
-            None,
+            Some(&cancel),
         )
     })
     .await
@@ -202,6 +242,8 @@ async fn ase_metrics(
     State(state): State<Arc<AppState>>,
     Query(q): Query<MetricsQuery>,
 ) -> AppResult<Json<Value>> {
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
     let resp = tokio::task::spawn_blocking(move || {
         metrics(
             &state.security,
@@ -210,7 +252,7 @@ async fn ase_metrics(
             q.format.as_deref(),
             q.force,
             q.max_points,
-            None,
+            Some(&cancel),
         )
     })
     .await
@@ -222,6 +264,8 @@ async fn ase_frame(
     State(state): State<Arc<AppState>>,
     Query(q): Query<FrameQuery>,
 ) -> AppResult<Json<Value>> {
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
     let resp = tokio::task::spawn_blocking(move || {
         read_single_frame(
             &state.security,
@@ -230,7 +274,7 @@ async fn ase_frame(
             q.frame_index,
             q.format.as_deref(),
             q.force,
-            None,
+            Some(&cancel),
         )
     })
     .await
@@ -242,6 +286,8 @@ async fn ase_frames(
     State(state): State<Arc<AppState>>,
     Query(q): Query<FramesQuery>,
 ) -> AppResult<Json<Value>> {
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
     let resp = tokio::task::spawn_blocking(move || {
         read_frame_chunk(
             &state.security,
@@ -252,7 +298,7 @@ async fn ase_frames(
             q.stride,
             q.format.as_deref(),
             q.force,
-            None,
+            Some(&cancel),
         )
     })
     .await
@@ -266,9 +312,10 @@ async fn ase_frames_bin(
 ) -> AppResult<Response> {
     let codec = resolve_codec(q.codec.as_deref());
     let stride = q.stride.max(1);
-    let count = q
-        .count
-        .clamp(1, state.settings.viewer.ase.stream_chunk_frames);
+    let requested_count = q.count;
+    let max_atoms = state.settings.viewer.ase.max_atoms;
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
     let bytes = tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
         let (path, reader, _) = open_reader(
             &state.security,
@@ -276,9 +323,24 @@ async fn ase_frames_bin(
             &q.path,
             q.format.as_deref(),
             q.force,
-            None,
+            Some(&cancel),
         )?;
-        let (encoded, _) = encode_cwb1_chunk(&reader, &path, q.start, count, stride, codec, None)?;
+        let n_atoms = if reader.len() > 0 {
+            Some(reader.read_frame(q.start.min(reader.len() - 1))?.n_atoms())
+        } else {
+            None
+        };
+        let count = frame_chunk_count(&state.settings, n_atoms, requested_count, false)?;
+        let (encoded, _) = encode_cwb1_chunk(
+            &reader,
+            &path,
+            q.start,
+            count,
+            stride,
+            codec,
+            max_atoms,
+            Some(&cancel),
+        )?;
         Ok(encoded)
     })
     .await
@@ -295,25 +357,41 @@ async fn ase_frames_stream(
     State(state): State<Arc<AppState>>,
     Query(q): Query<FramesStreamQuery>,
 ) -> AppResult<Response> {
-    let chunk_size = q
+    let requested_chunk = q
         .chunk_frames
         .unwrap_or(state.settings.viewer.ase.binary_chunk_frames)
         .clamp(1, state.settings.viewer.ase.stream_chunk_frames);
     let stride = q.stride.max(1);
     let codec = resolve_codec(q.codec.as_deref());
+    let max_atoms = state.settings.viewer.ase.max_atoms;
+    let debug_timings = state.settings.server.debug;
+    let cancel = CancelToken::new();
+    let worker_cancel = cancel.clone();
+    let open_cancel = cancel.clone();
+    let t_open_0 = std::time::Instant::now();
+    let open_state = state.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        open_reader(
-            &state.security,
-            &state.settings,
+        let (path, reader, _) = open_reader(
+            &open_state.security,
+            &open_state.settings,
             &q.path,
             q.format.as_deref(),
             q.force,
-            None,
-        )
+            Some(&open_cancel),
+        )?;
+        let n_atoms = if reader.len() > 0 {
+            Some(reader.read_frame(q.start.min(reader.len() - 1))?.n_atoms())
+        } else {
+            None
+        };
+        let chunk_size =
+            frame_chunk_count(&open_state.settings, n_atoms, requested_chunk, false)?;
+        Ok::<_, AppError>((path, reader, chunk_size))
     })
     .await
     .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
-    let (path, reader, _) = opened;
+    let t_scan_ms = t_open_0.elapsed().as_secs_f64() * 1000.0;
+    let (path, reader, chunk_size) = opened;
     let total = reader.len();
     let start_idx = q.start;
     let end_idx = match q.count {
@@ -323,37 +401,102 @@ async fn ase_frames_stream(
 
     let (tx, rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(4);
     tokio::task::spawn_blocking(move || {
+        if debug_timings {
+            let emit_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let ready = format!(
+                "event: ready\ndata: {}\n\n",
+                json!({
+                    "t_resolve_ms": 0.0,
+                    "t_scan_ms": t_scan_ms,
+                    "total_frames": total,
+                    "chunk_size": chunk_size,
+                    "server_emit_ms": emit_ms,
+                })
+            );
+            if tx.blocking_send(axum::body::Bytes::from(ready)).is_err() {
+                return;
+            }
+        }
         let mut cur = start_idx;
-        let mut total_sent = 0usize;
+        let mut sent_any = 0usize;
         while cur < end_idx {
-            if tx.is_closed() {
+            if tx.is_closed() || worker_cancel.is_cancelled() {
                 return;
             }
             let remaining_steps = (end_idx - cur).div_ceil(stride);
             let take = remaining_steps.min(chunk_size);
-            match encode_cwb1_chunk(&reader, &path, cur, take, stride, codec, None) {
+            let t_pack_0 = std::time::Instant::now();
+            match encode_cwb1_chunk(
+                &reader,
+                &path,
+                cur,
+                take,
+                stride,
+                codec,
+                max_atoms,
+                Some(&worker_cancel),
+            ) {
                 Ok((bin, sent)) => {
+                    let t_pack_ms = t_pack_0.elapsed().as_secs_f64() * 1000.0;
+                    let t_b64_0 = std::time::Instant::now();
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+                    let t_b64_ms = t_b64_0.elapsed().as_secs_f64() * 1000.0;
+                    if debug_timings {
+                        let emit_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64() * 1000.0)
+                            .unwrap_or(0.0);
+                        let meta = format!(
+                            "event: meta\ndata: {}\n\n",
+                            json!({
+                                "start": cur,
+                                "count": sent,
+                                "t_pack_ms": t_pack_ms,
+                                "t_b64_ms": t_b64_ms,
+                                "server_emit_ms": emit_ms,
+                                "size_b64": b64.len(),
+                                "profile": {},
+                            })
+                        );
+                        if tx.blocking_send(axum::body::Bytes::from(meta)).is_err() {
+                            return;
+                        }
+                    }
                     let evt = format!("event: chunk\ndata: {b64}\n\n");
                     if tx.blocking_send(axum::body::Bytes::from(evt)).is_err() {
                         return;
                     }
-                    total_sent += sent;
+                    sent_any += sent;
                     cur = cur.saturating_add(sent.saturating_mul(stride));
                 }
                 Err(err) => {
-                    let evt = format!("event: error\ndata: {}\n\n", err.to_payload());
-                    let _ = tx.blocking_send(axum::body::Bytes::from(evt));
+                    if !worker_cancel.is_cancelled() && !tx.is_closed() {
+                        let evt = format!(
+                            "event: error\ndata: {}\n\n",
+                            flat_error_json(&err.code, &err.message)
+                        );
+                        let _ = tx.blocking_send(axum::body::Bytes::from(evt));
+                    }
                     return;
                 }
             }
         }
-        let evt = format!("event: done\ndata: {}\n\n", json!({ "n_frames": total_sent }));
+        let reported_frames = if q.count.is_none() { total } else { sent_any };
+        let evt = format!(
+            "event: done\ndata: {}\n\n",
+            json!({ "n_frames": reported_frames })
+        );
         let _ = tx.blocking_send(axum::body::Bytes::from(evt));
     });
 
-    let sse = stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|bytes| (Ok::<_, std::convert::Infallible>(bytes), rx))
+    let guard = CancelOnDrop(cancel);
+    let sse = stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        rx.recv()
+            .await
+            .map(|bytes| (Ok::<_, std::convert::Infallible>(bytes), (rx, guard)))
     });
 
     let mut resp = Response::new(Body::from_stream(sse));
@@ -363,6 +506,19 @@ async fn ase_frames_stream(
     );
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    let codec_name = match codec {
+        PositionCodec::Raw => "raw",
+        PositionCodec::QDelta16 => "qdelta16",
+    };
+    resp.headers_mut().insert(
+        "x-chemssh-stream-codec",
+        HeaderValue::from_static(codec_name),
+    );
+    if let Ok(val) = HeaderValue::from_str(&stride.to_string()) {
+        resp.headers_mut().insert("x-chemssh-stream-stride", val);
+    }
     Ok(resp)
 }
 
@@ -411,24 +567,38 @@ async fn ase_frames_bin_stream(
     headers: HeaderMap,
     Query(q): Query<FramesStreamQuery>,
 ) -> AppResult<Response> {
-    let chunk_size = q
+    let requested_chunk = q
         .chunk_frames
         .unwrap_or(256)
         .clamp(1, state.settings.viewer.ase.stream_chunk_frames);
     let stride = q.stride.max(1);
     let codec = resolve_codec(q.codec.as_deref());
-    let use_brotli = state.settings.compression.brotli.enabled && accepts_brotli(&headers);
+    let is_qdelta = matches!(codec, PositionCodec::QDelta16);
+    let use_brotli =
+        is_qdelta && state.settings.compression.brotli.enabled && accepts_brotli(&headers);
     let brotli_level = state.settings.compression.brotli.level.clamp(1, 11);
+    let max_atoms = state.settings.viewer.ase.max_atoms;
+    let cancel = CancelToken::new();
+    let worker_cancel = cancel.clone();
+    let open_cancel = cancel.clone();
 
-    let (path, reader, _) = tokio::task::spawn_blocking(move || {
-        open_reader(
+    let (path, reader, chunk_size) = tokio::task::spawn_blocking(move || {
+        let (path, reader, _) = open_reader(
             &state.security,
             &state.settings,
             &q.path,
             q.format.as_deref(),
             q.force,
-            None,
-        )
+            Some(&open_cancel),
+        )?;
+        let n_atoms = if reader.len() > 0 {
+            Some(reader.read_frame(q.start.min(reader.len() - 1))?.n_atoms())
+        } else {
+            None
+        };
+        let chunk_size =
+            stream_binary_chunk_count(&state.settings, n_atoms, requested_chunk)?;
+        Ok::<_, AppError>((path, reader, chunk_size))
     })
     .await
     .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
@@ -521,9 +691,21 @@ async fn ase_frames_bin_stream(
         let mut cur = start_idx;
         let mut total_sent = 0usize;
         while cur < end_idx {
+            if worker_cancel.is_cancelled() {
+                return;
+            }
             let remaining_steps = (end_idx - cur).div_ceil(stride);
             let take = remaining_steps.min(chunk_size);
-            match encode_cwb1_chunk(&reader, &path, cur, take, stride, codec, None) {
+            match encode_cwb1_chunk(
+                &reader,
+                &path,
+                cur,
+                take,
+                stride,
+                codec,
+                max_atoms,
+                Some(&worker_cancel),
+            ) {
                 Ok((chunk, sent)) => {
                     match encode_cws_chunk_header(chunk.len()) {
                         Ok(hdr) => {
@@ -561,30 +743,42 @@ async fn ase_frames_bin_stream(
             }
         }
 
-        if let Ok(done_rec) = encode_cws_done(total_sent) {
+        let reported_frames = if q.count.is_none() {
+            total
+        } else {
+            total_sent
+        };
+        if let Ok(done_rec) = encode_cws_done(reported_frames) {
             let _ = emit_raw(&done_rec, &mut br_writer, &tx, true);
         }
         // Dropping CompressorWriter writes the brotli finish trailer.
         drop(br_writer);
     });
 
-    let body_stream = stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|bytes| (Ok::<_, std::convert::Infallible>(bytes), rx))
+    let guard = CancelOnDrop(cancel);
+    let body_stream = stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        rx.recv()
+            .await
+            .map(|bytes| (Ok::<_, std::convert::Infallible>(bytes), (rx, guard)))
     });
     let mut resp = Response::new(Body::from_stream(body_stream));
+    if is_qdelta {
+        resp.headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
     if use_brotli {
         resp.headers_mut()
             .insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
-        resp.headers_mut()
-            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
     }
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(CWS1_MEDIA_TYPE));
     resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
     let codec_name = match codec {
         PositionCodec::Raw => "raw",
-        PositionCodec::QDelta16 => "qdelta16-split-v1",
+        PositionCodec::QDelta16 => "qdelta16",
     };
     resp.headers_mut().insert(
         "x-chemssh-stream-codec",
@@ -600,8 +794,10 @@ async fn ase_fragments(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AseFragmentRequest>,
 ) -> AppResult<Json<Value>> {
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
     let resp = tokio::task::spawn_blocking(move || {
-        query_fragments(&state.security, &state.settings, &req, None)
+        query_fragments(&state.security, &state.settings, &req, Some(&cancel))
     })
     .await
     .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
@@ -612,8 +808,10 @@ async fn ase_dynamic_display(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AseDynamicDisplayRequest>,
 ) -> AppResult<Json<Value>> {
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
     let resp = tokio::task::spawn_blocking(move || {
-        evaluate_dynamic_display(&state.security, &state.settings, &req, None)
+        evaluate_dynamic_display(&state.security, &state.settings, &req, Some(&cancel))
     })
     .await
     .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;

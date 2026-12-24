@@ -72,6 +72,17 @@
         <el-tooltip v-if="displayPath && showSendToCanvas" :content="t('canvas.sendToCanvas')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
           <el-button :icon="Grid" circle size="small" @click="$emit('send-to-canvas', displayPath)" />
         </el-tooltip>
+        <el-tooltip v-if="canEditText" :content="wordWrapEnabled ? t('preview.wordWrapDisable') : t('preview.wordWrapEnable')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+          <el-button
+            :icon="WordWrapIcon"
+            circle
+            size="small"
+            :type="wordWrapEnabled ? 'primary' : 'default'"
+            :plain="wordWrapEnabled"
+            :aria-pressed="wordWrapEnabled"
+            @click="toggleWordWrap"
+          />
+        </el-tooltip>
         <el-tooltip v-if="canEditText" :content="t('toolbar.refresh')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
           <el-button :icon="Refresh" circle size="small" @click="requestReload" />
         </el-tooltip>
@@ -151,11 +162,12 @@
         :class="[shouldTeleportToPopout ? 'preview-popout-pane' : 'preview-pane', 'text-editor-wrap']"
         @dblclick="handleTextWrapDblClick"
       >
-        <MonacoTextEditor
+        <CodeMirrorTextEditor
           v-model="draft"
           class="text-editor"
           :path="file?.path"
           :readonly="!editingEnabled"
+          :word-wrap="wordWrapEnabled"
           @save="handleSaveClick"
         />
         <div
@@ -209,6 +221,17 @@
             <el-button v-if="externalChanged" :icon="Refresh" size="small" :disabled="loading" @click="requestReload">
               {{ t('preview.updated') }} · {{ t('preview.reload') }}
             </el-button>
+            <el-tooltip v-if="canEditText" :content="wordWrapEnabled ? t('preview.wordWrapDisable') : t('preview.wordWrapEnable')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+              <el-button
+                :icon="WordWrapIcon"
+                circle
+                size="small"
+                :type="wordWrapEnabled ? 'primary' : 'default'"
+                :plain="wordWrapEnabled"
+                :aria-pressed="wordWrapEnabled"
+                @click="toggleWordWrap"
+              />
+            </el-tooltip>
             <el-tooltip v-if="canEditText" :content="t('toolbar.refresh')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
               <el-button :icon="Refresh" circle size="small" @click="requestReload" />
             </el-tooltip>
@@ -339,8 +362,8 @@ import type { PreviewAutoOpenSettings, PreviewAutoOpenTerminalOption } from '../
 import PreviewAutoOpenSettingsPopover from './PreviewAutoOpenSettingsPopover.vue'
 import ScientificPreview from './canvas/ScientificPreview.vue'
 import type { ScientificPreviewKind } from '../api/fileTypes'
-// Monaco 体积巨大，异步加载以确保其主包与 CSS 不进入首屏，仅在实际打开文本文件预览时才拉取。
-const MonacoTextEditor = defineAsyncComponent(() => import('./MonacoTextEditor.vue'))
+// 文本编辑器异步加载，确保 CodeMirror 及其语言包不进入首屏，仅在实际打开文本文件预览时拉取。
+const CodeMirrorTextEditor = defineAsyncComponent(() => import('./CodeMirrorTextEditor.vue'))
 
 type PreviewMode = 'structure' | 'text' | 'image' | 'frequencies' | 'volume'
 type SaveState = 'readonly' | 'saved' | 'unsaved'
@@ -408,6 +431,40 @@ const SaveIcon = defineComponent({
       ])
   }
 })
+
+const WordWrapIcon = defineComponent({
+  name: 'WordWrapIcon',
+  setup() {
+    return () =>
+      h('svg', { viewBox: '0 0 24 24', xmlns: 'http://www.w3.org/2000/svg', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, [
+        h('line', { x1: '3', y1: '6', x2: '21', y2: '6' }),
+        h('path', { d: 'M3 12h15a3 3 0 1 1 0 6h-4' }),
+        h('polyline', { points: '16 15 13 18 16 21' }),
+        h('line', { x1: '3', y1: '18', x2: '9', y2: '18' })
+      ])
+  }
+})
+
+const WORD_WRAP_STORAGE_KEY = 'chemssh.preview.wordWrap'
+function readInitialWordWrap(): boolean {
+  try {
+    const raw = window.localStorage.getItem(WORD_WRAP_STORAGE_KEY)
+    if (raw === '0' || raw === 'false') return false
+  } catch {
+    // ignore storage errors
+  }
+  return true
+}
+
+const wordWrapEnabled = ref(readInitialWordWrap())
+function toggleWordWrap() {
+  wordWrapEnabled.value = !wordWrapEnabled.value
+  try {
+    window.localStorage.setItem(WORD_WRAP_STORAGE_KEY, wordWrapEnabled.value ? '1' : '0')
+  } catch {
+    // ignore storage errors
+  }
+}
 
 const draft = ref('')
 const editingEnabled = ref(false)

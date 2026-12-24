@@ -66,7 +66,7 @@ export default defineConfig(({ command }) => ({
     modulePreload: {
       polyfill: true,
       resolveDependencies(_filename, deps) {
-        return deps.filter(dep => !/monaco|three|xterm|\.worker/i.test(dep))
+        return deps.filter(dep => !/codemirror|three|xterm|\.worker/i.test(dep))
       }
     },
 
@@ -87,8 +87,7 @@ export default defineConfig(({ command }) => ({
       'element-plus',
       '@element-plus/icons-vue',
       '@vueuse/core'
-    ],
-    exclude: ['monaco-editor']
+    ]
   },
 
   // 构建期用 esbuild 压缩（比 terser 快一个数量级），并在产物中移除 console/debugger。

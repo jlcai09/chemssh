@@ -13,7 +13,9 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderName, HeaderValue, Method};
 use axum::middleware as axum_mw;
-use axum::Router;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::json;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -56,6 +58,8 @@ pub fn build_app(settings: Settings, effective_port: u16) -> (Router, Arc<AppSta
                 AUTHORIZATION,
                 CONTENT_TYPE,
                 HeaderName::from_static("x-chemssh-token"),
+                HeaderName::from_static("x-chemssh-client-id"),
+                HeaderName::from_static("x-chemssh-cache-scope"),
             ])
     };
 
@@ -95,6 +99,16 @@ pub fn build_app(settings: Settings, effective_port: u16) -> (Router, Arc<AppSta
         let index = dist_dir.join("index.html");
         let serve = ServeDir::new(dist_dir).not_found_service(ServeFile::new(index));
         router = router.fallback_service(serve);
+    } else {
+        router = router.route(
+            "/",
+            get(|| async {
+                Json(json!({
+                    "name": "chemssh",
+                    "message": "Backend is running. Build the frontend to serve the web UI.",
+                }))
+            }),
+        );
     }
 
     (router, state)

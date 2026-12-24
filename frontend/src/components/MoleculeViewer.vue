@@ -573,6 +573,9 @@ let skeletonPreloadComplete = false
 let finishActiveStream: (() => void) | null = null
 let foregroundRequest: AbortController | null = null
 let backgroundRequest: AbortController | null = null
+let backgroundTargets: Array<{ start: number; count: number }> = []
+let backgroundPreview: AsePreviewResponse | null = null
+let backgroundGeneration = -1
 let metricsRequest: AbortController | null = null
 let exportRequest: AbortController | null = null
 let fragmentRequest: AbortController | null = null
@@ -584,7 +587,7 @@ let generation = 0
 let disposed = false
 
 const frameCache = trajectoryCacheBudget.registerViewer(updateCachedFrameCount)
-const chunkSize = 32
+const chunkSize = 128
 const binaryStreamChunkSize = 256
 const frameLoadingDelayMs = 120
 const warmDebounceMs = 140
@@ -1816,7 +1819,7 @@ function hasUsableCell(cell: Float32Array | number[][] | undefined) {
 function effectiveChunkSize(preview: AsePreviewResponse | null | undefined = props.asePreview) {
   const preferred = preview?.preferred_chunk_frames
   if (preferred && Number.isFinite(preferred) && preferred > 0) {
-    return Math.max(1, Math.min(64, Math.floor(preferred)))
+    return Math.max(1, Math.min(128, Math.floor(preferred)))
   }
   return chunkSize
 }
@@ -1844,7 +1847,6 @@ async function setFrame(index: number, options: { preferSingleFrame?: boolean } 
   if (!preview || !props.active || disposed) return
   foregroundRequest?.abort()
   foregroundRequest = null
-  cancelBackgroundRequest()
   clearWarmDebounceTimer()
   const target = clampFrameIndex(index)
   requestedFrameIndex.value = target
@@ -1876,6 +1878,7 @@ async function setFrame(index: number, options: { preferSingleFrame?: boolean } 
     return
   }
 
+  cancelBackgroundRequest()
   const controller = new AbortController()
   foregroundRequest = controller
   const context: FrameReadContext = { preview, generation: readGeneration, signal: controller.signal }
@@ -2161,6 +2164,19 @@ function closeActiveEventSource() {
 function cancelBackgroundRequest() {
   backgroundRequest?.abort()
   backgroundRequest = null
+  backgroundTargets = []
+  backgroundPreview = null
+  backgroundGeneration = -1
+}
+
+function backgroundCoversTargets(
+  preview: AsePreviewResponse,
+  targets: Array<{ start: number; count: number }>
+): boolean {
+  if (!backgroundRequest || backgroundPreview !== preview || backgroundGeneration !== generation) return false
+  return targets.every(target =>
+    backgroundTargets.some(active => active.start === target.start && active.count >= target.count)
+  )
 }
 
 function assertReadActive(context: FrameReadContext) {
@@ -2293,11 +2309,15 @@ function computeWarmTargets(index: number, nFrames: number, nextIndex: number): 
 function warmFramesAround(index: number, nextIndex = index + 1) {
   const preview = props.asePreview
   if (disposed || !props.active || !preview?.is_trajectory || trajectoryStore) return
-  cancelBackgroundRequest()
   const targets = computeWarmTargets(index, preview.n_frames, nextIndex)
   if (targets.length === 0) return
+  if (backgroundCoversTargets(preview, targets)) return
+  cancelBackgroundRequest()
   const controller = new AbortController()
   backgroundRequest = controller
+  backgroundTargets = targets
+  backgroundPreview = preview
+  backgroundGeneration = generation
   const context: FrameReadContext = { preview, generation, signal: controller.signal }
   // Bounded bidirectional neighbor prefetch (at most one forward + one backward chunk), never scanning the trajectory.
   void (async () => {
@@ -2311,7 +2331,12 @@ function warmFramesAround(index: number, nextIndex = index + 1) {
     } catch {
       // Cancelled or transient background prefetch failure; foreground reads will retry on demand.
     } finally {
-      if (backgroundRequest === controller) backgroundRequest = null
+      if (backgroundRequest === controller) {
+        backgroundRequest = null
+        backgroundTargets = []
+        backgroundPreview = null
+        backgroundGeneration = -1
+      }
     }
   })()
 }

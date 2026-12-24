@@ -47,16 +47,16 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> AppResult<Json<Value>> {
     let sched_kind = state.settings.scheduler.kind.clone();
-    let (kind, jobs) =
+    let result =
         tokio::task::spawn_blocking(move || list_queue(&sched_kind, !q.current_user_only))
             .await
             .map_err(|e| crate::error::AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
     Ok(Json(json!({
-        "scheduler": kind.as_str(),
-        "available": kind.as_str() != "none",
-        "message": "",
-        "items": jobs,
-        "total": jobs.len(),
+        "scheduler": result.scheduler,
+        "available": result.available,
+        "message": result.message,
+        "items": result.items,
+        "total": result.items.len(),
     })))
 }
 
@@ -82,16 +82,16 @@ async fn cancel(
 ) -> AppResult<Json<Value>> {
     let sched_kind = state.settings.scheduler.kind.clone();
     let job_id = req.job_id.clone();
-    let output = tokio::task::spawn_blocking(move || job_action(&sched_kind, &job_id, "cancel"))
+    let result = tokio::task::spawn_blocking(move || job_action(&sched_kind, &job_id, "cancel"))
         .await
         .map_err(|e| crate::error::AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
     Ok(Json(json!({
         "success": true,
-        "scheduler": state.settings.scheduler.kind,
+        "scheduler": result.scheduler,
         "job_id": req.job_id,
         "action": "cancel",
-        "command": "",
-        "message": output,
+        "command": result.command,
+        "message": result.message,
     })))
 }
 
@@ -102,14 +102,16 @@ async fn action(
     let sched_kind = state.settings.scheduler.kind.clone();
     let job_id = req.job_id.clone();
     let act = req.action.clone();
-    let output = tokio::task::spawn_blocking(move || job_action(&sched_kind, &job_id, &act))
+    let result = tokio::task::spawn_blocking(move || job_action(&sched_kind, &job_id, &act))
         .await
         .map_err(|e| crate::error::AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
     Ok(Json(json!({
         "success": true,
+        "scheduler": result.scheduler,
         "job_id": req.job_id,
         "action": req.action,
-        "message": output,
+        "command": result.command,
+        "message": result.message,
     })))
 }
 

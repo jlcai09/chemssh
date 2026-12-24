@@ -1,18 +1,19 @@
 use std::io::Write;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::body::{to_bytes, Body};
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{
     self, ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
     ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_ENCODING, CONTENT_LENGTH,
-    CONTENT_TYPE, COOKIE, SET_COOKIE, VARY,
+    CONTENT_TYPE, COOKIE, SET_COOKIE, VARY, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
 use tokio::sync::Notify;
 
 use crate::error::AppError;
@@ -88,7 +89,9 @@ fn append_cors_headers(resp: &mut Response, origin: Option<&str>, allowed_origin
                 .insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
             resp.headers_mut().insert(
                 ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("Authorization, Content-Type, X-ChemSSH-Token"),
+                HeaderValue::from_static(
+                    "Authorization, Content-Type, X-ChemSSH-Token, X-ChemSSH-Client-Id, X-ChemSSH-Cache-Scope",
+                ),
             );
             resp.headers_mut().insert(
                 ACCESS_CONTROL_ALLOW_METHODS,
@@ -150,7 +153,10 @@ pub async fn token_auth_middleware(
 
     match presented {
         Some(tok) if constant_time_eq(tok.as_bytes(), expected) => {
-            let need_cookie = query_token.is_some() && cookie_token.as_deref() != Some(tok);
+            // Set session cookie when authenticated via any non-cookie source (header or query)
+            // so subsequent browser/asset/WebSocket requests don't need to re-send credentials.
+            let from_non_cookie = bearer.is_some() || x_token.is_some() || query_token.is_some();
+            let need_cookie = from_non_cookie && cookie_token.as_deref() != Some(tok);
             let secure = is_https_request(&req);
             let mut resp = next.run(req).await;
             if need_cookie {
@@ -166,8 +172,17 @@ pub async fn token_auth_middleware(
             resp
         }
         _ => {
-            let mut resp = AppError::new("UNAUTHORIZED", "Invalid or missing token", StatusCode::UNAUTHORIZED)
-                .into_response();
+            // Note: axum middleware runs before WebSocket upgrade handshakes, so WS clients
+            // receive HTTP 401 here. Closing with WS code 1008 requires handling inside the
+            // terminal WebSocket handler itself (`api/terminal.rs`).
+            let mut resp = AppError::new(
+                "AUTH_REQUIRED",
+                "Invalid or missing token",
+                StatusCode::UNAUTHORIZED,
+            )
+            .into_response();
+            resp.headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             append_cors_headers(&mut resp, origin.as_deref(), &state.settings.server.cors_origins);
             resp
         }
@@ -178,7 +193,19 @@ pub async fn token_auth_middleware(
 pub struct IdleShutdownManager {
     timeout_secs: u64,
     last_activity_ms: AtomicI64,
+    active_requests: AtomicUsize,
     shutdown_notify: Notify,
+}
+
+pub struct ActiveRequestGuard {
+    manager: Arc<IdleShutdownManager>,
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.manager.active_requests.fetch_sub(1, Ordering::AcqRel);
+        self.manager.touch();
+    }
 }
 
 impl IdleShutdownManager {
@@ -186,12 +213,25 @@ impl IdleShutdownManager {
         Self {
             timeout_secs,
             last_activity_ms: AtomicI64::new(unix_ms_now()),
+            active_requests: AtomicUsize::new(0),
             shutdown_notify: Notify::new(),
         }
     }
 
     pub fn touch(&self) {
         self.last_activity_ms.store(unix_ms_now(), Ordering::Relaxed);
+    }
+
+    pub fn begin_request(self: &Arc<Self>) -> ActiveRequestGuard {
+        self.active_requests.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+        ActiveRequestGuard {
+            manager: Arc::clone(self),
+        }
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.active_requests.load(Ordering::Acquire)
     }
 
     pub fn timeout_secs(&self) -> u64 {
@@ -209,6 +249,9 @@ impl IdleShutdownManager {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {
+                    if self.active_requests.load(Ordering::Acquire) > 0 {
+                        continue;
+                    }
                     let idle = unix_ms_now() - self.last_activity_ms.load(Ordering::Relaxed);
                     if idle >= timeout_ms {
                         tracing::info!("Idle shutdown threshold ({}s) reached; shutting down", self.timeout_secs);
@@ -226,9 +269,11 @@ pub async fn idle_shutdown_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if !is_health_exempt(req.method(), req.uri().path()) {
-        state.idle_shutdown.touch();
-    }
+    let _guard = if !is_health_exempt(req.method(), req.uri().path()) {
+        Some(state.idle_shutdown.begin_request())
+    } else {
+        None
+    };
     next.run(req).await
 }
 
@@ -260,30 +305,56 @@ pub async fn structure_concurrency_middleware(
     next.run(req).await
 }
 
+const MAX_BROTLI_BYTES: usize = 16 * 1024 * 1024;
+
+fn parse_quality<'a>(params: impl Iterator<Item = &'a str>) -> f32 {
+    for p in params {
+        if let Some((k, v)) = p.trim().split_once('=') {
+            if k.trim().eq_ignore_ascii_case("q") {
+                return v.trim().parse::<f32>().ok().unwrap_or(0.0).clamp(0.0, 1.0);
+            }
+        }
+    }
+    1.0
+}
+
 fn accepts_brotli(req: &Request) -> bool {
-    req.headers()
-        .get(ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(',').any(|part| {
-                let mut iter = part.trim().split(';');
-                let enc = iter.next().unwrap_or("").trim();
-                if !enc.eq_ignore_ascii_case("br") {
-                    return false;
-                }
-                !iter.any(|p| p.trim().eq_ignore_ascii_case("q=0"))
-            })
-        })
-        .unwrap_or(false)
+    let mut br_q: Option<f32> = None;
+    let mut star_q: Option<f32> = None;
+    for header_val in req.headers().get_all(ACCEPT_ENCODING) {
+        let Ok(s) = header_val.to_str() else { continue };
+        for part in s.split(',') {
+            let mut iter = part.trim().split(';');
+            let enc = iter.next().unwrap_or("").trim();
+            if enc.eq_ignore_ascii_case("br") {
+                br_q = Some(parse_quality(iter));
+            } else if enc == "*" {
+                star_q = Some(parse_quality(iter));
+            }
+        }
+    }
+    br_q.or(star_q).unwrap_or(0.0) > 0.0
 }
 
 fn should_brotli_content_type(ct: &str) -> bool {
-    let lower = ct.to_ascii_lowercase();
-    lower.starts_with("application/json")
-        || lower.starts_with("application/octet-stream")
-        || lower.starts_with("text/")
-        || lower.starts_with("application/javascript")
-        || lower.starts_with("application/xml")
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("text/")
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
+        || matches!(
+            mime.as_str(),
+            "application/json"
+                | "application/javascript"
+                | "application/xml"
+                | "application/octet-stream"
+                | "image/svg+xml"
+                | "application/vnd.chemssh.structure+bin"
+        )
 }
 
 pub async fn brotli_middleware(
@@ -322,15 +393,32 @@ pub async fn brotli_middleware(
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok())
-        && len > 16 * 1024 * 1024
+        && len > MAX_BROTLI_BYTES
     {
         return resp;
     }
 
     let (mut parts, body) = resp.into_parts();
-    let Ok(bytes) = to_bytes(body, 16 * 1024 * 1024).await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(chunk) => {
+                if bytes.len().saturating_add(chunk.len()) > MAX_BROTLI_BYTES {
+                    // Pass through uncompressed instead of failing with HTTP 500.
+                    let prefix = Bytes::from(bytes);
+                    let replay = futures_util::stream::iter([Ok(prefix), Ok(chunk)]).chain(stream);
+                    return Response::from_parts(parts, Body::from_stream(replay));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Err(err) => {
+                let prefix = Bytes::from(bytes);
+                let replay = futures_util::stream::iter([Ok(prefix), Err(err)]).chain(stream);
+                return Response::from_parts(parts, Body::from_stream(replay));
+            }
+        }
+    }
     if bytes.len() < 1024 {
         return Response::from_parts(parts, Body::from(bytes));
     }

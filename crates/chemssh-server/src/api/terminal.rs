@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -16,10 +16,12 @@ use tokio::sync::mpsc;
 use crate::error::{AppError, AppResult};
 use crate::security::WorkspaceSecurity;
 use crate::services::client_cache::validate_client_id;
-use crate::services::terminal_service::{default_shell, PendingSession, TerminalEvent};
+use crate::services::terminal_service::{TerminalEvent, TerminalSession, MAX_JS_SAFE_INT};
 use crate::state::AppState;
 
 pub const TERMINAL_READY_PROTOCOL: &str = "chemssh-terminal-ready";
+const WS_CLOSE_POLICY_VIOLATION: u16 = 1008;
+const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -45,9 +47,17 @@ struct CreateSessionReq {
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
-    rows: Option<u16>,
+    shell: Option<String>,
     #[serde(default)]
-    cols: Option<u16>,
+    rows: Option<i64>,
+    #[serde(default)]
+    cols: Option<i64>,
+    #[serde(default = "default_true")]
+    vim_compatibility: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 const CLIENT_ID_HEADER: &str = "x-chemssh-client-id";
@@ -86,6 +96,20 @@ fn resolve_terminal_cwd(security: &WorkspaceSecurity, raw_cwd: Option<&str>) -> 
     Ok(cwd)
 }
 
+fn validate_terminal_size(value: Option<i64>, default: u16, min: i64, max: i64, field: &str) -> AppResult<u16> {
+    let Some(v) = value else {
+        return Ok(default.clamp(min as u16, max as u16));
+    };
+    if v < min || v > max {
+        return Err(AppError::new(
+            "INVALID_TERMINAL_SIZE",
+            format!("{field} must be between {min} and {max}"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
+    Ok(v as u16)
+}
+
 async fn create_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -93,32 +117,37 @@ async fn create_session(
     Json(req): Json<CreateSessionReq>,
 ) -> AppResult<Json<Value>> {
     let raw_client = resolve_client_id(&headers, &q.client_id);
-    let client_id = validate_client_id(&raw_client)?;
+    let client_id = validate_client_id(&raw_client)?.to_string();
+    if !state.settings.terminal.enabled {
+        return Err(AppError::forbidden(
+            "TERMINAL_DISABLED",
+            "Terminal is disabled in server configuration",
+        ));
+    }
     let cwd = resolve_terminal_cwd(&state.security, req.cwd.as_deref())?;
-    let rows = req.rows.unwrap_or(state.settings.terminal.default_rows);
-    let cols = req.cols.unwrap_or(state.settings.terminal.default_cols);
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().to_rfc3339();
-    state.terminal_manager.register_pending(PendingSession {
-        id: session_id.clone(),
-        client_id: client_id.to_string(),
-        cwd: cwd.clone(),
-        rows,
-        cols,
-    });
-    let shell = default_shell(state.settings.terminal.shell.as_deref());
-    Ok(Json(json!({
-        "session_id": session_id,
-        "client_id": client_id,
-        "cwd": cwd.to_string_lossy(),
-        "shell": shell,
-        "created_at": now,
-        "last_active_at": now,
-        "alive": true,
-        "clients": 0,
-        "rows": rows,
-        "cols": cols,
-    })))
+    let rows = validate_terminal_size(req.rows, state.settings.terminal.default_rows, 2, 200, "rows")?;
+    let cols = validate_terminal_size(req.cols, state.settings.terminal.default_cols, 20, 500, "cols")?;
+    let shell_override = req.shell.clone();
+    let vim_compatibility = req.vim_compatibility;
+    let security = state.security.clone();
+    let st = state.clone();
+
+    let session = tokio::task::spawn_blocking(move || {
+        st.terminal_manager.create_session(
+            &st.settings,
+            &client_id,
+            &cwd,
+            shell_override.as_deref(),
+            rows,
+            cols,
+            vim_compatibility,
+            security,
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal("PTY_THREAD_ERROR", e.to_string()))??;
+
+    Ok(Json(session.to_response()))
 }
 
 async fn list_sessions(
@@ -130,7 +159,6 @@ async fn list_sessions(
     let client_id = validate_client_id(&raw_client)?;
     Ok(Json(json!({
         "items": state.terminal_manager.list_for_client(client_id),
-        "active": state.terminal_manager.session_count(),
     })))
 }
 
@@ -141,8 +169,11 @@ async fn close_session(
     Query(q): Query<ClientQuery>,
 ) -> AppResult<Json<Value>> {
     let raw_client = resolve_client_id(&headers, &q.client_id);
-    let client_id = validate_client_id(&raw_client)?;
-    state.terminal_manager.remove_owned(&session_id, client_id)?;
+    let client_id = validate_client_id(&raw_client)?.to_string();
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || st.terminal_manager.remove_owned(&session_id, &client_id))
+        .await
+        .map_err(|e| AppError::internal("PTY_THREAD_ERROR", e.to_string()))??;
     Ok(Json(json!({ "success": true })))
 }
 
@@ -159,15 +190,58 @@ async fn ws_handler(
         .map(|s| s.split(',').any(|p| p.trim() == TERMINAL_READY_PROTOCOL))
         .unwrap_or(false);
     let binary_mode = q.binary.as_deref() == Some("1");
-    let client_id = q.client_id;
+    let client_id = resolve_client_id(&headers, &q.client_id);
 
     let mut upgrade = ws;
     if ready_proto {
         upgrade = upgrade.protocols([TERMINAL_READY_PROTOCOL]);
     }
     Ok(upgrade.on_upgrade(move |socket| {
-        handle_ws(socket, state, session_id, client_id, ready_proto, binary_mode)
+        handle_ws(socket, state, session_id, client_id, binary_mode)
     }))
+}
+
+async fn send_ws_error_and_close(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    code: &str,
+    message: &str,
+    close_code: u16,
+) {
+    let _ = ws_tx
+        .send(Message::Text(
+            json!({
+                "type": "error",
+                "code": code,
+                "message": message,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    let _ = ws_tx
+        .send(Message::Close(Some(CloseFrame {
+            code: close_code,
+            reason: message.into(),
+        })))
+        .await;
+    let _ = ws_tx.close().await;
+}
+
+fn error_payload(err: &AppError, request_id: Option<u64>) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".to_string(), json!("error"));
+    obj.insert("code".to_string(), json!(err.code));
+    obj.insert("message".to_string(), json!(err.message));
+    if let Some(id) = request_id {
+        obj.insert("request_id".to_string(), json!(id));
+    }
+    Value::Object(obj)
+}
+
+async fn write_terminal_input(session: Arc<TerminalSession>, data: Vec<u8>) -> AppResult<()> {
+    tokio::task::spawn_blocking(move || session.write_input(&data))
+        .await
+        .map_err(|e| AppError::internal("TERMINAL_MESSAGE_FAILED", e.to_string()))?
 }
 
 async fn handle_ws(
@@ -175,80 +249,70 @@ async fn handle_ws(
     state: Arc<AppState>,
     session_id: String,
     client_id: String,
-    ready_proto: bool,
     binary_mode: bool,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     if let Err(err) = validate_client_id(&client_id) {
-        let _ = ws_tx
-            .send(Message::Text(
-                json!({ "type": "error", "code": err.code, "message": err.message })
-                    .to_string()
-                    .into(),
-            ))
+        send_ws_error_and_close(&mut ws_tx, &err.code, &err.message, WS_CLOSE_POLICY_VIOLATION)
             .await;
-        let _ = ws_tx.close().await;
+        return;
+    }
+    if !state.settings.terminal.enabled {
+        send_ws_error_and_close(
+            &mut ws_tx,
+            "TERMINAL_DISABLED",
+            "Terminal is disabled in server configuration",
+            WS_CLOSE_POLICY_VIOLATION,
+        )
+        .await;
         return;
     }
 
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TerminalEvent>();
-    let Some(spec) = state.terminal_manager.take_pending(&session_id, &client_id) else {
-        let _ = ws_tx
-            .send(Message::Text(
-                json!({
-                    "type": "error",
-                    "code": "SESSION_NOT_FOUND",
-                    "message": "Terminal session not found or does not belong to this client",
-                })
-                .to_string()
-                .into(),
-            ))
-            .await;
-        let _ = ws_tx.close().await;
-        return;
-    };
-    let (spec_cwd, rows, cols) = (spec.cwd, spec.rows, spec.cols);
-    let cwd = if spec_cwd.exists() {
-        spec_cwd
-    } else {
-        tracing::info!(
-            "Terminal cwd disappeared before spawn, falling back to workspace root: {} -> {}",
-            spec_cwd.display(),
-            state.security.root.display()
-        );
-        state.security.root.clone()
-    };
-    let session = match state.terminal_manager.spawn_session(
-        &state.settings,
-        &client_id,
-        &cwd,
-        rows,
-        cols,
-        ev_tx,
-    ) {
+    let session = match state.terminal_manager.get_owned(&session_id, &client_id) {
         Ok(s) => s,
         Err(err) => {
-            let _ = ws_tx
-                .send(Message::Text(
-                    json!({ "type": "error", "code": err.code, "message": err.message })
-                        .to_string()
-                        .into(),
-                ))
-                .await;
-            let _ = ws_tx.close().await;
+            send_ws_error_and_close(
+                &mut ws_tx,
+                &err.code,
+                &err.message,
+                WS_CLOSE_POLICY_VIOLATION,
+            )
+            .await;
             return;
         }
     };
 
-    if ready_proto {
-        let _ = ws_tx
-            .send(Message::Text(json!({ "type": "ready", "session_id": session_id }).to_string().into()))
-            .await;
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TerminalEvent>();
+    if !session.try_attach(ev_tx) {
+        send_ws_error_and_close(
+            &mut ws_tx,
+            "TERMINAL_SESSION_ATTACHED",
+            "Terminal session is already attached by another client",
+            WS_CLOSE_TRY_AGAIN_LATER,
+        )
+        .await;
+        return;
+    }
+
+    if ws_tx
+        .send(Message::Text(json!({ "type": "ready" }).to_string().into()))
+        .await
+        .is_err()
+    {
+        if session.detach() == 0 {
+            let sid = session.id.clone();
+            let st = state.clone();
+            let _ = tokio::task::spawn_blocking(move || st.terminal_manager.remove(&sid)).await;
+        }
+        return;
     }
 
     loop {
         tokio::select! {
-            Some(ev) = ev_rx.recv() => {
+            ev_opt = ev_rx.recv() => {
+                let Some(ev) = ev_opt else {
+                    break;
+                };
                 match ev {
                     TerminalEvent::Output(bytes) => {
                         let msg = if binary_mode {
@@ -262,9 +326,61 @@ async fn handle_ws(
                         }
                     }
                     TerminalEvent::Cwd(path) => {
-                        let _ = ws_tx
-                            .send(Message::Text(json!({ "type": "cwd", "cwd": path }).to_string().into()))
-                            .await;
+                        if ws_tx
+                            .send(Message::Text(json!({ "type": "cwd", "path": path }).to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    TerminalEvent::CwdSyncResult { request_id, path } => {
+                        if ws_tx
+                            .send(Message::Text(json!({
+                                "type": "cwd_sync_result",
+                                "request_id": request_id,
+                                "path": path,
+                            }).to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    TerminalEvent::CommandDone { seq, path } => {
+                        if ws_tx
+                            .send(Message::Text(json!({
+                                "type": "command_done",
+                                "seq": seq,
+                                "path": path,
+                            }).to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    TerminalEvent::TransferRequest(req) => {
+                        if ws_tx
+                            .send(Message::Text(req.to_message().to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    TerminalEvent::Error { code, message } => {
+                        if ws_tx
+                            .send(Message::Text(json!({
+                                "type": "error",
+                                "code": code,
+                                "message": message,
+                            }).to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     TerminalEvent::Exit(code) => {
                         let _ = ws_tx
@@ -277,45 +393,40 @@ async fn handle_ws(
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(data))) => {
-                        if let Err(err) = session.write_input(&data) {
+                        if let Err(err) = write_terminal_input(session.clone(), data.to_vec()).await {
                             let _ = ws_tx
-                                .send(Message::Text(json!({ "type": "error", "message": err.message }).to_string().into()))
+                                .send(Message::Text(error_payload(&err, None).to_string().into()))
                                 .await;
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
-                        let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                            let _ = session.write_input(text.as_bytes());
+                        let val = match serde_json::from_str::<Value>(&text) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                let _ = ws_tx
+                                    .send(Message::Text(json!({
+                                        "type": "error",
+                                        "code": "INVALID_MESSAGE",
+                                        "message": "Invalid terminal JSON message",
+                                    }).to_string().into()))
+                                    .await;
+                                continue;
+                            }
+                        };
+                        let Some(obj) = val.as_object() else {
+                            let _ = ws_tx
+                                .send(Message::Text(json!({
+                                    "type": "error",
+                                    "code": "INVALID_MESSAGE",
+                                    "message": "Message must be an object",
+                                }).to_string().into()))
+                                .await;
                             continue;
                         };
-                        let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        match msg_type {
-                            "input" => {
-                                if let Some(data) = val.get("data").and_then(|v| v.as_str()) {
-                                    let _ = session.write_input(data.as_bytes());
-                                }
-                            }
-                            "resize" => {
-                                let rows = val.get("rows").and_then(|v| v.as_u64()).unwrap_or(30) as u16;
-                                let cols = val.get("cols").and_then(|v| v.as_u64()).unwrap_or(120) as u16;
-                                let _ = session.resize(rows, cols);
-                            }
-                            "queue_cwd" | "sync_cwd" => {
-                                if state.settings.terminal.allow_sync_cwd {
-                                    let target = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                                    if let Ok(resolved) = state.security.resolve_path(Some(target))
-                                        && let Some(cmd) = session.format_cd_command(&resolved)
-                                    {
-                                        let _ = session.write_input(cmd.as_bytes());
-                                    }
-                                }
-                            }
-                            "cancel_cwd" => {
-                                let _ = ws_tx
-                                    .send(Message::Text(json!({ "type": "cwd_sync_cancelled" }).to_string().into()))
-                                    .await;
-                            }
-                            _ => {}
+                        if let Err((err, request_id)) = handle_client_message(&state, &session, obj, &mut ws_tx).await {
+                            let _ = ws_tx
+                                .send(Message::Text(error_payload(&err, request_id).to_string().into()))
+                                .await;
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -324,5 +435,208 @@ async fn handle_ws(
             }
         }
     }
-    state.terminal_manager.remove(&session.id);
+
+    if session.detach() == 0 {
+        let sid = session.id.clone();
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || st.terminal_manager.remove(&sid)).await;
+    }
+}
+
+async fn handle_client_message(
+    state: &Arc<AppState>,
+    session: &Arc<TerminalSession>,
+    obj: &serde_json::Map<String, Value>,
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+) -> Result<(), (AppError, Option<u64>)> {
+    let msg_type = obj.get("type").and_then(|v| v.as_str());
+    let request_id: Option<u64>;
+
+    match msg_type {
+        Some("input") => {
+            let Some(data) = obj.get("data").and_then(|v| v.as_str()) else {
+                return Err((
+                    AppError::bad_request("INVALID_INPUT", "Terminal input must be a string"),
+                    None,
+                ));
+            };
+            write_terminal_input(session.clone(), data.as_bytes().to_vec())
+                .await
+                .map_err(|e| (e, None))?;
+        }
+        Some("resize") => {
+            let rows = obj
+                .get("rows")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(30)
+                .clamp(2, 200) as u16;
+            let cols = obj
+                .get("cols")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(120)
+                .clamp(20, 500) as u16;
+            let s = session.clone();
+            tokio::task::spawn_blocking(move || s.resize(rows, cols))
+                .await
+                .map_err(|e| (AppError::internal("TERMINAL_MESSAGE_FAILED", e.to_string()), None))?
+                .map_err(|e| (e, None))?;
+        }
+        Some(t @ ("queue_cwd" | "sync_cwd")) => {
+            let min_id: u64 = if t == "queue_cwd" { 1 } else { 0 };
+            let sync_id = match obj.get("request_id") {
+                None if t == "sync_cwd" => 0,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= min_id && n <= MAX_JS_SAFE_INT => n,
+                    _ => {
+                        return Err((
+                            AppError::bad_request(
+                                "INVALID_REQUEST_ID",
+                                "Invalid terminal cwd request id",
+                            ),
+                            None,
+                        ));
+                    }
+                },
+                None => {
+                    return Err((
+                        AppError::bad_request(
+                            "INVALID_REQUEST_ID",
+                            "Invalid terminal cwd request id",
+                        ),
+                        None,
+                    ));
+                }
+            };
+            request_id = if sync_id > 0 { Some(sync_id) } else { None };
+            let Some(raw_path) = obj.get("path").and_then(|v| v.as_str()) else {
+                return Err((
+                    AppError::bad_request("INVALID_PATH", "Terminal cwd path must be a string"),
+                    request_id,
+                ));
+            };
+            if !state.settings.terminal.allow_sync_cwd {
+                return Err((
+                    AppError::forbidden(
+                        "TERMINAL_SYNC_DISABLED",
+                        "Terminal cwd sync is disabled in server configuration",
+                    ),
+                    request_id,
+                ));
+            }
+            let resolved = state
+                .security
+                .resolve_path(Some(raw_path))
+                .map_err(|e| (e, request_id))?;
+            if !resolved.is_dir() {
+                return Err((
+                    AppError::bad_request(
+                        "NOT_A_DIRECTORY",
+                        format!("Terminal cwd is not a directory: {}", resolved.display()),
+                    ),
+                    request_id,
+                ));
+            }
+            let s = session.clone();
+            tokio::task::spawn_blocking(move || s.queue_cwd(&resolved, sync_id))
+                .await
+                .map_err(|e| {
+                    (
+                        AppError::internal("TERMINAL_MESSAGE_FAILED", e.to_string()),
+                        request_id,
+                    )
+                })?
+                .map_err(|e| (e, request_id))?;
+        }
+        Some("cancel_cwd") => {
+            let Some(sync_id) = obj
+                .get("request_id")
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n >= 1 && n <= MAX_JS_SAFE_INT)
+            else {
+                return Err((
+                    AppError::bad_request(
+                        "INVALID_REQUEST_ID",
+                        "Invalid terminal cwd request id",
+                    ),
+                    None,
+                ));
+            };
+            request_id = Some(sync_id);
+            let s = session.clone();
+            let cancelled = tokio::task::spawn_blocking(move || s.cancel_cwd(sync_id))
+                .await
+                .map_err(|e| {
+                    (
+                        AppError::internal("TERMINAL_MESSAGE_FAILED", e.to_string()),
+                        request_id,
+                    )
+                })?;
+            let _ = ws_tx
+                .send(Message::Text(
+                    json!({
+                        "type": "cwd_sync_cancelled",
+                        "request_id": sync_id,
+                        "cancelled": cancelled,
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+        }
+        Some("transfer_result") => {
+            let Some(transfer_id) = obj
+                .get("transfer_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return Err((
+                    AppError::bad_request("INVALID_TRANSFER", "Terminal transfer id is required"),
+                    None,
+                ));
+            };
+            let success = obj
+                .get("success")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let message = match obj.get("message") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    return Err((
+                        AppError::bad_request(
+                            "INVALID_TRANSFER",
+                            "Terminal transfer message must be a string",
+                        ),
+                        None,
+                    ));
+                }
+            };
+            let s = session.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                s.format_transfer_result(&transfer_id, success, message.as_deref())
+            })
+            .await
+            .map_err(|e| (AppError::internal("TERMINAL_MESSAGE_FAILED", e.to_string()), None))?
+            .map_err(|e| (e, None))?;
+            let _ = ws_tx
+                .send(Message::Text(
+                    json!({ "type": "output", "data": output })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+        }
+        other => {
+            let shown = other.unwrap_or("None");
+            return Err((
+                AppError::bad_request(
+                    "INVALID_MESSAGE_TYPE",
+                    format!("Unsupported terminal message type: {shown}"),
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(())
 }

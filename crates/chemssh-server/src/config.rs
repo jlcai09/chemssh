@@ -124,7 +124,7 @@ impl Default for AseViewerConfig {
             flashtraj_cache_chunks: 4,
             flashtraj_cache_max_mb: 32,
             flashtraj_num_threads: 2,
-            binary_chunk_frames: 32,
+            binary_chunk_frames: 128,
             stream_chunk_frames: 256,
             max_chunk_size_mb: 8,
         }
@@ -193,6 +193,8 @@ pub struct TerminalConfig {
     pub default_cols: u16,
     #[serde(deserialize_with = "deserialize_yaml_bool")]
     pub allow_sync_cwd: bool,
+    #[serde(deserialize_with = "deserialize_yaml_bool")]
+    pub load_bash_profile: bool,
 }
 
 impl Default for TerminalConfig {
@@ -204,6 +206,7 @@ impl Default for TerminalConfig {
             default_rows: 30,
             default_cols: 120,
             allow_sync_cwd: true,
+            load_bash_profile: true,
         }
     }
 }
@@ -587,5 +590,23 @@ mod tests {
         let allow_native_home =
             select_windows_home_dir(None, None, None, Some(r"C:\Users\native".into()));
         assert_eq!(allow_native_home, Some(PathBuf::from(r"C:\Users\native")));
+    }
+
+    #[test]
+    fn terminal_load_bash_profile_defaults_true_and_parses_bool() {
+        let omitted: Settings = serde_yaml_ng::from_str("terminal:\n  enabled: true\n").unwrap();
+        assert!(omitted.terminal.load_bash_profile);
+
+        let disabled: Settings =
+            serde_yaml_ng::from_str("terminal:\n  load_bash_profile: false\n").unwrap();
+        assert!(!disabled.terminal.load_bash_profile);
+
+        let enabled_str: Settings =
+            serde_yaml_ng::from_str("terminal:\n  load_bash_profile: \"yes\"\n").unwrap();
+        assert!(enabled_str.terminal.load_bash_profile);
+
+        let disabled_str: Settings =
+            serde_yaml_ng::from_str("terminal:\n  load_bash_profile: \"off\"\n").unwrap();
+        assert!(!disabled_str.terminal.load_bash_profile);
     }
 }

@@ -129,7 +129,7 @@
       </div>
       <div class="file-list-virtual-spacer" :style="{ height: `${topSpacerHeight}px` }" aria-hidden="true" />
       <div
-        v-for="{ item, index } in virtualRows"
+        v-for="{ item, index, nameParts } in virtualRows"
         :key="item.path"
         :ref="el => setRowRef(el, index)"
         class="file-row"
@@ -152,7 +152,8 @@
         @focus="focusedIndex = index"
         @mousedown.left="beginSelect(index, $event)"
         @contextmenu.prevent="openContextMenu(index, $event)"
-        @mouseenter="extendSelection(index, $event)"
+        @mouseenter="handleRowMouseEnter(index, $event)"
+        @mouseleave="handleRowMouseLeave(item.path)"
         @dragstart="handleFileDragStart(index, $event)"
         @dragenter="handleMoveDragOver(index, $event)"
         @dragover="handleMoveDragOver(index, $event)"
@@ -184,7 +185,10 @@
             ><Link /></el-icon>
           </span>
         </span>
-        <span class="file-cell file-name-cell" role="gridcell" :title="itemTooltip(item)">{{ item.name }}</span>
+        <span class="file-cell file-name-cell" role="gridcell">
+          <span class="file-name-head">{{ nameParts.head }}</span>
+          <span v-if="nameParts.tail" class="file-name-tail">{{ nameParts.tail }}</span>
+        </span>
         <span class="file-column-divider file-column-divider-name-size" aria-hidden="true" />
         <span class="file-cell file-size-cell" role="gridcell">{{ formatSize(item.size) }}</span>
         <span class="file-column-divider file-column-divider-size-time" aria-hidden="true" />
@@ -241,6 +245,28 @@
         @pointerdown.stop="startScrollbarThumbDrag('horizontal', $event)"
       />
     </div>
+    <Teleport to="body">
+      <Transition name="file-hover-popover">
+        <div
+          v-if="hoverPopover"
+          ref="hoverPopoverRef"
+          class="file-hover-popover"
+          :style="{ left: `${hoverPopover.left}px`, top: `${hoverPopover.top}px` }"
+          role="tooltip"
+          aria-hidden="true"
+        >
+          <div class="file-hover-popover-name">{{ hoverPopover.item.name }}</div>
+          <div v-if="hoverPopover.meta" class="file-hover-popover-meta">{{ hoverPopover.meta }}</div>
+          <div
+            v-if="hoverPopover.symlinkText"
+            class="file-hover-popover-link"
+            :class="{ 'is-broken': hoverPopover.item.link_broken }"
+          >
+            {{ hoverPopover.symlinkText }}
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 
@@ -260,9 +286,10 @@ import { hasFileDrag } from '../api/uploadEntries'
 import type { FileItem } from '../api/files'
 import { launcherBridgeIconFailureKey } from '../api/launcherBridge'
 import { locale, t } from '../i18n'
-import { useFileTreeColumns } from '../composables/useFileTreeColumns'
+import { FILE_TREE_WIDE_MIN_WIDTH, useFileTreeColumns } from '../composables/useFileTreeColumns'
 import { useFileTreeScrollbars } from '../composables/useFileTreeScrollbars'
 import { useFileTreeSort } from '../composables/useFileTreeSort'
+import { splitMiddleEllipsis } from '../utils/fileNameDisplay'
 
 const props = withDefaults(
   defineProps<{
@@ -316,6 +343,7 @@ const FILE_BODY_VERTICAL_PADDING = 4
 const FILE_BODY_CONTENT_TOP = FILE_BODY_VERTICAL_PADDING + FILE_ROW_BLOCK_MARGIN
 const VIRTUAL_ROW_OVERSCAN = 8
 const DEFERRED_OPEN_MAX_AGE = 800
+const HOVER_POPOVER_DELAY_MS = 180
 
 const { sortKey, sortDirection, sortedItems, toggleSort, sortAria, sortTitle } = useFileTreeSort(
   toRef(props, 'items')
@@ -347,6 +375,7 @@ const {
 } = useFileTreeScrollbars(bodyRef, updateVirtualMetrics)
 
 function handleBodyScroll() {
+  hideHoverPopover()
   updateVirtualMetrics()
 }
 
@@ -389,7 +418,8 @@ const virtualRows = computed(() => {
   const { start, end } = virtualRange.value
   return sortedItems.value.slice(start, end).map((item, offset) => ({
     item,
-    index: start + offset
+    index: start + offset,
+    nameParts: splitMiddleEllipsis(item.name)
   }))
 })
 
@@ -534,8 +564,130 @@ let pressStartY = 0
 let scrollResizeObserver: ResizeObserver | null = null
 let isMounted = false
 
+interface HoverPopoverState {
+  item: FileItem
+  left: number
+  top: number
+  meta: string
+  symlinkText: string
+}
+
+const hoverPopoverRef = ref<HTMLElement | null>(null)
+const hoverPopover = ref<HoverPopoverState | null>(null)
+let hoverPopoverTimer: number | null = null
+let hoverPopoverPath: string | null = null
+
+function hideHoverPopover() {
+  if (hoverPopoverTimer !== null) {
+    window.clearTimeout(hoverPopoverTimer)
+    hoverPopoverTimer = null
+  }
+  hoverPopoverPath = null
+  hoverPopover.value = null
+}
+
+function handleRowMouseEnter(index: number, event: MouseEvent) {
+  extendSelection(index, event)
+  if (
+    activeColumnResize.value ||
+    dragActive.value ||
+    blankDragActive.value ||
+    exportDragActive.value ||
+    exportDragArmed.value
+  ) {
+    hideHoverPopover()
+    return
+  }
+
+  const item = sortedItems.value[index]
+  const rowEl = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  if (!item || !rowEl) return
+
+  if (hoverPopoverTimer !== null) {
+    window.clearTimeout(hoverPopoverTimer)
+    hoverPopoverTimer = null
+  }
+  hoverPopoverPath = item.path
+
+  hoverPopoverTimer = window.setTimeout(() => {
+    hoverPopoverTimer = null
+    if (!isMounted || hoverPopoverPath !== item.path) return
+    if (
+      activeColumnResize.value ||
+      dragActive.value ||
+      blankDragActive.value ||
+      exportDragActive.value
+    ) {
+      hoverPopover.value = null
+      return
+    }
+
+    const headEl = rowEl.querySelector<HTMLElement>('.file-name-head')
+    const isTruncated = headEl ? headEl.scrollWidth > headEl.clientWidth + 1 : false
+    const treeWidth = treeRef.value?.getBoundingClientRect().width ?? Infinity
+    const hasHiddenColumns = treeWidth < FILE_TREE_WIDE_MIN_WIDTH
+    if (!isTruncated && !hasHiddenColumns && !item.is_symlink) {
+      hoverPopover.value = null
+      return
+    }
+
+    const metaParts: string[] = []
+    if (item.type === 'file') {
+      const formattedSize = formatSize(item.size)
+      if (formattedSize) metaParts.push(formattedSize)
+    }
+    if (item.mtime) {
+      const formattedDate = formatDate(item.mtime)
+      if (formattedDate) metaParts.push(formattedDate)
+    }
+
+    const nameEl = rowEl.querySelector<HTMLElement>('.file-name-cell') ?? rowEl
+    const nameRect = nameEl.getBoundingClientRect()
+    const rowRect = rowEl.getBoundingClientRect()
+    const viewportPad = 8
+    const maxWidth = Math.min(420, window.innerWidth - viewportPad * 2)
+    const initialLeft = clamp(
+      nameRect.left,
+      viewportPad,
+      Math.max(viewportPad, window.innerWidth - maxWidth - viewportPad)
+    )
+
+    hoverPopover.value = {
+      item,
+      left: initialLeft,
+      top: rowRect.bottom + 6,
+      meta: metaParts.join(' · '),
+      symlinkText: item.is_symlink ? itemTooltip(item) : ''
+    }
+
+    void nextTick(() => {
+      const popEl = hoverPopoverRef.value
+      const current = hoverPopover.value
+      if (!popEl || !current || current.item.path !== item.path) return
+      const popRect = popEl.getBoundingClientRect()
+      const nextLeft = clamp(
+        nameRect.left,
+        viewportPad,
+        Math.max(viewportPad, window.innerWidth - popRect.width - viewportPad)
+      )
+      let nextTop = rowRect.bottom + 6
+      if (nextTop + popRect.height > window.innerHeight - viewportPad) {
+        nextTop = Math.max(viewportPad, rowRect.top - popRect.height - 6)
+      }
+      hoverPopover.value = { ...current, left: nextLeft, top: nextTop }
+    })
+  }, HOVER_POPOVER_DELAY_MS)
+}
+
+function handleRowMouseLeave(path: string) {
+  if (hoverPopoverPath === path) {
+    hideHoverPopover()
+  }
+}
+
 function beginSelect(index: number, event: MouseEvent) {
   event.stopPropagation()
+  hideHoverPopover()
   // Clicking a row only moves focus. Scrolling here would slide the list under
   // the pressed pointer, which used to turn a plain click into a range select.
   focusRow(index, { scrollIntoView: false })
@@ -633,6 +785,7 @@ function beginBlankSelect(event: MouseEvent) {
   if (target instanceof Element && target.closest('.file-row')) return
 
   event.preventDefault()
+  hideHoverPopover()
   // Blank-area selection prevents the browser's default focus transfer. Take
   // focus from the terminal explicitly, without scrolling or changing selection.
   body.focus({ preventScroll: true })
@@ -760,6 +913,7 @@ function handleFileDragStart(index: number, event: DragEvent) {
 
   exportDragActive.value = true
   pendingSelectionCollapse = null
+  hideHoverPopover()
   resetPressState()
   writeChemSSHFileDrag(event.dataTransfer, items)
   setDragImage(event, items)
@@ -1082,6 +1236,7 @@ function openContextMenu(index: number, event: MouseEvent) {
   const item = sortedItems.value[index]
   if (!item) return
   event.stopPropagation()
+  hideHoverPopover()
   focusedIndex.value = index
   if (!selectedPathSet.value.has(item.path)) {
     selectSingle(index)
@@ -1094,6 +1249,7 @@ function openContextMenu(index: number, event: MouseEvent) {
 function handleRootContextMenu(event: MouseEvent) {
   const target = event.target
   if (target instanceof Element && target.closest('.file-row')) return
+  hideHoverPopover()
   finishSelection()
   emit('blank-context-menu', event)
 }
@@ -1157,9 +1313,14 @@ watch(
   { immediate: true }
 )
 
+watch(activeColumnResize, value => {
+  if (value) hideHoverPopover()
+})
+
 watch(
   sortedItems,
   () => {
+    hideHoverPopover()
     rowRefs.value = []
     syncFocusedSelection()
     void nextTick(updateVirtualMetrics)
@@ -1189,6 +1350,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   isMounted = false
+  hideHoverPopover()
   stopScrollbarThumbDrag()
   scrollResizeObserver?.disconnect()
   scrollResizeObserver = null

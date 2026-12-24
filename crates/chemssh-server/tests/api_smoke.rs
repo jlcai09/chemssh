@@ -134,7 +134,7 @@ async fn health_auth_and_files_roundtrip() {
     assert_eq!(status, 401);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["success"], false);
-    assert_eq!(v["error"]["code"], "UNAUTHORIZED");
+    assert_eq!(v["error"]["code"], "AUTH_REQUIRED");
 
     // Protected route accepts Bearer token
     let (status, _, body) = raw_http(
@@ -628,7 +628,7 @@ C 0 0 0 0.0 0.0 0.3
         &[],
     )
     .await;
-    assert_eq!(status, 403);
+    assert_eq!(status, 404);
 
     // Owner can delete
     let (status, _, _) = raw_http(
@@ -887,8 +887,8 @@ H 0.76 0.0 0.0
     assert_eq!(chunk_count, 2);
     assert_eq!(done_n_frames, Some(2));
 
-    // Streaming CWS1 with Accept-Encoding: br must return valid brotli-compressed CWS1.
-    let (status, hdrs, body) = raw_http(
+    // Streaming CWS1 raw codec must NOT apply brotli (matches Python parity).
+    let (status, raw_hdrs, _) = raw_http(
         addr,
         "GET",
         "/api/structures/ase/frames.bin-stream?path=h2.extxyz&start=0&count=2&chunk_frames=1",
@@ -897,6 +897,26 @@ H 0.76 0.0 0.0
     )
     .await;
     assert_eq!(status, 200);
+    assert!(
+        !raw_hdrs.to_ascii_lowercase().contains("content-encoding: br"),
+        "raw codec must not emit content-encoding: br, got:\n{raw_hdrs}"
+    );
+    assert!(raw_hdrs.to_ascii_lowercase().contains("x-chemssh-stream-codec: raw"));
+
+    // Streaming CWS1 with codec=qdelta16 and Accept-Encoding: br must return valid brotli-compressed CWS1.
+    let (status, hdrs, body) = raw_http(
+        addr,
+        "GET",
+        "/api/structures/ase/frames.bin-stream?path=h2.extxyz&start=0&count=2&chunk_frames=1&codec=qdelta16",
+        &[("Authorization", auth), ("Accept-Encoding", "br")],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        hdrs.to_ascii_lowercase().contains("x-chemssh-stream-codec: qdelta16"),
+        "expected x-chemssh-stream-codec: qdelta16, got:\n{hdrs}"
+    );
     assert!(
         hdrs.to_ascii_lowercase().contains("content-encoding: br"),
         "expected content-encoding: br, got:\n{hdrs}"
@@ -926,6 +946,136 @@ H 0.76 0.0 0.0
     }
     assert_eq!(cws_chunks, 2);
     assert_eq!(cws_done, 1);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn large_preview_errors_and_force_override_contracts() {
+    let root = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    fs::write(root.path().join("big.txt"), "hello world\n").unwrap();
+    fs::write(
+        root.path().join("big.xyz"),
+        "1\ntest\nH 0.0 0.0 0.0\n",
+    )
+    .unwrap();
+    // Minimal valid 1x1 PNG
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+        0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+        0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+        0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    fs::write(root.path().join("big.png"), png_bytes).unwrap();
+
+    let mut settings = Settings::default();
+    settings.workspace.root = root.path().to_path_buf();
+    settings.workspace.allow_outside_root = false;
+    settings.workspace.max_read_size_mb = 0;
+    settings.viewer.max_file_size_mb = 0;
+    settings.security.enable_token = true;
+    settings.security.token = "tok".to_string();
+    settings.client_cache.directory = Some(cache.path().to_path_buf());
+    settings.compression.brotli.enabled = false;
+    settings.server.idle_shutdown_seconds = 0;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (app, _state) = build_app(settings, addr.port());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let auth = "Bearer tok";
+
+    for (path, expected_code) in [
+        ("/api/files/read?path=big.txt", "FILE_TOO_LARGE"),
+        ("/api/files/image?path=big.png", "IMAGE_TOO_LARGE"),
+        ("/api/structures/ase/preview?path=big.xyz", "STRUCTURE_FILE_TOO_LARGE"),
+    ] {
+        let (status, _, body) = raw_http(addr, "GET", path, &[("Authorization", auth)], &[]).await;
+        assert_eq!(status, 413, "{path} expected 413, got {status}: {}", String::from_utf8_lossy(&body));
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], expected_code, "{path} code mismatch: {v}");
+        let msg = v["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.starts_with("File is ") && msg.contains(" bytes; limit is 0 bytes"),
+            "{path} message format mismatch: {msg}"
+        );
+
+        let forced = format!("{path}&force=true");
+        let (status, _, body) = raw_http(addr, "GET", &forced, &[("Authorization", auth)], &[]).await;
+        assert_eq!(status, 200, "{forced} expected 200, got {status}: {}", String::from_utf8_lossy(&body));
+    }
+
+    handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_downloads_reject_or_skip_top_level_symlinks() {
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let secret = outside.path().join("secret.txt");
+    fs::write(&secret, "top-secret-value").unwrap();
+    fs::write(root.path().join("ok.txt"), "hello").unwrap();
+    std::os::unix::fs::symlink(&secret, root.path().join("link.txt")).unwrap();
+
+    let mut settings = Settings::default();
+    settings.workspace.root = root.path().to_path_buf();
+    settings.workspace.allow_outside_root = true;
+    settings.security.enable_token = true;
+    settings.security.token = "tok".to_string();
+    settings.client_cache.directory = Some(cache.path().to_path_buf());
+    settings.compression.brotli.enabled = false;
+    settings.server.idle_shutdown_seconds = 0;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (app, _state) = build_app(settings, addr.port());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let auth = "Bearer tok";
+
+    for path in [
+        "/api/files/download-archive?path=link.txt",
+        "/api/files/download-selection?path=link.txt",
+    ] {
+        let (status, _, body) = raw_http(addr, "GET", path, &[("Authorization", auth)], &[]).await;
+        assert_eq!(status, 400, "{path} expected 400, got {status}: {}", String::from_utf8_lossy(&body));
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "UNSUPPORTED_TYPE");
+    }
+
+    let post_only_link = serde_json::to_vec(&json!({ "paths": ["link.txt"] })).unwrap();
+    let (status, _, body) = raw_http(
+        addr,
+        "POST",
+        "/api/files/download-selection",
+        &[("Authorization", auth), ("Content-Type", "application/json")],
+        &post_only_link,
+    )
+    .await;
+    assert_eq!(status, 400, "POST link.txt expected 400, got {status}: {}", String::from_utf8_lossy(&body));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "UNSUPPORTED_TYPE");
+
+    let post_mixed = serde_json::to_vec(&json!({ "paths": ["link.txt", "ok.txt"] })).unwrap();
+    let (status, _, body) = raw_http(
+        addr,
+        "POST",
+        "/api/files/download-selection",
+        &[("Authorization", auth), ("Content-Type", "application/json")],
+        &post_mixed,
+    )
+    .await;
+    assert_eq!(status, 200, "POST mixed expected 200, got {status}");
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+    let names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().to_string()).collect();
+    assert_eq!(names, vec!["ok.txt".to_string()]);
 
     handle.abort();
 }

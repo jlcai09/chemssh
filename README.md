@@ -106,13 +106,14 @@ viewer:
     prefer_binary: true       # Prefer binary frame chunks for better performance on large structures/long trajectories
     max_atoms: 200000         # Maximum atoms per frame; preview is rejected beyond this
     max_frames: 5000          # Maximum number of frames loaded; excess is truncated
-    binary_chunk_frames: 32   # Number of frames per chunk in binary streaming
+    binary_chunk_frames: 128  # Number of frames per chunk in binary streaming
 
 terminal:
   enabled: true               # Whether to enable the built-in terminal
   shell: null                 # Login shell to use (e.g. /bin/bash); null uses the system default shell
   max_sessions: 10            # Maximum terminal sessions per browser client_id
   allow_sync_cwd: true        # Whether the terminal may sync its working directory with the file manager
+  load_bash_profile: true     # Whether bash terminals load /etc/profile and ~/.bash_profile (~/.bash_login, ~/.profile)
 
 security:
   enable_token: false         # Whether to require token auth for all /api HTTP requests and /api WebSocket connections

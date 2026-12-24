@@ -100,14 +100,16 @@ impl From<strucio_core::StrucioError> for AppError {
             strucio_core::StrucioError::UnsupportedFormat { format, reason, .. } => {
                 Self::unsupported_media_type("UNSUPPORTED_STRUCTURE", format!("{format}: {reason}"))
             }
-            strucio_core::StrucioError::IndexOutOfBounds { index, len } => Self::bad_request(
-                "INVALID_FRAME_INDEX",
-                format!("frame index {index} out of bounds for length {len}"),
+            strucio_core::StrucioError::IndexOutOfBounds { index, len } => Self::not_found(
+                "FRAME_INDEX_OUT_OF_RANGE",
+                format!("Frame index is outside range: {index} (length {len})"),
             ),
-            strucio_core::StrucioError::Cancelled => {
-                Self::new("CANCELLED", "operation cancelled", StatusCode::REQUEST_TIMEOUT)
-            }
-            other => Self::new("STRUCTURE_PARSE_ERROR", other.to_string(), StatusCode::UNPROCESSABLE_ENTITY),
+            strucio_core::StrucioError::Cancelled => Self::new(
+                "REQUEST_CANCELLED",
+                "Request was cancelled",
+                StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT),
+            ),
+            other => Self::bad_request("STRUCTURE_PARSE_FAILED", other.to_string()),
         }
     }
 }

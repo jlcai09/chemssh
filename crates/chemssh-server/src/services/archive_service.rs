@@ -336,6 +336,16 @@ fn run_compress_command(
     fmt: &str,
     out_path: &Path,
 ) -> AppResult<()> {
+    let members: Vec<String> = entry_names
+        .iter()
+        .map(|name| {
+            if name.starts_with("./") {
+                name.clone()
+            } else {
+                format!("./{name}")
+            }
+        })
+        .collect();
     match fmt {
         "tar" => {
             let child = Command::new("tar")
@@ -343,7 +353,7 @@ fn run_compress_command(
                 .arg("-cf")
                 .arg(out_path)
                 .arg("--")
-                .args(entry_names)
+                .args(&members)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()?;
@@ -355,7 +365,7 @@ fn run_compress_command(
                 .arg("-czf")
                 .arg(out_path)
                 .arg("--")
-                .args(entry_names)
+                .args(&members)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()?;
@@ -367,7 +377,7 @@ fn run_compress_command(
                 .arg("-cJf")
                 .arg(out_path)
                 .arg("--")
-                .args(entry_names)
+                .args(&members)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()?;
@@ -379,7 +389,7 @@ fn run_compress_command(
                 .arg("-cf")
                 .arg("-")
                 .arg("--")
-                .args(entry_names)
+                .args(&members)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
@@ -387,7 +397,6 @@ fn run_compress_command(
                 .stdout
                 .take()
                 .ok_or_else(|| AppError::internal("ARCHIVE_COMPRESS_FAILED", "missing tar stdout"))?;
-            let out_file = File::create(out_path)?;
             let zstd_child = Command::new("zstd")
                 .args([ZSTD_LEVEL, "-T0", "-q", "-o"])
                 .arg(out_path)
@@ -395,9 +404,10 @@ fn run_compress_command(
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()?;
-            drop(out_file);
-            wait_with_timeout(zstd_child, COMPRESS_TIMEOUT, "zstd")?;
-            wait_with_timeout(tar_child, COMPRESS_TIMEOUT, "tar")
+            let zstd_res = wait_with_timeout(zstd_child, COMPRESS_TIMEOUT, "zstd");
+            let tar_res = wait_with_timeout(tar_child, COMPRESS_TIMEOUT, "tar");
+            tar_res?;
+            zstd_res
         }
         "zip" => {
             let child = Command::new("zip")
@@ -406,7 +416,7 @@ fn run_compress_command(
                 .arg("-r")
                 .arg(out_path)
                 .arg("--")
-                .args(entry_names)
+                .args(&members)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()?;
@@ -419,7 +429,7 @@ fn run_compress_command(
                 .arg("-bd")
                 .arg(out_path)
                 .arg("--")
-                .args(entry_names)
+                .args(&members)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()?;
@@ -504,6 +514,7 @@ pub fn extract_archive(archive_path: &Path, target_directory: Option<&Path>) -> 
                     "7z tool is not installed",
                 ));
             }
+            prevalidate_7z_archive(archive_path)?;
             let out_arg = format!("-o{}", extract_root.display());
             let child = Command::new("7z")
                 .arg("x")
@@ -526,17 +537,260 @@ pub fn extract_archive(archive_path: &Path, target_directory: Option<&Path>) -> 
         }
     }
 
-    // Single-file compressed format (.gz/.zst/.xz) publishes the single file directly.
-    if matches!(lower_suffix.as_str(), ".gz" | ".zst" | ".xz") {
-        let staged_file = extract_root.join(stem);
-        let target = unique_target_path(parent, stem, "");
-        fs::rename(&staged_file, &target)?;
-        return Ok(target);
+    publish_staged_tree(&extract_root, parent)?;
+    Ok(parent.to_path_buf())
+}
+
+fn publish_staged_tree(source: &Path, destination: &Path) -> AppResult<()> {
+    let mut items: Vec<PathBuf> = fs::read_dir(source)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    items.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+    for item in &items {
+        let Some(name) = item.file_name() else {
+            continue;
+        };
+        let target = destination.join(name);
+        if fs::symlink_metadata(&target).is_ok() {
+            return Err(AppError::conflict(
+                "PATH_EXISTS",
+                format!("Archive extraction target already exists: {}", target.display()),
+            ));
+        }
+        let meta = fs::symlink_metadata(item)?;
+        if meta.file_type().is_symlink() {
+            return Err(AppError::bad_request(
+                "UNSAFE_ARCHIVE_ENTRY",
+                format!("Archive contains symbolic links: {}", name.to_string_lossy()),
+            ));
+        }
     }
 
-    let target = unique_target_path(parent, stem, "");
-    fs::rename(&extract_root, &target)?;
-    Ok(target)
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for item in items {
+        let Some(name) = item.file_name() else {
+            continue;
+        };
+        let target = destination.join(name);
+        if let Err(err) = fs::rename(&item, &target) {
+            let mut rollback_errs = Vec::new();
+            for (orig_src, orig_dst) in moved.into_iter().rev() {
+                if let Err(re) = fs::rename(&orig_dst, &orig_src) {
+                    rollback_errs.push(format!("{}: {re}", orig_dst.display()));
+                }
+            }
+            if !rollback_errs.is_empty() {
+                return Err(AppError::internal(
+                    "ARCHIVE_ROLLBACK_FAILED",
+                    format!(
+                        "Archive publish failed and rollback was incomplete: {}",
+                        rollback_errs.join("; ")
+                    ),
+                ));
+            }
+            return Err(AppError::from(err));
+        }
+        moved.push((item, target));
+    }
+    Ok(())
+}
+
+fn prevalidate_7z_archive(archive_path: &Path) -> AppResult<()> {
+    let output = wait_output_with_timeout(
+        Command::new("7z")
+            .arg("l")
+            .arg("-slt")
+            .arg("-bd")
+            .arg("--")
+            .arg(archive_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+        COMPRESS_TIMEOUT,
+        "7z list",
+    )?;
+    let stdout = String::from_utf8_lossy(&output);
+    let mut in_entries = false;
+    let mut entries_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut cur_path: Option<String> = None;
+    let mut cur_is_dir = false;
+    let mut cur_size: u64 = 0;
+    let mut cur_mode: Option<String> = None;
+    let mut cur_attrs: Option<String> = None;
+    let mut cur_symlink = false;
+    let mut cur_encrypted = false;
+
+    let mut flush = |path: &mut Option<String>,
+                     is_dir: &mut bool,
+                     size: &mut u64,
+                     mode: &mut Option<String>,
+                     attrs: &mut Option<String>,
+                     symlink: &mut bool,
+                     encrypted: &mut bool|
+     -> AppResult<()> {
+        let Some(raw_path) = path.take() else {
+            return Ok(());
+        };
+        let entry_is_dir = *is_dir;
+        let entry_size = *size;
+        let entry_mode = mode.take();
+        let entry_attrs = attrs.take();
+        let entry_symlink = *symlink;
+        let entry_encrypted = *encrypted;
+        *is_dir = false;
+        *size = 0;
+        *symlink = false;
+        *encrypted = false;
+
+        if entry_encrypted {
+            return Err(AppError::bad_request(
+                "ARCHIVE_ENCRYPTED",
+                "Encrypted archives are not supported",
+            ));
+        }
+        if entry_symlink {
+            return Err(AppError::bad_request(
+                "UNSAFE_ARCHIVE_ENTRY",
+                "Archive contains symbolic or hard links",
+            ));
+        }
+        if let Some(m) = entry_mode.as_deref() {
+            if let Some(first) = m.trim().chars().next()
+                && matches!(first, 'l' | 'b' | 'c' | 'p' | 's')
+            {
+                return Err(AppError::bad_request(
+                    "UNSAFE_ARCHIVE_ENTRY",
+                    "Archive contains symbolic link or special file",
+                ));
+            }
+        }
+        if let Some(a) = entry_attrs.as_deref() {
+            let trimmed = a.trim();
+            if trimmed.contains('l') || trimmed.contains('L') {
+                return Err(AppError::bad_request(
+                    "UNSAFE_ARCHIVE_ENTRY",
+                    "Archive contains symbolic link or reparse point",
+                ));
+            }
+        }
+
+        entries_count += 1;
+        if entries_count > MAX_ARCHIVE_ENTRIES {
+            return Err(AppError::payload_too_large(
+                "ARCHIVE_LIMIT_EXCEEDED",
+                "Archive entry limit exceeded",
+            ));
+        }
+
+        let parts = safe_member_parts(&raw_path, entry_is_dir)?;
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let key = parts.join("/");
+        if !seen.insert(key) {
+            return Err(AppError::bad_request(
+                "ARCHIVE_EXTRACT_FAILED",
+                "Archive contains duplicate members",
+            ));
+        }
+        if entry_is_dir && entry_size > 0 {
+            return Err(AppError::bad_request(
+                "UNSAFE_ARCHIVE_ENTRY",
+                "Archive directory contains unexpected data",
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(entry_size);
+        if total_bytes > MAX_ARCHIVE_EXPANDED_BYTES {
+            return Err(AppError::payload_too_large(
+                "ARCHIVE_LIMIT_EXCEEDED",
+                "Archive expanded size limit exceeded",
+            ));
+        }
+        Ok(())
+    };
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !in_entries {
+            if trimmed == "----------" {
+                in_entries = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush(
+                &mut cur_path,
+                &mut cur_is_dir,
+                &mut cur_size,
+                &mut cur_mode,
+                &mut cur_attrs,
+                &mut cur_symlink,
+                &mut cur_encrypted,
+            )?;
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            let k = key.trim();
+            let v = val.trim();
+            match k {
+                "Path" => cur_path = Some(v.to_string()),
+                "Folder" => cur_is_dir = v == "+",
+                "Size" => {
+                    if !v.is_empty() {
+                        cur_size = v.parse::<u64>().map_err(|_| {
+                            AppError::bad_request("ARCHIVE_EXTRACT_FAILED", "Invalid 7z entry size")
+                        })?;
+                    }
+                }
+                "Mode" => cur_mode = Some(v.to_string()),
+                "Attributes" => cur_attrs = Some(v.to_string()),
+                "Symbolic Link" | "Hard Link" => {
+                    if !v.is_empty() {
+                        cur_symlink = true;
+                    }
+                }
+                "Encrypted" => {
+                    if v == "+" {
+                        cur_encrypted = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    flush(
+        &mut cur_path,
+        &mut cur_is_dir,
+        &mut cur_size,
+        &mut cur_mode,
+        &mut cur_attrs,
+        &mut cur_symlink,
+        &mut cur_encrypted,
+    )?;
+    Ok(())
+}
+
+fn wait_output_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+    label: &str,
+) -> AppResult<Vec<u8>> {
+    let mut stdout_handle = child.stdout.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout_handle {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let res = wait_with_timeout(child, timeout, label);
+    let stdout = stdout_thread.join().unwrap_or_default();
+    res?;
+    Ok(stdout)
 }
 
 fn extract_zip(archive_path: &Path, dest: &Path) -> AppResult<()> {
@@ -575,7 +829,10 @@ fn extract_zip(archive_path: &Path, dest: &Path) -> AppResult<()> {
             continue;
         }
         if !seen.insert(parts.join("/")) {
-            continue;
+            return Err(AppError::bad_request(
+                "ARCHIVE_EXTRACT_FAILED",
+                "Archive contains duplicate members",
+            ));
         }
         let declared = entry.size();
         let mut out = open_member_exclusive(&target)?;
@@ -708,6 +965,26 @@ pub fn build_zip_bytes(entries: &[(String, PathBuf)], max_bytes: u64) -> AppResu
     let mut total = 0u64;
     let mut count = 0usize;
     for (arc_name, path) in entries {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                #[cfg(unix)]
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    continue;
+                }
+                return Err(AppError::from(e));
+            }
+        };
+        if !file.metadata()?.is_file() {
+            continue;
+        }
         count += 1;
         if count > MAX_ARCHIVE_ENTRIES {
             return Err(AppError::payload_too_large(
@@ -718,7 +995,6 @@ pub fn build_zip_bytes(entries: &[(String, PathBuf)], max_bytes: u64) -> AppResu
         writer
             .start_file(arc_name, options)
             .map_err(|e| AppError::internal("ZIP_ERROR", e.to_string()))?;
-        let mut file = File::open(path)?;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = file.read(&mut buf)?;

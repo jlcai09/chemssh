@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -56,12 +56,7 @@ pub fn load_launcher_proxy_from(
     timeout: Duration,
 ) -> Option<LauncherProxy> {
     let path = bridge_path(port, home);
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.file_type().is_file() {
-        tracing::info!("Ignoring launcher proxy bridge {}: not a regular file", path.display());
-        return None;
-    }
-    let file = File::open(&path).ok()?;
+    let file = open_regular_bridge_file(&path)?;
     let mut payload = Vec::with_capacity(MAX_BRIDGE_BYTES.min(4096));
     let mut handle = file.take((MAX_BRIDGE_BYTES + 1) as u64);
     handle.read_to_end(&mut payload).ok()?;
@@ -149,9 +144,41 @@ fn is_reachable(host: &str, port: u16, timeout: Duration) -> bool {
         if let Ok(_stream) = TcpStream::connect_timeout(&addr, timeout) {
             return true;
         }
-        let _ = SocketAddr::from(addr);
     }
     false
+}
+
+fn open_regular_bridge_file(path: &std::path::Path) -> Option<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() {
+            tracing::info!(
+                "Ignoring launcher proxy bridge {}: not a regular file",
+                path.display()
+            );
+            return None;
+        }
+        Some(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            tracing::info!(
+                "Ignoring launcher proxy bridge {}: not a regular file",
+                path.display()
+            );
+            return None;
+        }
+        File::open(path).ok()
+    }
 }
 
 fn build_proxy_env(raw: Option<&Value>, proxy_url: &str, no_proxy: &str) -> HashMap<String, String> {

@@ -11,6 +11,8 @@ use crate::error::{AppError, AppResult};
 
 static CLIENT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{1,80}$").expect("valid regex"));
+static CACHE_SCOPE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.:-]{1,120}$").expect("valid regex"));
 
 #[derive(Debug, Clone, Default)]
 pub struct CleanupResult {
@@ -43,18 +45,20 @@ impl ClientCacheService {
 
     pub fn read_cache(&self, client_id: &str, scope: &str) -> AppResult<Value> {
         self.ensure_enabled()?;
+        let safe_scope = validate_scope(scope)?;
         let client_dir = self.client_dir(client_id)?;
-        let cache_dir = self.scope_dir(&client_dir, scope)?;
+        let cache_dir = self.scope_dir(&client_dir, safe_scope)?;
         let _ = self.touch_meta(client_id, &client_dir, false)?;
-        let preferences = self.read_json(&cache_dir.join("preferences.json"), json!({ "version": 1 }));
+        let preferences =
+            self.read_json(&cache_dir.join("preferences.json"), json!({ "version": 1 }))?;
         let boards = self.read_json(
             &cache_dir.join("boards.json"),
             json!({ "version": 1, "activeBoardId": Value::Null, "boards": [] }),
-        );
+        )?;
         Ok(json!({
             "enabled": true,
             "client_id": client_id,
-            "scope": scope,
+            "scope": safe_scope,
             "preferences": preferences,
             "boards": boards,
             "updated_at": iso_now(),
@@ -68,20 +72,22 @@ impl ClientCacheService {
         scope: &str,
     ) -> AppResult<Value> {
         self.ensure_enabled()?;
+        let safe_scope = validate_scope(scope)?;
         let client_dir = self.client_dir(client_id)?;
-        let cache_dir = self.scope_dir(&client_dir, scope)?;
+        let cache_dir = self.scope_dir(&client_dir, safe_scope)?;
         self.write_json(&cache_dir.join("preferences.json"), &preferences)?;
         let _ = self.touch_meta(client_id, &client_dir, true)?;
-        self.read_cache(client_id, scope)
+        self.read_cache(client_id, safe_scope)
     }
 
     pub fn write_boards(&self, client_id: &str, boards: Value, scope: &str) -> AppResult<Value> {
         self.ensure_enabled()?;
+        let safe_scope = validate_scope(scope)?;
         let client_dir = self.client_dir(client_id)?;
-        let cache_dir = self.scope_dir(&client_dir, scope)?;
+        let cache_dir = self.scope_dir(&client_dir, safe_scope)?;
         self.write_json(&cache_dir.join("boards.json"), &boards)?;
         let _ = self.touch_meta(client_id, &client_dir, true)?;
-        self.read_cache(client_id, scope)
+        self.read_cache(client_id, safe_scope)
     }
 
     pub fn heartbeat(&self, client_id: &str) -> AppResult<Value> {
@@ -168,11 +174,10 @@ impl ClientCacheService {
     }
 
     fn scope_dir(&self, client_dir: &Path, scope: &str) -> AppResult<PathBuf> {
-        let safe_scope = if scope.trim().is_empty() {
-            "default"
-        } else {
-            validate_client_id(scope.trim())?
-        };
+        let safe_scope = validate_scope(scope)?;
+        if safe_scope == "default" {
+            return Ok(client_dir.to_path_buf());
+        }
         let dir = client_dir.join("scopes").join(safe_scope);
         fs::create_dir_all(&dir)?;
         Ok(dir)
@@ -181,12 +186,23 @@ impl ClientCacheService {
     fn touch_meta(&self, client_id: &str, client_dir: &Path, saved: bool) -> AppResult<Value> {
         let path = client_dir.join("meta.json");
         let now = iso_now();
-        let mut meta = self.read_json(&path, json!({}));
+        let mut meta = self.read_json(
+            &path,
+            json!({
+                "client_id": client_id,
+                "created_at": now,
+                "last_seen_at": now,
+                "last_saved_at": Value::Null,
+            }),
+        )?;
         if !meta.is_object() {
             meta = json!({});
         }
         let obj = meta.as_object_mut().expect("object");
         obj.insert("client_id".into(), Value::String(client_id.to_string()));
+        obj.entry("created_at")
+            .or_insert_with(|| Value::String(now.clone()));
+        obj.entry("last_saved_at").or_insert(Value::Null);
         obj.insert("last_seen_at".into(), Value::String(now.clone()));
         if saved {
             obj.insert("last_saved_at".into(), Value::String(now));
@@ -195,11 +211,24 @@ impl ClientCacheService {
         Ok(meta)
     }
 
-    fn read_json(&self, path: &Path, default: Value) -> Value {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return default;
+    fn read_json(&self, path: &Path, default: Value) -> AppResult<Value> {
+        let meta = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => return Ok(default),
         };
-        serde_json::from_str(&raw).unwrap_or(default)
+        if meta.len() > self.max_bytes as u64 {
+            return Err(AppError::payload_too_large(
+                "CLIENT_CACHE_TOO_LARGE",
+                "Client cache file is too large",
+            ));
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Ok(default);
+        };
+        Ok(serde_json::from_str(&raw)
+            .ok()
+            .filter(|v: &Value| v.is_object())
+            .unwrap_or(default))
     }
 
     fn write_json(&self, path: &Path, value: &Value) -> AppResult<()> {
@@ -224,7 +253,9 @@ impl ClientCacheService {
     }
 
     fn is_stale(&self, client_dir: &Path, cutoff: DateTime<Utc>) -> bool {
-        let meta = self.read_json(&client_dir.join("meta.json"), json!({}));
+        let meta = self
+            .read_json(&client_dir.join("meta.json"), json!({}))
+            .unwrap_or_else(|_| json!({}));
         let ts = meta
             .get("last_seen_at")
             .and_then(|v| v.as_str())
@@ -248,6 +279,20 @@ pub fn validate_client_id(client_id: &str) -> AppResult<&str> {
         ));
     }
     Ok(client_id)
+}
+
+pub fn validate_scope(scope: &str) -> AppResult<&str> {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() {
+        return Ok("default");
+    }
+    if !CACHE_SCOPE_RE.is_match(trimmed) || trimmed == "." || trimmed == ".." {
+        return Err(AppError::bad_request(
+            "INVALID_CLIENT_CACHE_SCOPE",
+            "Invalid client cache scope",
+        ));
+    }
+    Ok(trimmed)
 }
 
 fn iso_now() -> String {

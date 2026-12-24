@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use strucio_core::{
@@ -80,20 +82,22 @@ impl StructureReader {
     pub fn fmax_all(&self, compute_missing: bool, cancel: Option<&CancelToken>) -> AppResult<Vec<Option<f64>>> {
         match self {
             Self::Strucio(r) => Ok(r.fmax_all(compute_missing, cancel)?),
-            Self::FlashTraj(r) => Ok(r.fmax_all()),
+            Self::FlashTraj(r) => Ok(r.fmax_all_with_cancel(cancel)),
         }
     }
 
-    pub fn preferred_chunk_frames(&self, default_chunk: usize) -> usize {
+    pub fn preferred_chunk_frames(&self, default_chunk: usize) -> Option<usize> {
         match self {
-            Self::Strucio(_) => default_chunk,
+            Self::Strucio(_) => None,
             Self::FlashTraj(r) => {
                 let upper = r.chunk_frames.min(default_chunk).max(1);
                 let min_div = upper.min(8);
-                (min_div..=upper)
-                    .rev()
-                    .find(|d| r.chunk_frames % d == 0)
-                    .unwrap_or(upper)
+                Some(
+                    (min_div..=upper)
+                        .rev()
+                        .find(|d| r.chunk_frames % d == 0)
+                        .unwrap_or(upper),
+                )
             }
         }
     }
@@ -420,6 +424,122 @@ fn frame_to_dto(frame: &Frame, index: usize, include_species: bool, digits: usiz
     }
 }
 
+fn max_atoms_error(n_atoms: usize, limit: usize) -> AppError {
+    AppError::payload_too_large(
+        "STRUCTURE_TOO_MANY_ATOMS",
+        format!("Structure has {n_atoms} atoms; limit is {limit}."),
+    )
+}
+
+fn max_frames_error(limit: usize) -> AppError {
+    AppError::payload_too_large(
+        "STRUCTURE_TOO_MANY_FRAMES",
+        format!("Structure has more than {limit} frames."),
+    )
+}
+
+fn frame_out_of_range_error(index: usize, total: usize) -> AppError {
+    AppError::not_found(
+        "FRAME_INDEX_OUT_OF_RANGE",
+        format!("Frame index is outside range: {index} (total {total})"),
+    )
+}
+
+fn request_cancelled_error() -> AppError {
+    AppError::new(
+        "REQUEST_CANCELLED",
+        "Request was cancelled",
+        StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT),
+    )
+}
+
+fn is_native_indexed_format(fmt: FormatKind) -> bool {
+    matches!(
+        fmt,
+        FormatKind::FlashTraj | FormatKind::AseTraj | FormatKind::Outcar | FormatKind::AseDb
+    )
+}
+
+fn check_frame_limit(reader: &StructureReader, settings: &Settings) -> AppResult<()> {
+    let limit = if is_native_indexed_format(reader.format()) {
+        settings.viewer.ase.max_indexed_frames
+    } else {
+        settings.viewer.ase.max_frames
+    };
+    if reader.len() > limit {
+        return Err(max_frames_error(limit));
+    }
+    Ok(())
+}
+
+fn check_atoms_limit(n_atoms: usize, settings: &Settings) -> AppResult<()> {
+    if n_atoms > settings.viewer.ase.max_atoms {
+        return Err(max_atoms_error(n_atoms, settings.viewer.ase.max_atoms));
+    }
+    Ok(())
+}
+
+pub fn frame_chunk_count(
+    settings: &Settings,
+    n_atoms: Option<usize>,
+    requested: usize,
+    json_transport: bool,
+) -> AppResult<usize> {
+    let cfg = &settings.viewer.ase;
+    let effective_atoms = match n_atoms {
+        Some(n) => {
+            if n > cfg.max_atoms {
+                return Err(max_atoms_error(n, cfg.max_atoms));
+            }
+            if n == 0 {
+                return Err(AppError::bad_request(
+                    "STRUCTURE_PARSE_FAILED",
+                    "Structure summary has an empty frame",
+                ));
+            }
+            n
+        }
+        None => cfg.max_atoms,
+    };
+    let bytes_per_frame = effective_atoms
+        .max(1)
+        .saturating_mul(if json_transport { 256 } else { 32 })
+        .saturating_add(256);
+    let budget_bytes = cfg.max_chunk_size_mb.saturating_mul(1024 * 1024);
+    let by_budget = (budget_bytes / bytes_per_frame.max(1)).max(1);
+    Ok(requested.min(cfg.binary_chunk_frames).min(by_budget).max(1))
+}
+
+pub fn stream_binary_chunk_count(
+    settings: &Settings,
+    n_atoms: Option<usize>,
+    requested: usize,
+) -> AppResult<usize> {
+    let cfg = &settings.viewer.ase;
+    let effective_atoms = match n_atoms {
+        Some(n) => {
+            if n > cfg.max_atoms {
+                return Err(max_atoms_error(n, cfg.max_atoms));
+            }
+            if n == 0 {
+                return Err(AppError::bad_request(
+                    "STRUCTURE_PARSE_FAILED",
+                    "Structure summary has an empty frame",
+                ));
+            }
+            n
+        }
+        None => cfg.max_atoms,
+    };
+    let bytes_per_frame = effective_atoms
+        .max(1)
+        .saturating_mul(18)
+        .saturating_add(256);
+    let budget_bytes = cfg.max_chunk_size_mb.saturating_mul(1024 * 1024);
+    let by_budget = (budget_bytes / bytes_per_frame.max(1)).max(1);
+    Ok(requested.min(cfg.stream_chunk_frames).min(by_budget).max(1))
+}
+
 fn check_size_limit(path: &Path, settings: &Settings, force: bool) -> AppResult<bool> {
     if !path.is_file() {
         return Ok(false);
@@ -428,12 +548,8 @@ fn check_size_limit(path: &Path, settings: &Settings, force: bool) -> AppResult<
     let len = fs::metadata(path)?.len();
     if len > max_bytes && !force {
         return Err(AppError::payload_too_large(
-            "FILE_TOO_LARGE",
-            format!(
-                "Structure file ({:.1} MB) exceeds viewer limit ({} MB). Pass force=true to override.",
-                len as f64 / (1024.0 * 1024.0),
-                settings.viewer.max_file_size_mb
-            ),
+            "STRUCTURE_FILE_TOO_LARGE",
+            format!("File is {len} bytes; limit is {max_bytes} bytes. Pass force=true to override."),
         ));
     }
     Ok(len > max_bytes && force)
@@ -569,16 +685,31 @@ pub fn open_reader(
     cancel: Option<&CancelToken>,
 ) -> AppResult<(std::path::PathBuf, Arc<StructureReader>, bool)> {
     if !settings.viewer.ase.enabled {
-        return Err(AppError::forbidden(
-            "STRUCTURE_VIEWER_DISABLED",
-            "Structure viewer is disabled",
+        return Err(AppError::bad_request(
+            "ASE_VIEWER_DISABLED",
+            "ASE structure preview is disabled",
         ));
     }
-    let path = security.resolve_path(Some(raw_path))?;
-    if !path.exists() {
-        return Err(AppError::not_found("FILE_NOT_FOUND", "Structure file not found"));
-    }
-    if is_flashtraj_dir(&path) {
+    let path = security.resolve_path_with_symlink(Some(raw_path), false)?;
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|_| AppError::not_found("FILE_NOT_FOUND", "Structure file not found"))?;
+    if meta.is_dir() && is_flashtraj_dir(&path) {
+        const SIDECARS: &[&str] = &[
+            "header.bin",
+            "chunks.idx",
+            "pos.bin",
+            "forces.bin",
+            "energy.f64",
+            "cell.f32",
+            "step.i64",
+            "stress.f32",
+            "fmax.f32",
+        ];
+        for name in SIDECARS {
+            let sidecar = path.join(name);
+            let sidecar_str = sidecar.to_string_lossy();
+            security.resolve_path(Some(&sidecar_str))?;
+        }
         let cache_chunks = settings.viewer.ase.flashtraj_cache_chunks;
         let cache_max_mb = settings.viewer.ase.flashtraj_cache_max_mb;
         let key = make_reader_cache_key(
@@ -592,6 +723,7 @@ pub fn open_reader(
             && let Ok(mut guard) = reader_cache().lock()
             && let Some(cached) = guard.get(k)
         {
+            check_frame_limit(&cached, settings)?;
             return Ok((path, cached, force));
         }
         let reader = Arc::new(StructureReader::FlashTraj(FlashTrajReader::open(
@@ -600,6 +732,7 @@ pub fn open_reader(
             cache_max_mb,
             settings.viewer.ase.flashtraj_num_threads,
         )?));
+        check_frame_limit(&reader, settings)?;
         if let Some(k) = key
             && let Ok(mut guard) = reader_cache().lock()
         {
@@ -607,11 +740,16 @@ pub fn open_reader(
         }
         return Ok((path, reader, force));
     }
-    if path.is_file()
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ftraj"))
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(AppError::bad_request(
+            "NOT_A_FILE",
+            format!("Path is not a file: {}", path.display()),
+        ));
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ftraj"))
     {
         let mut magic = [0u8; 4];
         let is_zip = std::fs::File::open(&path)
@@ -625,7 +763,7 @@ pub fn open_reader(
         };
         return Err(AppError::bad_request("FTRAJ_INVALID", msg));
     }
-    let overridden = check_size_limit(&path, settings, force)?;
+    let _overridden = check_size_limit(&path, settings, force)?;
     let hint = parse_format_hint(format_hint).or_else(|| {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         detect_structure_kind(name).and_then(|k| parse_format_hint(Some(k)))
@@ -640,11 +778,13 @@ pub fn open_reader(
         && let Ok(mut guard) = reader_cache().lock()
         && let Some(cached) = guard.get(k)
     {
-        return Ok((path, cached, overridden));
+        check_frame_limit(&cached, settings)?;
+        return Ok((path, cached, force));
     }
     let reader = Arc::new(StructureReader::Strucio(AnyReader::open(
         &path, detected, cancel,
     )?));
+    check_frame_limit(&reader, settings)?;
     if cacheable
         && !matches!(reader.format(), FormatKind::Cube | FormatKind::Chgcar)
         && let Some(k) = key
@@ -652,7 +792,7 @@ pub fn open_reader(
     {
         guard.insert(k, Arc::clone(&reader));
     }
-    Ok((path, reader, overridden))
+    Ok((path, reader, force))
 }
 
 pub fn preview(
@@ -667,21 +807,15 @@ pub fn preview(
         open_reader(security, settings, raw_path, format_hint, force, cancel)?;
     let n_frames = reader.len();
     if n_frames == 0 {
-        return Err(AppError::new(
-            "EMPTY_STRUCTURE",
+        return Err(AppError::bad_request(
+            "STRUCTURE_PARSE_FAILED",
             "Structure file contains no frames",
-            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
         ));
     }
     let initial_idx = n_frames - 1;
     let first = reader.read_frame(initial_idx)?;
     let n_atoms = first.n_atoms();
-    if n_atoms > settings.viewer.ase.max_atoms && !force {
-        return Err(AppError::payload_too_large(
-            "TOO_MANY_ATOMS",
-            format!("Atom count {n_atoms} exceeds limit {}", settings.viewer.ase.max_atoms),
-        ));
-    }
+    check_atoms_limit(n_atoms, settings)?;
     let fmt = format_display_name(reader.format()).to_string();
     let (file_incomplete, scan_completed, warnings) = match reader.report() {
         Some(rep) => (
@@ -699,7 +833,7 @@ pub fn preview(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    let transport = if settings.viewer.ase.prefer_binary {
+    let transport = if settings.viewer.ase.prefer_binary && n_frames > 1 {
         "binary-available"
     } else {
         "json"
@@ -723,11 +857,12 @@ pub fn preview(
         };
         check_0 && check_mid
     };
-    let has_global_metrics = matches!(
-        reader.format(),
-        FormatKind::AseTraj | FormatKind::Outcar | FormatKind::AseDb | FormatKind::FlashTraj
-    );
-    let preferred = reader.preferred_chunk_frames(settings.viewer.ase.binary_chunk_frames);
+    let has_global_metrics = n_frames > 1
+        && matches!(
+            reader.format(),
+            FormatKind::AseTraj | FormatKind::Outcar | FormatKind::AseDb | FormatKind::FlashTraj
+        );
+    let preferred_chunk_frames = reader.preferred_chunk_frames(settings.viewer.ase.binary_chunk_frames);
     Ok(AsePreviewResponse {
         path: path.to_string_lossy().to_string(),
         name,
@@ -744,7 +879,7 @@ pub fn preview(
         scan_completed,
         warnings,
         has_global_metrics,
-        preferred_chunk_frames: Some(preferred),
+        preferred_chunk_frames,
     })
 }
 
@@ -797,7 +932,7 @@ pub fn metrics(
     let (path, reader, _) =
         open_reader(security, settings, raw_path, format_hint, force, cancel)?;
     let n_frames = reader.len();
-    let cap = max_points.clamp(10, 50_000);
+    let cap = max_points.clamp(16, 4096);
     let step = (n_frames / cap).max(1);
     let sampled = step > 1;
     let energies = reader.energies()?;
@@ -828,12 +963,10 @@ pub fn read_single_frame(
     let (_, reader, _) =
         open_reader(security, settings, raw_path, format_hint, force, cancel)?;
     if frame_index >= reader.len() {
-        return Err(AppError::bad_request(
-            "INVALID_FRAME_INDEX",
-            format!("frame index {frame_index} out of range (0..{})", reader.len()),
-        ));
+        return Err(frame_out_of_range_error(frame_index, reader.len()));
     }
     let frame = reader.read_frame(frame_index)?;
+    check_atoms_limit(frame.n_atoms(), settings)?;
     Ok(frame_to_dto(
         &frame,
         frame_index,
@@ -853,21 +986,37 @@ pub fn read_frame_chunk(
     force: bool,
     cancel: Option<&CancelToken>,
 ) -> AppResult<AseFrameChunkResponse> {
+    if count == 0 {
+        return Err(AppError::bad_request(
+            "INVALID_FRAME_RANGE",
+            "Chunk count must be greater than 0",
+        ));
+    }
     let (_, reader, _) =
         open_reader(security, settings, raw_path, format_hint, force, cancel)?;
     let total = reader.len();
+    if start >= total {
+        return Err(frame_out_of_range_error(start, total));
+    }
     let step = stride.max(1);
-    let limit = count.clamp(1, settings.viewer.ase.stream_chunk_frames);
+    let first_atoms = reader.read_frame(start).ok().map(|f| f.n_atoms());
+    let limit = frame_chunk_count(settings, first_atoms, count, true)?;
     let digits = settings.viewer.ase.json_round_digits;
     let mut frames = Vec::new();
     let mut idx = start;
     while idx < total && frames.len() < limit {
-        if let Some(tok) = cancel {
-            tok.check()?;
+        if let Some(tok) = cancel
+            && tok.is_cancelled()
+        {
+            return Err(request_cancelled_error());
         }
         let frame = reader.read_frame(idx)?;
-        frames.push(frame_to_dto(&frame, idx, frames.is_empty(), digits));
+        check_atoms_limit(frame.n_atoms(), settings)?;
+        frames.push(frame_to_dto(&frame, idx, true, digits));
         idx = idx.saturating_add(step);
+    }
+    if frames.is_empty() {
+        return Err(frame_out_of_range_error(start, total));
     }
     Ok(AseFrameChunkResponse {
         start,
@@ -883,9 +1032,19 @@ pub fn encode_cwb1_chunk(
     count: usize,
     stride: usize,
     codec: PositionCodec,
+    max_atoms: usize,
     cancel: Option<&CancelToken>,
 ) -> AppResult<(Vec<u8>, usize)> {
+    if count == 0 {
+        return Err(AppError::bad_request(
+            "INVALID_FRAME_RANGE",
+            "Chunk count must be greater than 0",
+        ));
+    }
     let total = reader.len();
+    if start >= total {
+        return Err(frame_out_of_range_error(start, total));
+    }
     let step = stride.max(1);
     let mut indices = Vec::new();
     let mut frame_indices = Vec::new();
@@ -895,11 +1054,19 @@ pub fn encode_cwb1_chunk(
         frame_indices.push(idx as i32);
         idx = idx.saturating_add(step);
     }
-    if indices.is_empty() {
-        return Err(AppError::bad_request("INVALID_FRAME_RANGE", "No frames in requested range"));
+    // Match Python _stream_frame_selection: sparse streams include final frame n_frames - 1.
+    if step > 1 && indices.len() < count && indices.last().copied().unwrap_or(0) < total - 1 {
+        let last = total - 1;
+        indices.push(last);
+        frame_indices.push(last as i32);
     }
-    if let Some(tok) = cancel {
-        tok.check()?;
+    if indices.is_empty() {
+        return Err(frame_out_of_range_error(start, total));
+    }
+    if let Some(tok) = cancel
+        && tok.is_cancelled()
+    {
+        return Err(request_cancelled_error());
     }
 
     let name = path
@@ -919,16 +1086,25 @@ pub fn encode_cwb1_chunk(
     };
 
     if let Some(batch) = reader.read_batch_f32(&indices)? {
+        if batch.n_atoms > max_atoms {
+            return Err(max_atoms_error(batch.n_atoms, max_atoms));
+        }
         let encoded = encode_cwb1(&batch, &meta, codec)?;
         return Ok((encoded, indices.len()));
     }
 
     let mut frames = Vec::with_capacity(indices.len());
     for &frame_idx in &indices {
-        if let Some(tok) = cancel {
-            tok.check()?;
+        if let Some(tok) = cancel
+            && tok.is_cancelled()
+        {
+            return Err(request_cancelled_error());
         }
-        frames.push(reader.read_frame(frame_idx)?);
+        let frame = reader.read_frame(frame_idx)?;
+        if frame.n_atoms() > max_atoms {
+            return Err(max_atoms_error(frame.n_atoms(), max_atoms));
+        }
+        frames.push(frame);
     }
     let first = &frames[0];
     let uniform_topology = frames
@@ -970,6 +1146,98 @@ fn linspace_round_indices(size: usize, max_edge: usize) -> Vec<usize> {
         .collect()
 }
 
+fn peek_cube_header(path: &Path, max_atoms: usize) -> AppResult<()> {
+    let file = fs::File::open(path)
+        .map_err(|_| AppError::bad_request("FILE_READ_FAILED", "Cannot read preview file"))?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    // Skip 2 comment lines
+    for _ in 0..2 {
+        line.clear();
+        if reader.read_line(&mut line).map_err(|_| {
+            AppError::bad_request("FILE_READ_FAILED", "Cannot read preview file")
+        })? == 0
+        {
+            return Err(AppError::new(
+                "INVALID_SCIENTIFIC_DATA",
+                "Invalid or incomplete scientific data",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ));
+        }
+    }
+    line.clear();
+    if reader.read_line(&mut line).map_err(|_| {
+        AppError::bad_request("FILE_READ_FAILED", "Cannot read preview file")
+    })? == 0
+    {
+        return Err(AppError::new(
+            "INVALID_SCIENTIFIC_DATA",
+            "Invalid or incomplete scientific data",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.is_empty() {
+        return Err(AppError::new(
+            "INVALID_SCIENTIFIC_DATA",
+            "Invalid or incomplete scientific data",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
+    let count: i64 = parts[0].parse().map_err(|_| {
+        AppError::new(
+            "INVALID_SCIENTIFIC_DATA",
+            "Invalid or incomplete scientific data",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+    })?;
+    if count.unsigned_abs() as usize > max_atoms {
+        return Err(max_atoms_error(count.unsigned_abs() as usize, max_atoms));
+    }
+    if parts.len() > 4 {
+        let nval: i64 = parts[4].parse().unwrap_or(1);
+        if nval != 1 {
+            return Err(AppError::new(
+                "MULTIPLE_CUBE_FIELDS",
+                "Export a single orbital per Cube file for preview",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ));
+        }
+    }
+    if count < 0 {
+        // 3 axis lines + |count| atom lines, then field count line
+        let skip = 3usize.saturating_add(count.unsigned_abs() as usize);
+        for _ in 0..skip {
+            line.clear();
+            if reader.read_line(&mut line).map_err(|_| {
+                AppError::bad_request("FILE_READ_FAILED", "Cannot read preview file")
+            })? == 0
+            {
+                return Err(AppError::new(
+                    "INVALID_SCIENTIFIC_DATA",
+                    "Invalid or incomplete scientific data",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ));
+            }
+        }
+        line.clear();
+        if reader.read_line(&mut line).map_err(|_| {
+            AppError::bad_request("FILE_READ_FAILED", "Cannot read preview file")
+        })? > 0
+            && let Some(first) = line.split_whitespace().next()
+            && let Ok(nfields) = first.parse::<i64>()
+            && nfields != 1
+        {
+            return Err(AppError::new(
+                "MULTIPLE_CUBE_FIELDS",
+                "Export a single orbital per Cube file for preview",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn volume_binary(
     security: &WorkspaceSecurity,
     settings: &Settings,
@@ -977,18 +1245,22 @@ pub fn volume_binary(
     force: bool,
     cancel: Option<&CancelToken>,
 ) -> AppResult<Vec<u8>> {
-    let path = security.resolve_path(Some(raw_path))?;
+    let path = security.resolve_path_with_symlink(Some(raw_path), false)?;
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let Some(grid_fmt) = grid_format(name) else {
         return Err(AppError::unsupported_media_type(
-            "NOT_A_VOLUME",
-            "File is not a supported volumetric grid (CHGCAR/LOCPOT/ELFCAR/cube)",
+            "UNKNOWN_GRID",
+            "Expected a VASP grid or Cube file",
         ));
     };
+    if grid_fmt == "cube" && path.is_file() {
+        peek_cube_header(&path, settings.viewer.ase.max_atoms)?;
+    }
     let (_, reader, _) = open_reader(security, settings, raw_path, Some(grid_fmt), force, cancel)?;
     let vol = reader.volume().ok_or_else(|| {
-        AppError::unsupported_media_type("NO_VOLUME_DATA", "File does not contain volumetric grid data")
+        AppError::unsupported_media_type("UNKNOWN_GRID", "Expected a VASP grid or Cube file")
     })?;
+    check_atoms_limit(vol.frame.n_atoms(), settings)?;
     encode_volume_blob(vol, grid_fmt)
 }
 
@@ -1166,6 +1438,106 @@ fn encode_volume_blob(vol: &Volume, grid_fmt: &str) -> AppResult<Vec<u8>> {
 // OUTCAR vibrational frequencies preview (pure Rust)
 // ---------------------------------------------------------------------------
 
+const FREQ_MAX_LINE_BYTES: usize = 1024 * 1024;
+const FREQ_MAX_MODES: usize = 30_000;
+const FREQ_MAX_VECTOR_ROWS: usize = 300_000;
+
+fn parse_sci_f64(raw: &str) -> Option<f64> {
+    let normalized = raw.replace(['D', 'd'], "E");
+    let v = normalized.parse::<f64>().ok()?;
+    v.is_finite().then_some(v)
+}
+
+fn parse_outcar_symbol(label: &str) -> String {
+    let base = label.split('_').next().unwrap_or("").trim();
+    if strucio_core::number_for_symbol(base).is_some() {
+        base.to_string()
+    } else {
+        "X".to_string()
+    }
+}
+
+fn parse_outcar_potcar_symbol(line: &str) -> Option<String> {
+    if !line.contains("POTCAR:") {
+        return None;
+    }
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let raw = if line.contains("1/r") && parts.len() > 1 {
+        parts[1]
+    } else if parts.len() > 2 {
+        parts[2]
+    } else {
+        return None;
+    };
+    let base = raw.split('_').next().unwrap_or("");
+    let sym: String = base.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    if sym.is_empty() {
+        None
+    } else {
+        Some(parse_outcar_symbol(&sym))
+    }
+}
+
+fn parse_outcar_mode_header(line: &str) -> Option<(usize, bool, f64, f64, f64)> {
+    if !line.contains("THz") || !line.contains("cm-1") || !line.contains("meV") {
+        return None;
+    }
+    let trimmed = line.trim_start();
+    let idx_end = trimmed.find(|c: char| !c.is_ascii_digit())?;
+    if idx_end == 0 {
+        return None;
+    }
+    let index = trimmed[..idx_end].parse::<usize>().ok()?;
+    let rest = trimmed[idx_end..].trim_start();
+    let (imaginary, after_f) = if let Some(r) = rest.strip_prefix("f/i") {
+        (true, r)
+    } else if let Some(r) = rest.strip_prefix('f') {
+        (false, r)
+    } else {
+        return None;
+    };
+    let after_eq = after_f.trim_start().strip_prefix('=')?.trim_start();
+    let thz = parse_sci_f64(after_eq.split_whitespace().next()?)?;
+    let parse_before = |marker: &str| -> Option<f64> {
+        let before = line.split(marker).next()?;
+        parse_sci_f64(before.split_whitespace().last()?)
+    };
+    let cm = parse_before("cm-1")?;
+    let mev = parse_before("meV")?;
+    Some((index, imaginary, thz, cm, mev))
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut String) -> AppResult<usize> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let avail = reader.fill_buf().map_err(|_| {
+            AppError::bad_request("FILE_READ_FAILED", "Cannot read preview file")
+        })?;
+        if avail.is_empty() {
+            return Ok(total);
+        }
+        let (done, used) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (true, pos + 1),
+            None => (false, avail.len()),
+        };
+        total = total.saturating_add(used);
+        if total > FREQ_MAX_LINE_BYTES {
+            return Err(AppError::new(
+                "INVALID_SCIENTIFIC_DATA",
+                "Invalid or incomplete scientific data",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ));
+        }
+        let s = String::from_utf8_lossy(&avail[..used]);
+        buf.push_str(&s);
+        reader.consume(used);
+        if done {
+            return Ok(total);
+        }
+    }
+}
+
 pub fn frequencies_json(
     security: &WorkspaceSecurity,
     settings: &Settings,
@@ -1173,84 +1545,246 @@ pub fn frequencies_json(
     force: bool,
     cancel: Option<&CancelToken>,
 ) -> AppResult<Value> {
-    let (path, reader, _) =
-        open_reader(security, settings, raw_path, Some("outcar"), force, cancel)?;
-    let text = fs::read_to_string(&path)?;
-    let modes = parse_outcar_frequencies(&text);
-    let last_frame = reader.read_frame(reader.len().saturating_sub(1))?;
-    let symbols: Vec<String> = last_frame
-        .numbers
-        .iter()
-        .map(|&z| symbol_for_number(z).to_string())
-        .collect();
-    let cell: Option<Vec<[f64; 3]>> = last_frame.cell.map(|c| {
-        vec![
-            [c[0], c[1], c[2]],
-            [c[3], c[4], c[5]],
-            [c[6], c[7], c[8]],
-        ]
-    });
+    if !settings.viewer.ase.enabled {
+        return Err(AppError::bad_request(
+            "ASE_VIEWER_DISABLED",
+            "ASE structure preview is disabled",
+        ));
+    }
+    let path = security.resolve_path_with_symlink(Some(raw_path), false)?;
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|_| AppError::not_found("FILE_NOT_FOUND", "Structure file not found"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(AppError::bad_request(
+            "NOT_A_FILE",
+            format!("Path is not a file: {}", path.display()),
+        ));
+    }
+    let _ = check_size_limit(&path, settings, force)?;
+    let max_atoms = settings.viewer.ase.max_atoms;
+
+    let file = fs::File::open(&path)
+        .map_err(|_| AppError::bad_request("FILE_READ_FAILED", "Cannot read preview file"))?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut line_count = 0usize;
+
+    let mut species: Vec<String> = Vec::new();
+    let mut potentials: Vec<String> = Vec::new();
+    let mut symbols: Vec<String> = Vec::new();
+    let mut count: Option<usize> = None;
+    let mut cell: Option<Vec<[f64; 3]>> = None;
+    let mut modes: BTreeMap<usize, Value> = BTreeMap::new();
+    let mut current_idx: Option<usize> = None;
+    let mut current_meta: Option<(usize, bool, f64, f64, f64)> = None;
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    let mut vectors: Vec<[f64; 3]> = Vec::new();
+    let mut reading_vectors = false;
+    let mut total_rows = 0usize;
+
+    let finish_mode = |modes: &mut BTreeMap<usize, Value>,
+                       current_idx: &mut Option<usize>,
+                       current_meta: &mut Option<(usize, bool, f64, f64, f64)>,
+                       positions: &mut Vec<[f64; 3]>,
+                       vectors: &mut Vec<[f64; 3]>,
+                       count: Option<usize>| {
+        if let (Some(idx), Some((mi, imag, thz, cm, mev))) = (*current_idx, *current_meta)
+            && !vectors.is_empty()
+            && (count.is_none() || count == Some(vectors.len()))
+        {
+            modes.insert(
+                idx,
+                json!({
+                    "index": mi,
+                    "imaginary": imag,
+                    "thz": thz,
+                    "cm": cm,
+                    "mev": mev,
+                    "positions": std::mem::take(positions),
+                    "vectors": std::mem::take(vectors),
+                }),
+            );
+        } else {
+            positions.clear();
+            vectors.clear();
+        }
+        *current_idx = None;
+        *current_meta = None;
+    };
+
+    loop {
+        if line_count % 1024 == 0
+            && let Some(tok) = cancel
+            && tok.is_cancelled()
+        {
+            return Err(request_cancelled_error());
+        }
+        if read_bounded_line(&mut reader, &mut line)? == 0 {
+            break;
+        }
+        line_count += 1;
+
+        if line.contains("POTCAR:") {
+            potentials.push(parse_outcar_potcar_symbol(&line).unwrap_or_else(|| "X".to_string()));
+        } else if line.contains("VRHFIN") && line.contains('=') {
+            if let Some((_, rhs)) = line.split_once('=') {
+                let label = rhs.split(':').next().unwrap_or("").trim();
+                species.push(parse_outcar_symbol(label));
+            }
+        } else if line.contains("ions per type") && line.contains('=') {
+            let Some((_, rhs)) = line.split_once('=') else {
+                continue;
+            };
+            let mut counts = Vec::new();
+            let mut sum = 0usize;
+            for tok in rhs.split_whitespace() {
+                let c: i64 = tok.parse().map_err(|_| {
+                    AppError::new(
+                        "INVALID_SCIENTIFIC_DATA",
+                        "Invalid or incomplete scientific data",
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    )
+                })?;
+                if c < 0 {
+                    return Err(AppError::new(
+                        "INVALID_SCIENTIFIC_DATA",
+                        "Invalid or incomplete scientific data",
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    ));
+                }
+                sum = sum.saturating_add(c as usize);
+                counts.push(c as usize);
+            }
+            if sum > max_atoms {
+                return Err(max_atoms_error(sum, max_atoms));
+            }
+            count = Some(sum);
+            let names = if species.len() >= counts.len() {
+                &species
+            } else {
+                &potentials
+            };
+            if names.len() >= counts.len() {
+                symbols.clear();
+                let start = names.len() - counts.len();
+                for (name, c) in names[start..].iter().zip(counts.iter()) {
+                    for _ in 0..*c {
+                        symbols.push(name.clone());
+                    }
+                }
+            }
+        } else if line.contains("NIONS")
+            && let Some(pos) = line.find("NIONS")
+            && let Some(eq_pos) = line[pos..].find('=')
+            && let Some(tok) = line[pos + eq_pos + 1..].split_whitespace().next()
+            && let Ok(n) = tok.parse::<usize>()
+        {
+            if n > max_atoms {
+                return Err(max_atoms_error(n, max_atoms));
+            }
+            count = Some(n);
+        } else if line.contains("direct lattice vectors") {
+            let mut rows = Vec::with_capacity(3);
+            let mut tmp = String::new();
+            for _ in 0..3 {
+                if read_bounded_line(&mut reader, &mut tmp)? == 0 {
+                    break;
+                }
+                line_count += 1;
+                let vals: Vec<f64> = tmp
+                    .split_whitespace()
+                    .take(3)
+                    .filter_map(parse_sci_f64)
+                    .collect();
+                if vals.len() == 3 {
+                    rows.push([vals[0], vals[1], vals[2]]);
+                }
+            }
+            if rows.len() == 3 {
+                cell = Some(rows);
+            }
+        } else if let Some((index, imaginary, thz, cm, mev)) = parse_outcar_mode_header(&line) {
+            finish_mode(
+                &mut modes,
+                &mut current_idx,
+                &mut current_meta,
+                &mut positions,
+                &mut vectors,
+                count,
+            );
+            if index == 1 {
+                modes.clear();
+            }
+            if index > FREQ_MAX_MODES || modes.len() > FREQ_MAX_MODES {
+                return Err(AppError::payload_too_large(
+                    "TOO_MANY_MODES",
+                    "Too many vibrational modes for preview",
+                ));
+            }
+            current_idx = Some(index);
+            current_meta = Some((index, imaginary, thz, cm, mev));
+            modes.insert(
+                index,
+                json!({
+                    "index": index,
+                    "imaginary": imaginary,
+                    "thz": thz,
+                    "cm": cm,
+                    "mev": mev,
+                }),
+            );
+            reading_vectors = false;
+        } else if current_idx.is_some() && line.contains("dx") && line.contains("dz") {
+            reading_vectors = true;
+        } else if reading_vectors {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() != 6 {
+                reading_vectors = false;
+                continue;
+            }
+            let mut vals = [0.0f64; 6];
+            let mut ok = true;
+            for (k, tok) in cols.iter().enumerate() {
+                if let Some(v) = parse_sci_f64(tok) {
+                    vals[k] = v;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                reading_vectors = false;
+                continue;
+            }
+            total_rows += 1;
+            if total_rows > FREQ_MAX_VECTOR_ROWS || vectors.len() >= max_atoms {
+                return Err(AppError::payload_too_large(
+                    "TOO_MANY_VECTORS",
+                    "Vibrational eigenvector data exceeds preview limit",
+                ));
+            }
+            positions.push([vals[0], vals[1], vals[2]]);
+            vectors.push([vals[3], vals[4], vals[5]]);
+            if count == Some(vectors.len()) {
+                reading_vectors = false;
+            }
+        }
+    }
+
+    finish_mode(
+        &mut modes,
+        &mut current_idx,
+        &mut current_meta,
+        &mut positions,
+        &mut vectors,
+        count,
+    );
+
     Ok(json!({
-        "modes": modes,
+        "modes": modes.into_values().collect::<Vec<Value>>(),
         "symbols": symbols,
         "cell": cell,
     }))
-}
-
-fn parse_outcar_frequencies(text: &str) -> Vec<Value> {
-    let mut modes = Vec::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i].trim();
-        let is_mode_header = (line.contains("f  =") || line.contains("f/i=")) && line.contains("cm-1");
-        if is_mode_header {
-            let imaginary = line.contains("f/i=");
-            let parse_after = |marker: &str| -> Option<f64> {
-                line.split(marker)
-                    .next()
-                    .and_then(|before| before.split_whitespace().last())
-                    .and_then(|s| s.parse::<f64>().ok())
-            };
-            let thz = parse_after("THz").unwrap_or(0.0);
-            let cm = parse_after("cm-1").unwrap_or(0.0);
-            let mev = parse_after("meV").unwrap_or(0.0);
-            let sign = if imaginary { -1.0 } else { 1.0 };
-            let mut positions: Vec<[f64; 3]> = Vec::new();
-            let mut vectors: Vec<[f64; 3]> = Vec::new();
-            let mut j = i + 2;
-            while j < lines.len() {
-                let row = lines[j].trim();
-                if row.is_empty() || row.starts_with('-') || row.starts_with("Eigenvectors") {
-                    break;
-                }
-                let cols: Vec<f64> = row
-                    .split_whitespace()
-                    .filter_map(|t| t.parse::<f64>().ok())
-                    .collect();
-                if cols.len() == 6 {
-                    positions.push([cols[0], cols[1], cols[2]]);
-                    vectors.push([cols[3], cols[4], cols[5]]);
-                } else {
-                    break;
-                }
-                j += 1;
-            }
-            modes.push(json!({
-                "index": modes.len(),
-                "imaginary": imaginary,
-                "thz": sign * thz.abs(),
-                "cm": sign * cm.abs(),
-                "mev": sign * mev.abs(),
-                "positions": positions,
-                "vectors": vectors,
-            }));
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
-    modes
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,12 +1960,121 @@ fn hill_formula(numbers: &[i32], indices: &[usize]) -> String {
     parts.join("")
 }
 
+fn validate_fragment_request(req: &AseFragmentRequest) -> AppResult<()> {
+    if !matches!(
+        req.mode.as_str(),
+        "connected" | "same_formula" | "within_radius" | "whole_molecule_wrap"
+    ) {
+        return Err(AppError::bad_request(
+            "INVALID_FRAGMENT_MODE",
+            format!("Unsupported fragment query mode: {}", req.mode),
+        ));
+    }
+    if !(req.bond_scale.is_finite() && (0.4..=3.0).contains(&req.bond_scale)) {
+        return Err(AppError::bad_request(
+            "INVALID_BOND_SCALE",
+            "bond_scale must be between 0.4 and 3.0",
+        ));
+    }
+    if let Some(r) = req.radius
+        && !(r.is_finite() && r > 0.0 && r <= 50.0)
+    {
+        return Err(AppError::bad_request(
+            "INVALID_FRAGMENT_RADIUS",
+            "Radius must be greater than 0 and at most 50.0",
+        ));
+    }
+    if req.mode == "within_radius" && req.radius.is_none() {
+        return Err(AppError::bad_request(
+            "INVALID_FRAGMENT_RADIUS",
+            "Radius must be greater than 0 for within_radius mode",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_dynamic_display_request(req: &AseDynamicDisplayRequest) -> AppResult<()> {
+    if !(req.bond_scale.is_finite() && (0.4..=3.0).contains(&req.bond_scale)) {
+        return Err(AppError::bad_request(
+            "INVALID_BOND_SCALE",
+            "bond_scale must be between 0.4 and 3.0",
+        ));
+    }
+    if !matches!(
+        req.default_style.as_str(),
+        "stick" | "sphere" | "line" | "dim" | "hidden"
+    ) {
+        return Err(AppError::bad_request(
+            "INVALID_DYNAMIC_DISPLAY_RULE",
+            format!("Unsupported default_style: {}", req.default_style),
+        ));
+    }
+    for rule in &req.rules {
+        if !matches!(
+            rule.rule_type.as_str(),
+            "formula" | "shell" | "coordination" | "slice" | "minority" | "element_fixed"
+        ) {
+            return Err(AppError::bad_request(
+                "INVALID_DYNAMIC_DISPLAY_RULE",
+                format!("Unsupported rule type: {}", rule.rule_type),
+            ));
+        }
+        if !matches!(
+            rule.style.as_str(),
+            "stick" | "sphere" | "line" | "dim" | "hidden"
+        ) {
+            return Err(AppError::bad_request(
+                "INVALID_DYNAMIC_DISPLAY_RULE",
+                format!("Unsupported rule style: {}", rule.style),
+            ));
+        }
+        if !matches!(rule.anchor_type.as_str(), "atoms" | "elements") {
+            return Err(AppError::bad_request(
+                "INVALID_DYNAMIC_DISPLAY_RULE",
+                format!("Unsupported anchor_type: {}", rule.anchor_type),
+            ));
+        }
+        if !(rule.radius.is_finite() && rule.radius > 0.0 && rule.radius <= 50.0) {
+            return Err(AppError::bad_request(
+                "INVALID_DYNAMIC_DISPLAY_RULE",
+                "Rule radius must be in (0, 50.0]",
+            ));
+        }
+        if !matches!(rule.operator.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge") {
+            return Err(AppError::bad_request(
+                "INVALID_DYNAMIC_DISPLAY_RULE",
+                format!("Unsupported operator: {}", rule.operator),
+            ));
+        }
+        if rule.count > 32 {
+            return Err(AppError::bad_request(
+                "INVALID_DYNAMIC_DISPLAY_RULE",
+                "Rule count must be between 0 and 32",
+            ));
+        }
+        if !matches!(rule.axis.as_str(), "x" | "y" | "z") {
+            return Err(AppError::bad_request(
+                "INVALID_DYNAMIC_DISPLAY_RULE",
+                format!("Unsupported slice axis: {}", rule.axis),
+            ));
+        }
+        if !(rule.max_fraction.is_finite() && rule.max_fraction > 0.0 && rule.max_fraction <= 1.0) {
+            return Err(AppError::bad_request(
+                "INVALID_DYNAMIC_DISPLAY_RULE",
+                "Rule max_fraction must be in (0, 1.0]",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn query_fragments(
     security: &WorkspaceSecurity,
     settings: &Settings,
     req: &AseFragmentRequest,
     cancel: Option<&CancelToken>,
 ) -> AppResult<AseFragmentResponse> {
+    validate_fragment_request(req)?;
     let (_, reader, _) = open_reader(
         security,
         settings,
@@ -1441,10 +2084,11 @@ pub fn query_fragments(
         cancel,
     )?;
     if req.frame_index >= reader.len() {
-        return Err(AppError::bad_request("INVALID_FRAME_INDEX", "Frame index out of range"));
+        return Err(frame_out_of_range_error(req.frame_index, reader.len()));
     }
     let frame = reader.read_frame(req.frame_index)?;
     let n = frame.n_atoms();
+    check_atoms_limit(n, settings)?;
     let adj = build_adjacency(&frame, req.bond_scale, req.use_pbc);
     let (comps, comp_id) = connected_components(&adj);
     let comp_formulas: Vec<String> = comps
@@ -1487,9 +2131,7 @@ pub fn query_fragments(
                 }
             }
             wrapped_positions = Some(pos);
-            for i in 0..n {
-                selected.insert(i);
-            }
+            // Match Python structure_service.py: whole_molecule_wrap returns atom_indices=[].
         }
         "same_formula" => {
             let target_formulas: HashSet<&str> = seeds
@@ -1580,6 +2222,7 @@ pub fn evaluate_dynamic_display(
     req: &AseDynamicDisplayRequest,
     cancel: Option<&CancelToken>,
 ) -> AppResult<AseDynamicDisplayResponse> {
+    validate_dynamic_display_request(req)?;
     let (_, reader, _) = open_reader(
         security,
         settings,
@@ -1589,10 +2232,11 @@ pub fn evaluate_dynamic_display(
         cancel,
     )?;
     if req.frame_index >= reader.len() {
-        return Err(AppError::bad_request("INVALID_FRAME_INDEX", "Frame index out of range"));
+        return Err(frame_out_of_range_error(req.frame_index, reader.len()));
     }
     let frame = reader.read_frame(req.frame_index)?;
     let n = frame.n_atoms();
+    check_atoms_limit(n, settings)?;
     let adj = build_adjacency(&frame, req.bond_scale, req.use_pbc);
     let (comps, comp_id) = connected_components(&adj);
     let comp_formulas: Vec<String> = comps

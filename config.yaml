@@ -28,7 +28,7 @@ viewer:
     json_round_digits: 6
     max_atoms: 200000
     max_frames: 500000
-    binary_chunk_frames: 32
+    binary_chunk_frames: 128
 
 security:
   # Enable token authentication
@@ -50,6 +50,7 @@ terminal:
   default_rows: 30
   default_cols: 120
   allow_sync_cwd: true
+  load_bash_profile: true
 
 compression:
   brotli:
