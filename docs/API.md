@@ -600,7 +600,7 @@ XSD 周期结构会优先走后端快速解析器。解析器读取 `Atom3d XYZ`
 - `GET {apiBase}/frames.bin-stream`（可选，原生二进制流，缺失时前端回退到 `frames.stream`）
 - `GET {apiBase}/frames.stream`
 
-`frames.bin` 继续使用 `application/vnd.chemssh.structure+bin`，由现有 Brotli middleware 自动压缩。
+`frames.bin` 继续使用 `application/vnd.chemssh.structure+bin`（不再由全局 Brotli middleware 无差别缓冲压缩）：默认 `codec=raw` 零压缩直出以节省不可压缩 float32 的 CPU 与延迟；`codec=qdelta16` 响应固定带 `Vary: Accept-Encoding`，并在客户端接受 `br` 且服务端开启 Brotli 时由端点直接 Brotli 压缩（输出 `Content-Encoding: br`）。前端按需分块封装 `readStructureFrameChunk(..., options)` 支持可选 `codec?: 'raw' | 'qdelta16'`，内置查看器在弱网/压缩档且 `count > 1` 的固定拓扑按需拉取中会自动请求 `codec=qdelta16`。
 
 ### `GET /api/structures/ase/frames.bin-stream?path=/workspace/project/traj.ftraj&chunk=256&force=false`
 
@@ -615,7 +615,8 @@ XSD 周期结构会优先走后端快速解析器。解析器读取 `Atom3d XYZ`
   - `chunk` (可选, 默认 `256`, 范围 1–512): 每块请求的帧数上限，实际数量还受 `viewer.ase.stream_chunk_frames`（默认 256）与字节预算裁剪
   - `codec` (可选, 默认 `raw`): `raw` 为无损 float32；`qdelta16` 优先使用毫埃量化的帧间差分，按块回退到无损编码
   - `start` (可选, 默认 `0`, 非负整数): 从该零基帧索引开始；大于等于总帧数时不发送 `CHUNK`，直接发送 `DONE`
-  - `stride` (可选, 默认 `1`, 范围 1–10000): 发送 `start, start+stride, …`，非空范围内总会包含末帧，索引严格递增且不重复
+  - `count` (可选, 非负整数): 有界帧数上限；省略时流式发送至轨迹末尾
+  - `stride` (可选, 默认 `1`, 范围 1–10000): 发送 `start, start+stride, …`，覆盖至轨迹末尾的非空范围总会包含末帧，索引严格递增且不重复
 - **响应头**:
   - `Cache-Control: no-cache`
   - `X-Accel-Buffering: no`
@@ -626,20 +627,21 @@ XSD 周期结构会优先走后端快速解析器。解析器读取 `Atom3d XYZ`
 - 流开头固定发送 4 字节魔数 `b"CWS1"`。
 - 随后是连续记录，每条记录为 `1 字节 type` + `<I`（4 字节小端无符号整型 `payload_len`）+ `payload_len` 字节原始载荷：
   - `type = 1` (`CHUNK`)：载荷为完整的 `CWB1` 二进制块（无 Base64）。
-  - `type = 2` (`DONE`)：载荷为 UTF-8 JSON `{"n_frames": <int>}`，表示请求的帧发送完毕；`n_frames` 始终是原轨迹总帧数。
+  - `type = 2` (`DONE`)：载荷为 UTF-8 JSON `{"n_frames": <int>}`，表示请求的帧发送完毕；省略 `count` 时为原轨迹总帧数，传入 `count` 时为本次实际发送帧数。
   - `type = 3` (`ERROR`)：载荷为 UTF-8 JSON `{"code": "<str>", "message": "<str>"}`，发送后立即结束流。
 
 `stride > 1` 时，无论拓扑是否固定，`CWB1.arrays.frame_indices` 都是形状 `[count]` 的小端 int32 数组，保存每帧的绝对索引；不可用 `start + localIndex` 推算。`stride=1` 时省略此数组。
 
-`qdelta16` 对至少两帧且含原子的固定拓扑块设置 `positions_encoding: "qdelta16-split-v1"` 和 `positions_scale: 1000.0`，并用以下数组替代 `arrays.positions`：
+`qdelta16` 对至少两帧且含原子的固定拓扑块设置 `positions_encoding: "qdelta16-split-v1"`（全部差分均在 `[-32767, 32767]` 内）或 `positions_encoding: "qdelta16-split-v2"`（存在周期边界折返或大步长跳变等超出 `[-32767, 32767]` 的稀疏差分）及 `positions_scale: 1000.0`，并用以下数组替代 `arrays.positions`：
 - `positions_q0`：小端 int32，形状 `[n_atoms, 3]`，第一帧坐标乘以 1000 后取整。
 - `positions_qdelta_split`：uint8，形状 `[2, count - 1, n_atoms, 3]`，有符号小端 int16 帧间差分的低字节平面在前、高字节平面在后。将两平面组合并符号扩展后逐帧累加，再除以 `positions_scale` 得到 Å 坐标。
+- `positions_qdelta_escapes`（仅 `qdelta16-split-v2`）：4 字节对齐的小端 int32，形状 `[n_escapes]`。当 `positions_qdelta_split` 对应槽位为保留哨兵值 `-32768`（`0x8000`）时，解码器按顺序从该表读取目标帧的精确量化整数坐标并直接替换累加器，无需依赖晶胞参数即可处理大晶胞 PBC 折返与稀疏采样跳变。
 
-如坐标非有限、量化值超出 int32 或任一差分绝对值大于 32767，整个块回退到 `positions` float32，并省略 `positions_encoding`；单帧及可变拓扑块也使用原编码。
+如坐标非有限、量化值超出 int32，或需要逃逸的差分占比超过 25%，整个块回退到 `positions` float32，并省略 `positions_encoding`；单帧及可变拓扑块也使用原编码。
 
-后端使用单槽位异步预取流水线（发送当前块时在后台工作线程准备下一块，包括可选的 Brotli-1 流式压缩），并在客户端断连时取消后台预取任务。前端封装为 `frontend/src/api/structures.ts` 中的 `streamStructureFramesBinary()`（基于 `fetch` + `ReadableStream` 与增量单拷贝 `createCws1StreamParser()`），第九个参数可传 `{ start, codec, stride, onWireChunk }`；`onWireChunk` 提供每次读取的字节数及从请求开始的时间，Brotli 下该字节数为解压后大小。二进制流返回 HTTP `404`/`405` 时自动回退到 SSE `streamStructureFrames()`，保留 `start`、`stride`、`codec` 参数。
+后端采用两阶段单槽位有界预取流水线（Producer 线程解码并 CWB1 编码至多领先 1 个分块，Writer 线程负责 CWS1 封装、可选 Brotli-1 流式压缩与响应发送），并在客户端断连时通过 `CancelToken` 与通道关闭及时终止两端后台线程。当 `codec=raw`、`start=0`、`stride=1` 且待发帧数超过单块上限（多块流）时，后端对第 0 块启用小块预热（按每原子 12 字节 + 256 字节将首块裁剪至约 768 KiB，至少 1 帧且不超过正常块上限），第 1 块起恢复完整 `chunk` 上限，避免大原子数体系首块高达数 MiB 导致首包慢与探针误判。前端封装为 `frontend/src/api/structures.ts` 中的 `streamStructureFramesBinary()`（基于 `fetch` + `ReadableStream` 与增量单拷贝 `createCws1StreamParser()`），第九个参数可传 `{ start, codec, stride, onWireChunk }`；`onWireChunk` 提供每次读取的字节数及从请求开始的时间，Brotli 下该字节数为解压后大小。二进制流返回 HTTP `404`/`405` 时自动回退到 SSE `streamStructureFrames()`，保留 `start`、`stride`、`codec` 参数。
 
-内置查看器按会话估计带宽（不依赖 hostname，适用于 SSH 端口转发）：没有估计时先用 `raw` 探测首个足够大的块，≥80 MiB/s 保持原连接；5–80 MiB/s 切换到 `qdelta16`，从首个缺失帧续传；低于 5 MiB/s 或首块超过 900 ms 未完成，改用 `qdelta16` 加稀疏步长（约 256 帧，包含末帧），其余帧按需读取。单块即可完成的小轨迹不进行中途切换。后续加载使用会话 EWMA 估计选档；浏览器无法直接读取压缩后的线上字节数，压缩样本使用近似压缩比估算。
+内置查看器按会话估计带宽（不依赖 hostname，适用于 SSH 端口转发）：没有估计时先用 `raw` 探测首个足够大的块，≥80 MiB/s 保持原连接；5–80 MiB/s 切换到 `qdelta16`，从首个缺失帧续传；低于 5 MiB/s 时，若实测速率 ≥256 KiB/s 且整条轨迹按 `qdelta16`（约 4:1 压缩比）预计全量下载耗时 ≤10 秒，仍保持 `qdelta16` 全量加载，否则改用 `qdelta16` 加稀疏步长（约 256 帧，包含末帧），其余帧按需读取。首块超过 900 ms 仍未完成时，若已收到至少 256 KiB 的线上传输字节，则按已收字节与耗时实测选档（兼顾未开启首块预热的旧后端），仅在不足 256 KiB（真卡顿或极弱网）时直接切稀疏骨架。结合原子数按默认 8 MiB 块预算估算后端单块上限后，仅需单块即可完成的小轨迹不进行中途切换。后续加载使用会话 EWMA 估计结合当前轨迹体量选档；浏览器无法直接读取压缩后的线上字节数，压缩样本使用近似压缩比估算。
 
 ### `GET /api/structures/ase/frames.stream?path=/workspace/project/traj.xyz&chunk=32&force=false`
 
@@ -652,7 +654,7 @@ SSE (Server-Sent Events) 长连接端点，后端持续推送二进制帧块，�
   - `format` (可选): 文件格式
   - `force` (可选, 默认 `false`): 跳过大文件保护
   - `chunk` (可选, 默认 `32`, 范围 1–512): 每个事件请求的帧数上限，实际数量还受配置和字节预算限制
-  - `start`（默认 `0`）、`stride`（默认 `1`，范围 1–10000）、`codec`（默认 `raw`，也支持 `qdelta16`）：与二进制流使用相同的采样和坐标编码规则，稀疏模式包含末帧。`done.n_frames` 始终报告全轨迹帧数。
+  - `start`（默认 `0`）、`count`（可选，有界帧数上限）、`stride`（默认 `1`，范围 1–10000）、`codec`（默认 `raw`，也支持 `qdelta16`）：与二进制流使用相同的采样和坐标编码规则，覆盖至轨迹末尾的稀疏模式包含末帧。省略 `count` 时 `done.n_frames` 报告全轨迹帧数，传入 `count` 时报告本次实际发送帧数。
 - **响应头**:
   - `Cache-Control: no-cache`
   - `X-Accel-Buffering: no`（防止反向代理缓冲）

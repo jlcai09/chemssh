@@ -412,7 +412,10 @@ import { t } from '../i18n'
 import type { AseFrame, AseFrameChunk, AseMetricsPointSeries, AseMetricsResponse, AsePreviewResponse, DynamicDisplayRule, DynamicDisplayStyle, FragmentQueryMode } from '../types/structure'
 import type { AtomDisplayMode, AtomIndexBase, StructureFrame, TrajectoryStore, ViewerContextMenuEvent, ViewerStyleMode, WrapMode } from '../viewer'
 import { loadChemSSHViewer } from '../viewer/loadViewer'
-import { adaptiveStreamPolicy, MIN_SAMPLE_BYTES, PROBE_STALL_MS } from '../viewer/adaptiveStreamPolicy'
+import {
+  adaptiveStreamPolicy, estimateServerStreamChunkFrames, estimateTrajectoryRawBytes,
+  MIN_SAMPLE_BYTES, PROBE_STALL_MS
+} from '../viewer/adaptiveStreamPolicy'
 import { estimateDenseTrajectoryBytes, isCompactAseFrame, materializeAseFrame, nextTrajectoryChunkIndex, trajectoryCacheBudget, trajectoryChunkRequest, type CachedTrajectoryFrame, type CompactAseFrame } from '../viewer/trajectoryCacheBudget'
 import { exportSelectedAtomsToXYZ, exportToXYZ, exportToXSD, downloadTrajectoryExport, TrajectoryExportTooLargeError, downloadTextFile, getBaseFilename } from '../utils/structureExport'
 import StructureContextMenu, { type StructureContextAction } from './StructureContextMenu.vue'
@@ -2043,7 +2046,8 @@ async function streamBinaryTrajectoryFrames(version: number, preview: AsePreview
 
   // Only the built-in endpoint guarantees that stream codec/start/stride are supported.
   const adaptive = !preview.source || preview.source.apiBase.replace(/\/+$/, '') === ASE_STRUCTURE_SOURCE.apiBase
-  const preferred = adaptive ? adaptiveStreamPolicy.preferredTier() : 'raw'
+  const totalRawBytes = estimateTrajectoryRawBytes(preview.n_frames, preview.n_atoms)
+  const preferred = adaptive ? adaptiveStreamPolicy.preferredTier(totalRawBytes) : 'raw'
   const isCurrent = () => !disposed && generation === readGeneration && version === preloadVersion && props.active
     && props.asePreview === preview && trajectoryStore === store
   const nextMissingFrame = () => {
@@ -2073,13 +2077,15 @@ async function streamBinaryTrajectoryFrames(version: number, preview: AsePreview
       }
       const skeleton = tier === 'weak'
       const probe = tier === 'raw' && adaptive
-      const canSwitch = probe && preview.n_frames > binaryStreamChunkSize
+      const estimatedChunkFrames = estimateServerStreamChunkFrames(preview.n_atoms, binaryStreamChunkSize)
+      const canSwitch = probe && preview.n_frames > estimatedChunkFrames
       const stride = skeleton ? Math.min(10_000, adaptiveStreamPolicy.computeSkeletonStride(preview.n_frames)) : undefined
       const startedAt = performance.now()
       let streamHandle: StructureStreamHandle | undefined
       let watchdog: number | undefined
       let stopped = false
       let sampled = false
+      let wireBytes = 0
       let wireElapsedMs: number | undefined
       let rawEquivalentBytes = 0
       const clearWatchdog = () => {
@@ -2099,7 +2105,18 @@ async function streamBinaryTrajectoryFrames(version: number, preview: AsePreview
       }
 
       if (skeleton) isOnDemandTrajectory.value = true
-      if (canSwitch) watchdog = window.setTimeout(() => switchTier('weak'), PROBE_STALL_MS)
+      if (canSwitch) {
+        watchdog = window.setTimeout(() => {
+          if (stopped || finished || !isCurrent()) return
+          if (!sampled && wireBytes >= MIN_SAMPLE_BYTES && wireElapsedMs !== undefined && wireElapsedMs > 0) {
+            sampled = true
+            const nextTier = adaptiveStreamPolicy.recordSample(wireBytes, wireElapsedMs, { totalRawBytes })
+            if (nextTier !== 'raw') switchTier(nextTier)
+            return
+          }
+          switchTier('weak')
+        }, PROBE_STALL_MS)
+      }
       try {
         streamHandle = streamStructureFramesBinary(
           preview.source,
@@ -2121,7 +2138,7 @@ async function streamBinaryTrajectoryFrames(version: number, preview: AsePreview
             }
             if (probe && !sampled && wireElapsedMs !== undefined && chunk.buffer.byteLength >= MIN_SAMPLE_BYTES) {
               sampled = true
-              const nextTier = adaptiveStreamPolicy.recordSample(chunk.buffer.byteLength, wireElapsedMs)
+              const nextTier = adaptiveStreamPolicy.recordSample(chunk.buffer.byteLength, wireElapsedMs, { totalRawBytes })
               if (canSwitch && nextTier !== 'raw') switchTier(nextTier)
             }
           },
@@ -2130,7 +2147,7 @@ async function streamBinaryTrajectoryFrames(version: number, preview: AsePreview
             if (isCurrent()) {
               if (skeleton) skeletonPreloadComplete = true
               if (rawEquivalentBytes > 0) {
-                adaptiveStreamPolicy.recordSample(rawEquivalentBytes, performance.now() - startedAt, { compressed: true })
+                adaptiveStreamPolicy.recordSample(rawEquivalentBytes, performance.now() - startedAt, { compressed: true, totalRawBytes })
               }
             }
             finish()
@@ -2143,7 +2160,12 @@ async function streamBinaryTrajectoryFrames(version: number, preview: AsePreview
             start,
             codec: tier === 'raw' ? 'raw' : 'qdelta16',
             stride,
-            onWireChunk: (probe || tier === 'qdelta16') ? ({ elapsedMs }) => { wireElapsedMs = elapsedMs } : undefined
+            onWireChunk: (probe || tier === 'qdelta16')
+              ? ({ bytes, elapsedMs }) => {
+                  wireBytes += bytes
+                  wireElapsedMs = elapsedMs
+                }
+              : undefined
           }
         )
         // Some stream implementations invoke callbacks before returning the handle.
@@ -2220,8 +2242,18 @@ async function readFrameForDisplay(index: number, context: FrameReadContext, cou
 async function readBinaryChunk(index: number, context: FrameReadContext, count: number) {
   const preview = context.preview
   const range = trajectoryChunkRequest(index, preview.n_frames, count)
+  const isBuiltinSource = !preview.source || preview.source.id === 'ase'
+  const totalRawBytes = estimateTrajectoryRawBytes(preview.n_frames, preview.n_atoms)
+  const useQDelta =
+    isBuiltinSource &&
+    range.count > 1 &&
+    preview.topology_stable !== false &&
+    adaptiveStreamPolicy.preferredTier(totalRawBytes) !== 'raw'
   const chunk = await readStructureFrameChunk(preview.source, preview.path, range.start, range.count,
-    preview.format, preview.size_limit_overridden === true, { signal: context.signal })
+    preview.format, preview.size_limit_overridden === true, {
+      signal: context.signal,
+      codec: useQDelta ? 'qdelta16' : 'raw'
+    })
   assertReadActive(context)
   if (chunk.frameIndices?.length === chunk.header.count) {
     if (!chunk.frameIndices.includes(index)) throw new Error('Trajectory chunk misses the requested frame')

@@ -361,6 +361,7 @@ import type { AsePreviewResponse } from '../types/structure'
 import type { PreviewAutoOpenSettings, PreviewAutoOpenTerminalOption } from '../api/previewAutoOpen'
 import PreviewAutoOpenSettingsPopover from './PreviewAutoOpenSettingsPopover.vue'
 import ScientificPreview from './canvas/ScientificPreview.vue'
+import { loadChemSSHViewer, loadMoleculeViewerComponent } from '../viewer/loadViewer'
 import type { ScientificPreviewKind } from '../api/fileTypes'
 // 文本编辑器异步加载，确保 CodeMirror 及其语言包不进入首屏，仅在实际打开文本文件预览时拉取。
 const CodeMirrorTextEditor = defineAsyncComponent(() => import('./CodeMirrorTextEditor.vue'))
@@ -674,8 +675,9 @@ async function loadStructurePane() {
   if (moleculeViewer.value || structureModuleLoading.value) return
   structureModuleFailed.value = false
   structureModuleLoading.value = true
+  void loadChemSSHViewer().catch(() => {})
   try {
-    moleculeViewer.value = (await import('./MoleculeViewer.vue')).default
+    moleculeViewer.value = (await loadMoleculeViewerComponent()).default
   } catch {
     structureModuleFailed.value = true
   } finally {

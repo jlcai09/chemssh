@@ -19,9 +19,10 @@ use strucio_wire::{
 
 use crate::error::{AppError, AppResult};
 use crate::services::structure_service::{
-    encode_cwb1_chunk, evaluate_dynamic_display, frame_chunk_count, frequencies_json, metrics,
-    open_reader, preview, query_fragments, read_frame_chunk, read_single_frame,
-    stream_binary_chunk_count, volume_binary, AseDynamicDisplayRequest, AseFragmentRequest,
+    encode_cwb1_chunk, encode_cwb1_indices, evaluate_dynamic_display, frame_chunk_count,
+    frequencies_json, metrics, open_reader, preview, query_fragments, read_frame_chunk,
+    read_single_frame, stream_binary_chunk_count, stream_warmup_chunk_count, volume_binary,
+    AseDynamicDisplayRequest, AseFragmentRequest, StreamFrameCursor,
 };
 use crate::state::AppState;
 
@@ -130,8 +131,14 @@ fn default_stride() -> usize {
 }
 
 fn resolve_codec(raw: Option<&str>) -> PositionCodec {
-    raw.and_then(PositionCodec::parse_name)
-        .unwrap_or(PositionCodec::Raw)
+    raw.and_then(|name| {
+        if name.trim().eq_ignore_ascii_case("qdelta16-split-v2") {
+            Some(PositionCodec::QDelta16)
+        } else {
+            PositionCodec::parse_name(name)
+        }
+    })
+    .unwrap_or(PositionCodec::Raw)
 }
 
 fn accepts_brotli(headers: &HeaderMap) -> bool {
@@ -308,15 +315,20 @@ async fn ase_frames(
 
 async fn ase_frames_bin(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<FramesQuery>,
 ) -> AppResult<Response> {
     let codec = resolve_codec(q.codec.as_deref());
+    let is_qdelta = matches!(codec, PositionCodec::QDelta16);
+    let use_brotli =
+        is_qdelta && state.settings.compression.brotli.enabled && accepts_brotli(&headers);
+    let brotli_level = state.settings.compression.brotli.level.clamp(1, 11);
     let stride = q.stride.max(1);
     let requested_count = q.count;
     let max_atoms = state.settings.viewer.ase.max_atoms;
     let cancel = CancelToken::new();
     let _guard = CancelOnDrop(cancel.clone());
-    let bytes = tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
+    let (bytes, compressed) = tokio::task::spawn_blocking(move || -> AppResult<(Vec<u8>, bool)> {
         let (path, reader, _) = open_reader(
             &state.security,
             &state.settings,
@@ -326,7 +338,10 @@ async fn ase_frames_bin(
             Some(&cancel),
         )?;
         let n_atoms = if reader.len() > 0 {
-            Some(reader.read_frame(q.start.min(reader.len() - 1))?.n_atoms())
+            match reader.n_atoms_hint() {
+                Some(n) => Some(n),
+                None => Some(reader.read_frame(q.start.min(reader.len() - 1))?.n_atoms()),
+            }
         } else {
             None
         };
@@ -341,11 +356,29 @@ async fn ase_frames_bin(
             max_atoms,
             Some(&cancel),
         )?;
-        Ok(encoded)
+        if use_brotli && encoded.len() >= 1024 && encoded.len() <= 16 * 1024 * 1024 {
+            let mut out = Vec::with_capacity(encoded.len() / 2);
+            let mut writer = brotli::CompressorWriter::new(&mut out, 32 * 1024, brotli_level, 22);
+            if writer.write_all(&encoded).is_ok() && writer.flush().is_ok() {
+                drop(writer);
+                if out.len() < encoded.len() {
+                    return Ok((out, true));
+                }
+            }
+        }
+        Ok((encoded, false))
     })
     .await
     .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
     let mut resp = Response::new(Body::from(bytes));
+    if is_qdelta {
+        resp.headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if compressed {
+        resp.headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
+    }
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(CWB1_MEDIA_TYPE));
     resp.headers_mut()
@@ -380,7 +413,10 @@ async fn ase_frames_stream(
             Some(&open_cancel),
         )?;
         let n_atoms = if reader.len() > 0 {
-            Some(reader.read_frame(q.start.min(reader.len() - 1))?.n_atoms())
+            match reader.n_atoms_hint() {
+                Some(n) => Some(n),
+                None => Some(reader.read_frame(q.start.min(reader.len() - 1))?.n_atoms()),
+            }
         } else {
             None
         };
@@ -394,10 +430,6 @@ async fn ase_frames_stream(
     let (path, reader, chunk_size) = opened;
     let total = reader.len();
     let start_idx = q.start;
-    let end_idx = match q.count {
-        Some(c) => q.start.saturating_add(c.saturating_mul(stride)).min(total),
-        None => total,
-    };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(4);
     tokio::task::spawn_blocking(move || {
@@ -420,21 +452,23 @@ async fn ase_frames_stream(
                 return;
             }
         }
-        let mut cur = start_idx;
+        let mut cursor = StreamFrameCursor::new(total, start_idx, stride, q.count);
         let mut sent_any = 0usize;
-        while cur < end_idx {
+        while cursor.remaining() > 0 {
             if tx.is_closed() || worker_cancel.is_cancelled() {
                 return;
             }
-            let remaining_steps = (end_idx - cur).div_ceil(stride);
-            let take = remaining_steps.min(chunk_size);
+            let indices = cursor.next_chunk(chunk_size);
+            if indices.is_empty() {
+                break;
+            }
+            let chunk_start = indices[0];
             let t_pack_0 = std::time::Instant::now();
-            match encode_cwb1_chunk(
+            match encode_cwb1_indices(
                 &reader,
                 &path,
-                cur,
-                take,
-                stride,
+                &indices,
+                stride > 1,
                 codec,
                 max_atoms,
                 Some(&worker_cancel),
@@ -452,7 +486,7 @@ async fn ase_frames_stream(
                         let meta = format!(
                             "event: meta\ndata: {}\n\n",
                             json!({
-                                "start": cur,
+                                "start": chunk_start,
                                 "count": sent,
                                 "t_pack_ms": t_pack_ms,
                                 "t_b64_ms": t_b64_ms,
@@ -470,7 +504,6 @@ async fn ase_frames_stream(
                         return;
                     }
                     sent_any += sent;
-                    cur = cur.saturating_add(sent.saturating_mul(stride));
                 }
                 Err(err) => {
                     if !worker_cancel.is_cancelled() && !tx.is_closed() {
@@ -526,12 +559,14 @@ async fn ase_frames_stream(
 /// to a bounded `tokio::sync::mpsc::Sender`.
 struct MpscByteWriter {
     tx: tokio::sync::mpsc::Sender<axum::body::Bytes>,
+    cancel: CancelToken,
     closed: bool,
 }
 
 impl Write for MpscByteWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.closed {
+        if self.closed || self.cancel.is_cancelled() {
+            self.closed = true;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "client disconnected",
@@ -542,10 +577,11 @@ impl Write for MpscByteWriter {
         }
         // Send in <= 64 KiB frames so downstream starts flushing immediately.
         for chunk in buf.chunks(64 * 1024) {
-            if self
-                .tx
-                .blocking_send(axum::body::Bytes::copy_from_slice(chunk))
-                .is_err()
+            if self.cancel.is_cancelled()
+                || self
+                    .tx
+                    .blocking_send(axum::body::Bytes::copy_from_slice(chunk))
+                    .is_err()
             {
                 self.closed = true;
                 return Err(std::io::Error::new(
@@ -579,10 +615,11 @@ async fn ase_frames_bin_stream(
     let brotli_level = state.settings.compression.brotli.level.clamp(1, 11);
     let max_atoms = state.settings.viewer.ase.max_atoms;
     let cancel = CancelToken::new();
-    let worker_cancel = cancel.clone();
+    let producer_cancel = cancel.clone();
+    let writer_cancel = cancel.clone();
     let open_cancel = cancel.clone();
 
-    let (path, reader, chunk_size) = tokio::task::spawn_blocking(move || {
+    let (path, reader, chunk_size, warmup_chunk_size) = tokio::task::spawn_blocking(move || {
         let (path, reader, _) = open_reader(
             &state.security,
             &state.settings,
@@ -592,31 +629,78 @@ async fn ase_frames_bin_stream(
             Some(&open_cancel),
         )?;
         let n_atoms = if reader.len() > 0 {
-            Some(reader.read_frame(q.start.min(reader.len() - 1))?.n_atoms())
+            match reader.n_atoms_hint() {
+                Some(n) => Some(n),
+                None => Some(reader.read_frame(q.start.min(reader.len() - 1))?.n_atoms()),
+            }
         } else {
             None
         };
         let chunk_size =
             stream_binary_chunk_count(&state.settings, n_atoms, requested_chunk)?;
-        Ok::<_, AppError>((path, reader, chunk_size))
+        let warmup_chunk_size = if matches!(codec, PositionCodec::Raw) && q.start == 0 && stride == 1
+        {
+            stream_warmup_chunk_count(n_atoms, chunk_size)
+        } else {
+            chunk_size
+        };
+        Ok::<_, AppError>((path, reader, chunk_size, warmup_chunk_size))
     })
     .await
     .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
 
     let total = reader.len();
     let start_idx = q.start;
-    let end_idx = match q.count {
-        Some(c) => q.start.saturating_add(c.saturating_mul(stride)).min(total),
-        None => total,
-    };
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
+    let (tx, rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(16);
+    let (chunk_tx, chunk_rx) =
+        std::sync::mpsc::sync_channel::<Result<(Vec<u8>, usize), AppError>>(1);
+    let requested_total_count = q.count;
+
+    // Stage 1 (Producer): decode and CWB1-encode at most 1 chunk ahead while Stage 2 drains TCP.
+    tokio::task::spawn_blocking(move || {
+        let mut cursor = StreamFrameCursor::new(total, start_idx, stride, requested_total_count);
+        let mut produced_any = false;
+        while cursor.remaining() > 0 {
+            if producer_cancel.is_cancelled() {
+                return;
+            }
+            let effective_chunk = if !produced_any && cursor.remaining() > chunk_size {
+                warmup_chunk_size
+            } else {
+                chunk_size
+            };
+            let indices = cursor.next_chunk(effective_chunk);
+            if indices.is_empty() {
+                break;
+            }
+            produced_any = true;
+            let res = encode_cwb1_indices(
+                &reader,
+                &path,
+                &indices,
+                stride > 1,
+                codec,
+                max_atoms,
+                Some(&producer_cancel),
+            );
+            let is_err = res.is_err();
+            if chunk_tx.send(res).is_err() || is_err {
+                return;
+            }
+        }
+    });
+
+    // Stage 2 (Writer): frame CWS1 records, run optional streaming Brotli, and flush to HTTP body.
     tokio::task::spawn_blocking(move || {
         let emit_raw = |bytes: &[u8],
                             br_writer: &mut Option<brotli::CompressorWriter<MpscByteWriter>>,
                             raw_tx: &tokio::sync::mpsc::Sender<axum::body::Bytes>,
                             flush_after: bool|
          -> bool {
+            if writer_cancel.is_cancelled() {
+                return false;
+            }
             if let Some(w) = br_writer.as_mut() {
                 if w.write_all(bytes).is_err() {
                     return false;
@@ -630,9 +714,10 @@ async fn ase_frames_bin_stream(
                     return false;
                 }
                 for chunk in bytes.chunks(64 * 1024) {
-                    if raw_tx
-                        .blocking_send(axum::body::Bytes::copy_from_slice(chunk))
-                        .is_err()
+                    if writer_cancel.is_cancelled()
+                        || raw_tx
+                            .blocking_send(axum::body::Bytes::copy_from_slice(chunk))
+                            .is_err()
                     {
                         return false;
                     }
@@ -646,6 +731,9 @@ async fn ase_frames_bin_stream(
                                 raw_tx: &tokio::sync::mpsc::Sender<axum::body::Bytes>,
                                 flush_after: bool|
          -> bool {
+            if writer_cancel.is_cancelled() {
+                return false;
+            }
             if let Some(w) = br_writer.as_mut() {
                 if w.write_all(&bytes).is_err() {
                     return false;
@@ -661,6 +749,9 @@ async fn ase_frames_bin_stream(
                 let shared = axum::body::Bytes::from(bytes);
                 let mut off = 0usize;
                 while off < shared.len() {
+                    if writer_cancel.is_cancelled() {
+                        return false;
+                    }
                     let end = (off + 64 * 1024).min(shared.len());
                     if raw_tx.blocking_send(shared.slice(off..end)).is_err() {
                         return false;
@@ -675,6 +766,7 @@ async fn ase_frames_bin_stream(
             brotli::CompressorWriter::new(
                 MpscByteWriter {
                     tx: tx.clone(),
+                    cancel: writer_cancel.clone(),
                     closed: false,
                 },
                 32 * 1024,
@@ -688,24 +780,12 @@ async fn ase_frames_bin_stream(
             return;
         }
 
-        let mut cur = start_idx;
         let mut total_sent = 0usize;
-        while cur < end_idx {
-            if worker_cancel.is_cancelled() {
+        for item in chunk_rx {
+            if writer_cancel.is_cancelled() {
                 return;
             }
-            let remaining_steps = (end_idx - cur).div_ceil(stride);
-            let take = remaining_steps.min(chunk_size);
-            match encode_cwb1_chunk(
-                &reader,
-                &path,
-                cur,
-                take,
-                stride,
-                codec,
-                max_atoms,
-                Some(&worker_cancel),
-            ) {
+            match item {
                 Ok((chunk, sent)) => {
                     match encode_cws_chunk_header(chunk.len()) {
                         Ok(hdr) => {
@@ -727,7 +807,6 @@ async fn ase_frames_bin_stream(
                         }
                     }
                     total_sent += sent;
-                    cur = cur.saturating_add(sent.saturating_mul(stride));
                 }
                 Err(err) => {
                     if let Ok(rec) = encode_cws_error(&err.code, &err.message) {
@@ -743,7 +822,10 @@ async fn ase_frames_bin_stream(
             }
         }
 
-        let reported_frames = if q.count.is_none() {
+        if writer_cancel.is_cancelled() {
+            return;
+        }
+        let reported_frames = if requested_total_count.is_none() {
             total
         } else {
             total_sent

@@ -353,7 +353,6 @@ fn should_brotli_content_type(ct: &str) -> bool {
                 | "application/xml"
                 | "application/octet-stream"
                 | "image/svg+xml"
-                | "application/vnd.chemssh.structure+bin"
         )
 }
 

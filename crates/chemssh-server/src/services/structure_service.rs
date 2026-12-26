@@ -12,7 +12,9 @@ use strucio_core::{
     cartesian_to_fractional, detect_format, fractional_to_cartesian, is_nonzero_cell,
     symbol_for_number, AnyReader, CancelToken, FormatKind, Frame, FrameBatchF32, Volume,
 };
-use strucio_wire::{encode_cwb1, encode_cwb1_variable, Cwb1Meta, PositionCodec};
+use strucio_wire::{Cwb1Meta, PositionCodec, encode_cwb1_variable};
+
+use crate::services::cwb1_qdelta::encode_cwb1_adaptive;
 
 use crate::config::Settings;
 use crate::error::{AppError, AppResult};
@@ -69,6 +71,26 @@ impl StructureReader {
         match self {
             Self::Strucio(r) => Ok(r.read_frame(idx)?),
             Self::FlashTraj(r) => r.read_frame(idx),
+        }
+    }
+
+    /// Returns an exact atom count only for formats that guarantee fixed topology across all
+    /// frames, avoiding an extra frame decode before chunk sizing.
+    pub fn n_atoms_hint(&self) -> Option<usize> {
+        match self {
+            Self::Strucio(_) => None,
+            Self::FlashTraj(r) => Some(r.n_atoms()),
+        }
+    }
+
+    pub fn read_frame_for_preview(&self, idx: usize) -> AppResult<(Frame, Option<f64>)> {
+        match self {
+            Self::Strucio(r) => {
+                let frame = r.read_frame(idx)?;
+                let fmax = frame.fmax(true).filter(|v| v.is_finite());
+                Ok((frame, fmax))
+            }
+            Self::FlashTraj(r) => r.read_frame_for_preview(idx),
         }
     }
 
@@ -540,6 +562,22 @@ pub fn stream_binary_chunk_count(
     Ok(requested.min(cfg.stream_chunk_frames).min(by_budget).max(1))
 }
 
+/// Target raw payload size for the initial warmup chunk of `frames.bin-stream`
+/// (`codec=raw`, `start=0`, `stride=1`). Large enough to clear the frontend's
+/// 256 KiB throughput probe threshold while avoiding multi-megabyte stalls on
+/// high-atom-count trajectories.
+pub const STREAM_WARMUP_TARGET_BYTES: usize = 768 * 1024;
+
+pub fn stream_warmup_chunk_count(n_atoms: Option<usize>, normal_chunk_size: usize) -> usize {
+    let normal = normal_chunk_size.max(1);
+    let Some(atoms) = n_atoms.filter(|&n| n > 0) else {
+        return normal;
+    };
+    let approx_raw_frame_bytes = atoms.saturating_mul(12).saturating_add(256);
+    let warmup = (STREAM_WARMUP_TARGET_BYTES / approx_raw_frame_bytes.max(1)).max(1);
+    warmup.min(normal)
+}
+
 fn check_size_limit(path: &Path, settings: &Settings, force: bool) -> AppResult<bool> {
     if !path.is_file() {
         return Ok(false);
@@ -813,7 +851,7 @@ pub fn preview(
         ));
     }
     let initial_idx = n_frames - 1;
-    let first = reader.read_frame(initial_idx)?;
+    let (first, preview_fmax) = reader.read_frame_for_preview(initial_idx)?;
     let n_atoms = first.n_atoms();
     check_atoms_limit(n_atoms, settings)?;
     let fmt = format_display_name(reader.format()).to_string();
@@ -839,7 +877,10 @@ pub fn preview(
         "json"
     };
     let digits = settings.viewer.ase.json_round_digits;
-    let frame_dto = frame_to_dto(&first, initial_idx, true, digits);
+    let mut frame_dto = frame_to_dto(&first, initial_idx, true, digits);
+    if frame_dto.fmax.is_none() {
+        frame_dto.fmax = preview_fmax.filter(|v| v.is_finite());
+    }
     let topology_stable = if n_frames <= 1 || reader.format() == FormatKind::FlashTraj {
         true
     } else {
@@ -999,7 +1040,9 @@ pub fn read_frame_chunk(
         return Err(frame_out_of_range_error(start, total));
     }
     let step = stride.max(1);
-    let first_atoms = reader.read_frame(start).ok().map(|f| f.n_atoms());
+    let first_atoms = reader
+        .n_atoms_hint()
+        .or_else(|| reader.read_frame(start).ok().map(|f| f.n_atoms()));
     let limit = frame_chunk_count(settings, first_atoms, count, true)?;
     let digits = settings.viewer.ase.json_round_digits;
     let mut frames = Vec::new();
@@ -1025,6 +1068,186 @@ pub fn read_frame_chunk(
     })
 }
 
+/// Stateful cursor yielding strictly increasing frame indices for streaming endpoints.
+/// When `stride > 1`, non-empty ranges always include the final frame `total - 1`
+/// once without duplicates whenever the range reaches the end of the trajectory.
+pub struct StreamFrameCursor {
+    next_idx: usize,
+    total: usize,
+    stride: usize,
+    remaining_limit: Option<usize>,
+    need_final_frame: bool,
+}
+
+impl StreamFrameCursor {
+    pub fn new(total: usize, start: usize, stride: usize, count: Option<usize>) -> Self {
+        let step = stride.max(1);
+        let non_empty = start < total && !matches!(count, Some(0));
+        let need_final_frame = non_empty && step > 1;
+        Self {
+            next_idx: start,
+            total,
+            stride: step,
+            remaining_limit: count,
+            need_final_frame,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        if self.total == 0 {
+            return 0;
+        }
+        let stepped = if self.next_idx < self.total {
+            (self.total - self.next_idx).div_ceil(self.stride)
+        } else {
+            0
+        };
+        let extra_final = if self.need_final_frame {
+            if stepped == 0 {
+                1
+            } else {
+                let last_stepped = self
+                    .next_idx
+                    .saturating_add((stepped - 1).saturating_mul(self.stride));
+                usize::from(last_stepped < self.total - 1)
+            }
+        } else {
+            0
+        };
+        let total_avail = stepped.saturating_add(extra_final);
+        match self.remaining_limit {
+            Some(lim) => total_avail.min(lim),
+            None => total_avail,
+        }
+    }
+
+    pub fn next_chunk(&mut self, max_frames: usize) -> Vec<usize> {
+        let cap = max_frames.min(self.remaining());
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(cap);
+        while out.len() < cap && self.next_idx < self.total {
+            let idx = self.next_idx;
+            out.push(idx);
+            if idx == self.total - 1 {
+                self.need_final_frame = false;
+            }
+            self.next_idx = match self.next_idx.checked_add(self.stride) {
+                Some(next) => next,
+                None => self.total,
+            };
+        }
+        if out.len() < cap && self.need_final_frame && self.total > 0 {
+            out.push(self.total - 1);
+            self.need_final_frame = false;
+        }
+        if let Some(lim) = self.remaining_limit.as_mut() {
+            *lim = lim.saturating_sub(out.len());
+        }
+        out
+    }
+}
+
+fn checked_frame_indices(indices: &[usize]) -> AppResult<Vec<i32>> {
+    indices
+        .iter()
+        .map(|&i| {
+            i32::try_from(i).map_err(|_| {
+                AppError::bad_request(
+                    "INVALID_FRAME_RANGE",
+                    format!("Frame index {i} exceeds int32 wire range"),
+                )
+            })
+        })
+        .collect()
+}
+
+pub fn encode_cwb1_indices(
+    reader: &StructureReader,
+    path: &Path,
+    indices: &[usize],
+    include_frame_indices: bool,
+    codec: PositionCodec,
+    max_atoms: usize,
+    cancel: Option<&CancelToken>,
+) -> AppResult<(Vec<u8>, usize)> {
+    let total = reader.len();
+    let Some(&first_idx) = indices.first() else {
+        return Err(AppError::bad_request(
+            "INVALID_FRAME_RANGE",
+            "Chunk count must be greater than 0",
+        ));
+    };
+    if first_idx >= total {
+        return Err(frame_out_of_range_error(first_idx, total));
+    }
+    if let Some(tok) = cancel
+        && tok.is_cancelled()
+    {
+        return Err(request_cancelled_error());
+    }
+
+    let frame_indices: Vec<i32> = if include_frame_indices {
+        checked_frame_indices(indices)?
+    } else {
+        Vec::new()
+    };
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let path_str = path.to_string_lossy().to_string();
+    let fmt = format_display_name(reader.format());
+    let meta = Cwb1Meta {
+        start: first_idx,
+        n_frames_total: total,
+        path: &path_str,
+        name: &name,
+        format: fmt,
+        frame_indices: if include_frame_indices {
+            Some(&frame_indices)
+        } else {
+            None
+        },
+    };
+
+    if let Some(batch) = reader.read_batch_f32(indices)? {
+        if batch.n_atoms > max_atoms {
+            return Err(max_atoms_error(batch.n_atoms, max_atoms));
+        }
+        let encoded = encode_cwb1_adaptive(&batch, &meta, codec)?;
+        return Ok((encoded, indices.len()));
+    }
+
+    let mut frames = Vec::with_capacity(indices.len());
+    for &frame_idx in indices {
+        if let Some(tok) = cancel
+            && tok.is_cancelled()
+        {
+            return Err(request_cancelled_error());
+        }
+        let frame = reader.read_frame(frame_idx)?;
+        if frame.n_atoms() > max_atoms {
+            return Err(max_atoms_error(frame.n_atoms(), max_atoms));
+        }
+        frames.push(frame);
+    }
+    let first = &frames[0];
+    let uniform_topology = frames
+        .iter()
+        .skip(1)
+        .all(|f| f.numbers == first.numbers && f.pbc == first.pbc);
+    let encoded = if uniform_topology {
+        let batch = FrameBatchF32::from_frames(&frames)?;
+        encode_cwb1_adaptive(&batch, &meta, codec)?
+    } else {
+        encode_cwb1_variable(&frames, &meta)?
+    };
+    Ok((encoded, frames.len()))
+}
+
 pub fn encode_cwb1_chunk(
     reader: &StructureReader,
     path: &Path,
@@ -1046,78 +1269,12 @@ pub fn encode_cwb1_chunk(
         return Err(frame_out_of_range_error(start, total));
     }
     let step = stride.max(1);
-    let mut indices = Vec::new();
-    let mut frame_indices = Vec::new();
-    let mut idx = start;
-    while idx < total && indices.len() < count {
-        indices.push(idx);
-        frame_indices.push(idx as i32);
-        idx = idx.saturating_add(step);
-    }
-    // Match Python _stream_frame_selection: sparse streams include final frame n_frames - 1.
-    if step > 1 && indices.len() < count && indices.last().copied().unwrap_or(0) < total - 1 {
-        let last = total - 1;
-        indices.push(last);
-        frame_indices.push(last as i32);
-    }
+    let mut cursor = StreamFrameCursor::new(total, start, step, Some(count));
+    let indices = cursor.next_chunk(count);
     if indices.is_empty() {
         return Err(frame_out_of_range_error(start, total));
     }
-    if let Some(tok) = cancel
-        && tok.is_cancelled()
-    {
-        return Err(request_cancelled_error());
-    }
-
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    let path_str = path.to_string_lossy().to_string();
-    let fmt = format_display_name(reader.format());
-    let meta = Cwb1Meta {
-        start,
-        n_frames_total: total,
-        path: &path_str,
-        name: &name,
-        format: fmt,
-        frame_indices: if step > 1 { Some(&frame_indices) } else { None },
-    };
-
-    if let Some(batch) = reader.read_batch_f32(&indices)? {
-        if batch.n_atoms > max_atoms {
-            return Err(max_atoms_error(batch.n_atoms, max_atoms));
-        }
-        let encoded = encode_cwb1(&batch, &meta, codec)?;
-        return Ok((encoded, indices.len()));
-    }
-
-    let mut frames = Vec::with_capacity(indices.len());
-    for &frame_idx in &indices {
-        if let Some(tok) = cancel
-            && tok.is_cancelled()
-        {
-            return Err(request_cancelled_error());
-        }
-        let frame = reader.read_frame(frame_idx)?;
-        if frame.n_atoms() > max_atoms {
-            return Err(max_atoms_error(frame.n_atoms(), max_atoms));
-        }
-        frames.push(frame);
-    }
-    let first = &frames[0];
-    let uniform_topology = frames
-        .iter()
-        .skip(1)
-        .all(|f| f.numbers == first.numbers && f.pbc == first.pbc);
-    let encoded = if uniform_topology {
-        let batch = FrameBatchF32::from_frames(&frames)?;
-        encode_cwb1(&batch, &meta, codec)?
-    } else {
-        encode_cwb1_variable(&frames, &meta)?
-    };
-    Ok((encoded, frames.len()))
+    encode_cwb1_indices(reader, path, &indices, step > 1, codec, max_atoms, cancel)
 }
 
 // ---------------------------------------------------------------------------
@@ -2404,4 +2561,81 @@ pub fn evaluate_dynamic_display(
         rule_match_counts,
         available_formulas,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        checked_frame_indices, stream_warmup_chunk_count, StreamFrameCursor,
+        STREAM_WARMUP_TARGET_BYTES,
+    };
+
+    #[test]
+    fn checked_frame_indices_rejects_i32_overflow() {
+        assert_eq!(checked_frame_indices(&[0, 4, i32::MAX as usize]).unwrap(), vec![0, 4, i32::MAX]);
+        if usize::BITS > 32 {
+            let overflow = (i32::MAX as usize) + 1;
+            let err = checked_frame_indices(&[0, overflow]).unwrap_err();
+            assert_eq!(err.code, "INVALID_FRAME_RANGE");
+        }
+    }
+
+    #[test]
+    fn stream_warmup_chunk_count_scales_with_atom_count() {
+        assert_eq!(stream_warmup_chunk_count(None, 256), 256);
+        assert_eq!(stream_warmup_chunk_count(Some(0), 256), 256);
+        // Small systems stay at the normal chunk size.
+        assert_eq!(stream_warmup_chunk_count(Some(50), 256), 256);
+        // Large systems cap chunk zero near STREAM_WARMUP_TARGET_BYTES (~768 KiB).
+        let warmup_2592 = stream_warmup_chunk_count(Some(2592), 178);
+        assert_eq!(warmup_2592, STREAM_WARMUP_TARGET_BYTES / (2592 * 12 + 256));
+        assert!(warmup_2592 >= 1 && warmup_2592 < 178);
+        // Never exceed caller's normal chunk size.
+        assert_eq!(stream_warmup_chunk_count(Some(2592), 10), 10);
+        // Very large frames still emit at least 1 frame.
+        assert_eq!(stream_warmup_chunk_count(Some(100_000), 4), 1);
+    }
+
+    #[test]
+    fn stream_frame_cursor_includes_final_frame_for_sparse_streams() {
+        // 1000 frames, stride 4: 0, 4, ..., 996 plus final frame 999 = 251 frames.
+        let mut cursor = StreamFrameCursor::new(1000, 0, 4, None);
+        assert_eq!(cursor.remaining(), 251);
+        let chunk = cursor.next_chunk(256);
+        assert_eq!(chunk.len(), 251);
+        assert_eq!(chunk[0], 0);
+        assert_eq!(chunk[249], 996);
+        assert_eq!(chunk[250], 999);
+        assert_eq!(cursor.remaining(), 0);
+
+        // Exact chunk boundary before final frame: chunk 0 emits 250 stepped frames,
+        // chunk 1 emits the trailing final frame 999.
+        let mut split = StreamFrameCursor::new(1000, 0, 4, None);
+        let c0 = split.next_chunk(250);
+        assert_eq!(c0.len(), 250);
+        assert_eq!(*c0.last().unwrap(), 996);
+        assert_eq!(split.remaining(), 1);
+        let c1 = split.next_chunk(250);
+        assert_eq!(c1, vec![999]);
+        assert_eq!(split.remaining(), 0);
+
+        // Final frame already landed on stride (1001 frames, stride 4 -> ends at 1000): no duplicate.
+        let mut exact = StreamFrameCursor::new(1001, 0, 4, None);
+        assert_eq!(exact.remaining(), 251);
+        let all = exact.next_chunk(300);
+        assert_eq!(all.len(), 251);
+        assert_eq!(all[249], 996);
+        assert_eq!(all[250], 1000);
+
+        // Bounded count caps emitted frames without appending unrelated final frame.
+        let mut bounded = StreamFrameCursor::new(1000, 0, 4, Some(3));
+        assert_eq!(bounded.remaining(), 3);
+        assert_eq!(bounded.next_chunk(10), vec![0, 4, 8]);
+        assert_eq!(bounded.remaining(), 0);
+
+        // Empty / out-of-range starts produce zero frames.
+        let mut oob = StreamFrameCursor::new(10, 10, 4, None);
+        assert_eq!(oob.remaining(), 0);
+        assert!(oob.next_chunk(10).is_empty());
+    }
 }

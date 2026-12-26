@@ -819,6 +819,7 @@
 import FileContextMenu from '../components/FileContextMenu.vue'
 import FileOpenActions from '../components/FileOpenActions.vue'
 import FileContextSubmenu from '../components/FileContextSubmenu.vue'
+import { preloadStructureViewerModules } from '../viewer/loadViewer'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -2655,6 +2656,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
     const providerSource = provider ? providerStructureSource(provider) : null
     if (providerSource) {
       revokePreviewImageUrl()
+      preloadStructureViewerModules()
       const structure = await readStructurePreviewWithLargeConfirmation(path, providerSource, nextStructurePreviewSignal(), options)
       if (!isCurrentRequest()) return
       if (structure) {
@@ -2684,6 +2686,7 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
 
     if (item && !options.editText && isStructureCandidate(item)) {
       revokePreviewImageUrl()
+      preloadStructureViewerModules()
       try {
         const structure = await readStructurePreviewWithLargeConfirmation(path, ASE_STRUCTURE_SOURCE, nextStructurePreviewSignal(), { ...options, format: item.format })
         if (!isCurrentRequest()) return

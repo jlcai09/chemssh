@@ -165,7 +165,7 @@ impl CachedData {
 
 struct CachedChunk {
     chunk_idx: usize,
-    pos: CachedData,
+    pos: Arc<CachedData>,
     frc: Option<CachedData>,
     approx_bytes: usize,
 }
@@ -684,6 +684,10 @@ impl FlashTrajReader {
         self.n_frames
     }
 
+    pub fn n_atoms(&self) -> usize {
+        self.n_atoms
+    }
+
     pub fn report(&self) -> Option<&ScanReport> {
         None
     }
@@ -750,32 +754,56 @@ impl FlashTrajReader {
             .unwrap_or(f32::NAN)
     }
 
-    fn load_chunk(&self, chunk_idx: usize) -> AppResult<Arc<CachedChunk>> {
+    fn load_chunk(&self, chunk_idx: usize, load_forces: bool) -> AppResult<Arc<CachedChunk>> {
         let entry = &self.chunks[chunk_idx];
-        let pos_codec = CodecId::from_raw((entry.codec_flags & 0x0f) as u8).ok_or_else(|| {
-            AppError::bad_request("FTRAJ_UNSUPPORTED_CODEC", "Unsupported FlashTraj position codec")
-        })?;
-        let mut scratch = WorkerScratch::new()?;
-        let pos_len = entry.pos_comp_bytes as usize;
-        scratch.comp_buf.resize(pos_len, 0);
-        read_exact_at_pos(&self.pos_file, &mut scratch.comp_buf, entry.pos_offset)
-            .map_err(|e| AppError::internal("FTRAJ_IO_ERROR", format!("pos.bin read: {e}")))?;
-        let pos = decode_block_cached(
-            pos_len,
-            pos_codec,
-            entry.n_frames as usize,
-            self.n_atoms,
-            self.pos_scale,
-            &mut scratch,
-        )?;
+        let want_forces = load_forces && self.frc_file.is_some() && entry.frc_comp_bytes > 0;
+        let existing_pos = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cache.iter().find(|c| c.chunk_idx == chunk_idx) {
+                if !want_forces || existing.frc.is_some() {
+                    return Ok(Arc::clone(existing));
+                }
+                Some(Arc::clone(&existing.pos))
+            } else {
+                None
+            }
+        };
 
-        let frc = if let Some(ref ffile) = self.frc_file {
-            if entry.frc_comp_bytes > 0 {
-                if let Some(frc_codec) = CodecId::from_raw(((entry.codec_flags >> 4) & 0x0f) as u8) {
+        let mut scratch = WorkerScratch::new()?;
+        let pos = match existing_pos {
+            Some(pos) => pos,
+            None => {
+                let pos_codec =
+                    CodecId::from_raw((entry.codec_flags & 0x0f) as u8).ok_or_else(|| {
+                        AppError::bad_request(
+                            "FTRAJ_UNSUPPORTED_CODEC",
+                            "Unsupported FlashTraj position codec",
+                        )
+                    })?;
+                let pos_len = entry.pos_comp_bytes as usize;
+                scratch.comp_buf.resize(pos_len, 0);
+                read_exact_at_pos(&self.pos_file, &mut scratch.comp_buf, entry.pos_offset)
+                    .map_err(|e| AppError::internal("FTRAJ_IO_ERROR", format!("pos.bin read: {e}")))?;
+                Arc::new(decode_block_cached(
+                    pos_len,
+                    pos_codec,
+                    entry.n_frames as usize,
+                    self.n_atoms,
+                    self.pos_scale,
+                    &mut scratch,
+                )?)
+            }
+        };
+
+        let frc = if want_forces {
+            if let Some(ref ffile) = self.frc_file {
+                if let Some(frc_codec) = CodecId::from_raw(((entry.codec_flags >> 4) & 0x0f) as u8)
+                {
                     let frc_len = entry.frc_comp_bytes as usize;
                     scratch.comp_buf.resize(frc_len, 0);
-                    read_exact_at_pos(ffile, &mut scratch.comp_buf, entry.frc_offset)
-                        .map_err(|e| AppError::internal("FTRAJ_IO_ERROR", format!("forces.bin read: {e}")))?;
+                    read_exact_at_pos(ffile, &mut scratch.comp_buf, entry.frc_offset).map_err(
+                        |e| AppError::internal("FTRAJ_IO_ERROR", format!("forces.bin read: {e}")),
+                    )?;
                     Some(decode_block_cached(
                         frc_len,
                         frc_codec,
@@ -794,10 +822,32 @@ impl FlashTrajReader {
             None
         };
 
-        let approx_bytes = pos.approx_bytes() + frc.as_ref().map(CachedData::approx_bytes).unwrap_or(0);
+        let approx_bytes =
+            pos.approx_bytes() + frc.as_ref().map(CachedData::approx_bytes).unwrap_or(0);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = cache.iter().find(|c| c.chunk_idx == chunk_idx) {
-            return Ok(Arc::clone(existing));
+        if let Some(pos_idx) = cache.iter().position(|c| c.chunk_idx == chunk_idx) {
+            if !want_forces || cache[pos_idx].frc.is_some() {
+                return Ok(Arc::clone(&cache[pos_idx]));
+            }
+            let arc = Arc::new(CachedChunk {
+                chunk_idx,
+                pos,
+                frc,
+                approx_bytes,
+            });
+            cache[pos_idx] = Arc::clone(&arc);
+            while cache.len() > 1
+                && cache.iter().map(|c| c.approx_bytes).sum::<usize>() > self.max_cache_bytes
+            {
+                if cache.front().map(|c| c.chunk_idx) == Some(chunk_idx) {
+                    if let Some(front) = cache.pop_front() {
+                        cache.push_back(front);
+                    }
+                } else {
+                    cache.pop_front();
+                }
+            }
+            return Ok(arc);
         }
         let arc = Arc::new(CachedChunk {
             chunk_idx,
@@ -815,21 +865,21 @@ impl FlashTrajReader {
         Ok(arc)
     }
 
-    pub fn read_frame(&self, frame_idx: usize) -> AppResult<Frame> {
-        let (chunk_idx, local) = self.find_chunk(frame_idx)?;
-        let cached = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.iter().find(|c| c.chunk_idx == chunk_idx).cloned()
-        };
-        let chunk = match cached {
-            Some(c) => c,
-            None => self.load_chunk(chunk_idx)?,
-        };
-
+    fn build_frame_from_chunk(
+        &self,
+        frame_idx: usize,
+        local: usize,
+        chunk: &CachedChunk,
+        include_forces: bool,
+    ) -> AppResult<Frame> {
         let stride = self.n_atoms * 3;
         let off = local * stride;
         let positions = chunk.pos.copy_row_f64(off, stride);
-        let forces = chunk.frc.as_ref().map(|v| v.copy_row_f64(off, stride));
+        let forces = if include_forces {
+            chunk.frc.as_ref().map(|v| v.copy_row_f64(off, stride))
+        } else {
+            None
+        };
 
         let cell = self.cell_file.as_ref().and_then(|f| {
             let mut buf = [0u8; 36];
@@ -863,6 +913,31 @@ impl FlashTrajReader {
         }
         let _ = self.flags;
         Ok(frame)
+    }
+
+    pub fn read_frame(&self, frame_idx: usize) -> AppResult<Frame> {
+        let (chunk_idx, local) = self.find_chunk(frame_idx)?;
+        let chunk = self.load_chunk(chunk_idx, true)?;
+        self.build_frame_from_chunk(frame_idx, local, &chunk, true)
+    }
+
+    /// Reads a frame for preview without decoding `forces.bin` when `fmax.f32` already supplies
+    /// a finite `fmax` value (or no forces exist).
+    pub fn read_frame_for_preview(&self, frame_idx: usize) -> AppResult<(Frame, Option<f64>)> {
+        let (chunk_idx, local) = self.find_chunk(frame_idx)?;
+        let sidecar_fmax = if self.fmax_file.is_some() {
+            let v = self.read_fmax_f32(frame_idx);
+            v.is_finite().then_some(v as f64)
+        } else {
+            None
+        };
+        let need_forces = sidecar_fmax.is_none()
+            && self.frc_file.is_some()
+            && self.chunks[chunk_idx].frc_comp_bytes > 0;
+        let chunk = self.load_chunk(chunk_idx, need_forces)?;
+        let frame = self.build_frame_from_chunk(frame_idx, local, &chunk, need_forces)?;
+        let fmax = sidecar_fmax.or_else(|| frame.fmax(true).filter(|v| v.is_finite()));
+        Ok((frame, fmax))
     }
 
     /// Fast parallel batch reader producing a fixed-topology `FrameBatchF32`.
@@ -1001,14 +1076,33 @@ impl FlashTrajReader {
                     .unwrap_or(f32::NAN);
             }
         };
+        let group_needs_forces = |group: &ChunkGroup| -> bool {
+            let entry = &self.chunks[group.chunk_idx];
+            if self.frc_file.is_none() || entry.frc_comp_bytes == 0 {
+                return false;
+            }
+            if !has_fmax_col {
+                return true;
+            }
+            group
+                .frames
+                .iter()
+                .any(|&(frame_idx, _)| !self.read_fmax_f32(frame_idx).is_finite())
+        };
         for (task, cached) in hits {
+            let cached = if cached.frc.is_none() && group_needs_forces(task.group) {
+                self.load_chunk(task.group.chunk_idx, true)?
+            } else {
+                cached
+            };
             fill_from_cached(task, &cached);
         }
 
         // Single uncached chunk: populate the LRU cache so repeated preview/frame hits stay warm.
         if missing.len() == 1 && self.max_cache_chunks > 0 {
             let task = missing.pop().unwrap();
-            let cached = self.load_chunk(task.group.chunk_idx)?;
+            let load_forces = group_needs_forces(task.group);
+            let cached = self.load_chunk(task.group.chunk_idx, load_forces)?;
             fill_from_cached(task, &cached);
         } else if !missing.is_empty() {
             // Multi-chunk sparse batch: bypass LRU cache, prefix-decode each chunk in parallel.
@@ -1533,5 +1627,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn preview_and_single_chunk_batch_skip_forces_when_fmax_sidecar_present() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_ftraj(dir.path(), 3, 3, true, 2, 4, 5, 1000.0);
+        // Corrupt forces.bin to prove neither preview nor single-chunk read_batch_f32 decodes it
+        // when fmax.f32 has finite values.
+        let frc_len = std::fs::metadata(dir.path().join("forces.bin")).unwrap().len() as usize;
+        std::fs::write(dir.path().join("forces.bin"), vec![0xffu8; frc_len]).unwrap();
+
+        let reader = FlashTrajReader::open(dir.path(), 2, 16, 2).unwrap();
+        assert_eq!(reader.n_atoms(), 5);
+
+        let (preview_frame, preview_fmax) = reader.read_frame_for_preview(7).unwrap();
+        assert_eq!(preview_frame.n_atoms(), 5);
+        assert!(preview_frame.forces.is_none());
+        assert!((preview_fmax.unwrap() - (1.25 + 7.0 * 0.05)).abs() < 1e-5);
+
+        // Single-chunk batch hits missing.len() == 1 and populates LRU without touching forces.bin.
+        let batch = reader.read_batch_f32(&[0, 1, 2]).unwrap();
+        assert_eq!(batch.count, 3);
+        assert!((batch.fmax[0] - 1.25).abs() < 1e-6);
+        assert!((batch.fmax[2] - 1.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cached_pos_only_chunk_upgrades_with_forces_when_read_frame_or_nan_fmax_needs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_ftraj(dir.path(), 3, 3, true, 2, 4, 5, 1000.0);
+        // Overwrite frame 1 in fmax.f32 with NaN so single-chunk read must fall back to forces.bin.
+        let mut fmax_bytes = std::fs::read(dir.path().join("fmax.f32")).unwrap();
+        fmax_bytes[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(dir.path().join("fmax.f32"), &fmax_bytes).unwrap();
+
+        let reader = FlashTrajReader::open(dir.path(), 2, 16, 2).unwrap();
+        // Warm chunk 0 with pos-only via frame 0 (finite sidecar fmax).
+        let (p0, fm0) = reader.read_frame_for_preview(0).unwrap();
+        assert!(p0.forces.is_none());
+        assert!((fm0.unwrap() - 1.25).abs() < 1e-5);
+
+        // Now frame 1 has NaN sidecar fmax: cached chunk 0 must lazily upgrade forces and compute fmax.
+        let batch = reader.read_batch_f32(&[0, 1]).unwrap();
+        assert!((batch.fmax[0] - 1.25).abs() < 1e-6);
+        let full1 = reader.read_frame(1).unwrap();
+        assert!(full1.forces.is_some());
+        let expected_fm1 = full1.fmax(true).unwrap() as f32;
+        assert!((batch.fmax[1] - expected_fm1).abs() < 1e-5);
     }
 }

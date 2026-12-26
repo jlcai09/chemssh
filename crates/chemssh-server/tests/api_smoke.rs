@@ -147,7 +147,7 @@ async fn health_auth_and_files_roundtrip() {
     .await;
     assert_eq!(status, 200);
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["project_version"], "0.4.0");
+    assert_eq!(v["project_version"], "0.4.1");
     assert_eq!(v["strucio_version"], "0.1.1");
 
     // Write / read / list / tail / rename / delete
@@ -1078,4 +1078,424 @@ async fn archive_downloads_reject_or_skip_top_level_symlinks() {
     assert_eq!(names, vec!["ok.txt".to_string()]);
 
     handle.abort();
+}
+
+fn parse_cws1_chunk_spans(body: &[u8]) -> (Vec<(u64, u64)>, Option<u64>) {
+    assert!(body.starts_with(b"CWS1"), "expected CWS1 magic");
+    let mut pos = 4usize;
+    let mut spans = Vec::new();
+    let mut done_n_frames = None;
+    while pos < body.len() {
+        let rec_type = body[pos];
+        let rec_len = u32::from_le_bytes(body[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        pos += 5;
+        let payload = &body[pos..pos + rec_len];
+        pos += rec_len;
+        match rec_type {
+            1 => {
+                assert!(payload.starts_with(b"CWB1"), "expected CWB1 chunk");
+                let hdr_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                let hdr: Value = serde_json::from_slice(&payload[8..8 + hdr_len]).unwrap();
+                spans.push((
+                    hdr["start"].as_u64().unwrap(),
+                    hdr["count"].as_u64().unwrap(),
+                ));
+            }
+            2 => {
+                let done: Value = serde_json::from_slice(payload).unwrap();
+                done_n_frames = done["n_frames"].as_u64();
+            }
+            other => panic!("unexpected CWS1 record type: {other}"),
+        }
+    }
+    (spans, done_n_frames)
+}
+
+#[tokio::test]
+async fn frames_bin_stream_first_chunk_warmup_contract() {
+    let srv = spawn_server("tok-warmup").await;
+    let auth = "Bearer tok-warmup";
+
+    // Build a 35-frame x 3000-atom XYZ trajectory (~840 KB).
+    // With chunk_frames=30, normal chunk_size is 30 while warmup_chunk_count(3000, 30) is 21.
+    let n_atoms = 3000usize;
+    let n_frames = 35usize;
+    let mut frame_body = String::with_capacity(n_atoms * 8 + 32);
+    frame_body.push_str(&format!("{n_atoms}\nframe\n"));
+    for _ in 0..n_atoms {
+        frame_body.push_str("H 0 0 0\n");
+    }
+    let mut traj = String::with_capacity(frame_body.len() * n_frames);
+    for _ in 0..n_frames {
+        traj.push_str(&frame_body);
+    }
+    fs::write(srv.root.path().join("dense.xyz"), traj).unwrap();
+
+    // 1. Multi-chunk raw stream from start=0, stride=1 uses warmup chunk 0 (21 frames), then normal chunk size.
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/frames.bin-stream?path=dense.xyz&chunk=30",
+        &[("Authorization", auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (spans, done) = parse_cws1_chunk_spans(&body);
+    assert_eq!(spans, vec![(0, 21), (21, 14)]);
+    assert_eq!(done, Some(35));
+
+    // 2. qdelta16 stream does NOT shrink chunk 0 (larger chunks compress better).
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/frames.bin-stream?path=dense.xyz&chunk=30&codec=qdelta16",
+        &[("Authorization", auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (spans, done) = parse_cws1_chunk_spans(&body);
+    assert_eq!(spans, vec![(0, 30), (30, 5)]);
+    assert_eq!(done, Some(35));
+
+    // 3. Resumed raw stream (start > 0) does NOT shrink chunk 0.
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/frames.bin-stream?path=dense.xyz&chunk=30&start=2",
+        &[("Authorization", auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (spans, done) = parse_cws1_chunk_spans(&body);
+    assert_eq!(spans, vec![(2, 30), (32, 3)]);
+    assert_eq!(done, Some(35));
+
+    // 4. Single-chunk raw request (count <= chunk_size) is never split.
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/frames.bin-stream?path=dense.xyz&chunk=30&count=25",
+        &[("Authorization", auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (spans, done) = parse_cws1_chunk_spans(&body);
+    assert_eq!(spans, vec![(0, 25)]);
+    assert_eq!(done, Some(25));
+}
+
+fn parse_cwb1_frame_indices(payload: &[u8]) -> Vec<i32> {
+    assert!(payload.starts_with(b"CWB1"), "expected CWB1 chunk");
+    let hdr_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let hdr: Value = serde_json::from_slice(&payload[8..8 + hdr_len]).unwrap();
+    let data_start = 8 + hdr_len.div_ceil(4) * 4;
+    let entry = &hdr["arrays"]["frame_indices"];
+    let offset = entry["offset"].as_u64().unwrap() as usize;
+    let byte_len = entry["byte_length"].as_u64().unwrap() as usize;
+    let slice = &payload[data_start + offset..data_start + offset + byte_len];
+    slice
+        .chunks_exact(4)
+        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+        .collect()
+}
+
+fn parse_cws1_sparse_indices(body: &[u8]) -> (Vec<Vec<i32>>, Option<u64>) {
+    assert!(body.starts_with(b"CWS1"), "expected CWS1 magic");
+    let mut pos = 4usize;
+    let mut chunks = Vec::new();
+    let mut done_n_frames = None;
+    while pos < body.len() {
+        let rec_type = body[pos];
+        let rec_len = u32::from_le_bytes(body[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        pos += 5;
+        let payload = &body[pos..pos + rec_len];
+        pos += rec_len;
+        match rec_type {
+            1 => chunks.push(parse_cwb1_frame_indices(payload)),
+            2 => {
+                let done: Value = serde_json::from_slice(payload).unwrap();
+                done_n_frames = done["n_frames"].as_u64();
+            }
+            other => panic!("unexpected CWS1 record type: {other}"),
+        }
+    }
+    (chunks, done_n_frames)
+}
+
+#[tokio::test]
+async fn sparse_streams_include_final_frame_and_sse_done_count_contract() {
+    use base64::Engine;
+
+    let srv = spawn_server("tok-sparse").await;
+    let auth = "Bearer tok-sparse";
+
+    // 10-frame trajectory: with stride=4, stepped frames are [0, 4, 8], plus final frame 9.
+    let mut traj = String::new();
+    for i in 0..10 {
+        traj.push_str(&format!("1\nframe {i}\nH {i} 0 0\n"));
+    }
+    fs::write(srv.root.path().join("ten.xyz"), traj).unwrap();
+
+    // 1. Binary stream single chunk includes final frame 9.
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/frames.bin-stream?path=ten.xyz&stride=4&chunk=16",
+        &[("Authorization", auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (chunks, done) = parse_cws1_sparse_indices(&body);
+    assert_eq!(chunks, vec![vec![0, 4, 8, 9]]);
+    assert_eq!(done, Some(10));
+
+    // 2. Binary stream split at exact stepped boundary (chunk=3 -> [0,4,8] then [9]).
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/frames.bin-stream?path=ten.xyz&stride=4&chunk=3",
+        &[("Authorization", auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (chunks, done) = parse_cws1_sparse_indices(&body);
+    assert_eq!(chunks, vec![vec![0, 4, 8], vec![9]]);
+    assert_eq!(done, Some(10));
+
+    // 3. SSE stream unbounded sparse: includes final frame 9 and reports total frames (10) in done.
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/frames.stream?path=ten.xyz&stride=4&chunk=3",
+        &[("Authorization", auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let text = String::from_utf8(body).unwrap();
+    let mut sse_indices = Vec::new();
+    let mut sse_done = None;
+    for block in text.split("\n\n").filter(|b| !b.trim().is_empty()) {
+        let mut evt = "";
+        let mut data = "";
+        for line in block.lines() {
+            if let Some(v) = line.strip_prefix("event: ") {
+                evt = v.trim();
+            } else if let Some(v) = line.strip_prefix("data: ") {
+                data = v.trim();
+            }
+        }
+        match evt {
+            "chunk" => {
+                let raw = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+                sse_indices.push(parse_cwb1_frame_indices(&raw));
+            }
+            "done" => {
+                let v: Value = serde_json::from_str(data).unwrap();
+                sse_done = v["n_frames"].as_u64();
+            }
+            other => panic!("unexpected SSE event: {other}"),
+        }
+    }
+    assert_eq!(sse_indices, vec![vec![0, 4, 8], vec![9]]);
+    assert_eq!(sse_done, Some(10));
+
+    // 4. SSE stream bounded count=2: emits 2 frames and reports sent count (2) in done.
+    let (status, _, body) = raw_http(
+        srv.addr,
+        "GET",
+        "/api/structures/ase/frames.stream?path=ten.xyz&stride=4&count=2&chunk=16",
+        &[("Authorization", auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let text = String::from_utf8(body).unwrap();
+    let mut sse_indices = Vec::new();
+    let mut sse_done = None;
+    for block in text.split("\n\n").filter(|b| !b.trim().is_empty()) {
+        let mut evt = "";
+        let mut data = "";
+        for line in block.lines() {
+            if let Some(v) = line.strip_prefix("event: ") {
+                evt = v.trim();
+            } else if let Some(v) = line.strip_prefix("data: ") {
+                data = v.trim();
+            }
+        }
+        match evt {
+            "chunk" => {
+                let raw = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+                sse_indices.push(parse_cwb1_frame_indices(&raw));
+            }
+            "done" => {
+                let v: Value = serde_json::from_str(data).unwrap();
+                sse_done = v["n_frames"].as_u64();
+            }
+            other => panic!("unexpected SSE event: {other}"),
+        }
+    }
+    assert_eq!(sse_indices, vec![vec![0, 4]]);
+    assert_eq!(sse_done, Some(2));
+}
+
+#[tokio::test]
+async fn binary_stream_qdelta16_uses_v2_escape_table_for_pbc_wraps() {
+    let root = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let mut settings = Settings::default();
+    settings.workspace.root = root.path().to_path_buf();
+    settings.workspace.allow_outside_root = false;
+    settings.security.enable_token = true;
+    settings.security.token = "tok-qdelta-v2".to_string();
+    settings.client_cache.directory = Some(cache.path().to_path_buf());
+    settings.compression.brotli.enabled = true;
+    settings.server.idle_shutdown_seconds = 0;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (app, _state) = build_app(settings, addr.port());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let auth = "Bearer tok-qdelta-v2";
+
+    // 3 atoms x 4 frames with a >52 A PBC wrap on atom 0 x between frame 0 and frame 1.
+    let traj = concat!(
+        "3\nLattice=\"52.73 0 0 0 42.18 0 0 0 60.0\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n",
+        "O 52.500 10.000 20.000\n",
+        "O 1.000 2.000 3.000\n",
+        "O 15.000 16.000 17.000\n",
+        "3\nLattice=\"52.73 0 0 0 42.18 0 0 0 60.0\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n",
+        "O 0.100 10.050 19.980\n",
+        "O 1.020 2.010 2.990\n",
+        "O 15.010 15.990 17.020\n",
+        "3\nLattice=\"52.73 0 0 0 42.18 0 0 0 60.0\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n",
+        "O 0.140 10.080 19.950\n",
+        "O 1.030 2.015 2.985\n",
+        "O 15.020 15.980 17.040\n",
+        "3\nLattice=\"52.73 0 0 0 42.18 0 0 0 60.0\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n",
+        "O 0.180 10.100 19.910\n",
+        "O 1.040 2.020 2.980\n",
+        "O 15.030 15.970 59.800\n",
+    );
+    fs::write(root.path().join("pbc_wrap.extxyz"), traj).unwrap();
+
+    let (status, hdrs, body) = raw_http(
+        addr,
+        "GET",
+        "/api/structures/ase/frames.bin-stream?path=pbc_wrap.extxyz&chunk=16&codec=qdelta16",
+        &[("Authorization", auth), ("Accept-Encoding", "br")],
+        &[],
+    )
+    .await;
+    handle.abort();
+    assert_eq!(status, 200);
+    assert!(
+        hdrs.to_ascii_lowercase().contains("content-encoding: br"),
+        "expected brotli Content-Encoding, got:\n{hdrs}"
+    );
+    let mut decompressed = Vec::new();
+    brotli::BrotliDecompress(&mut std::io::Cursor::new(&body), &mut decompressed).unwrap();
+    assert!(decompressed.starts_with(b"CWS1"));
+    assert_eq!(decompressed[4], 1);
+    let chunk_len = u32::from_le_bytes(decompressed[5..9].try_into().unwrap()) as usize;
+    let cwb1 = &decompressed[9..9 + chunk_len];
+    assert!(cwb1.starts_with(b"CWB1"));
+    let hdr_len = u32::from_le_bytes(cwb1[4..8].try_into().unwrap()) as usize;
+    let hdr: Value = serde_json::from_slice(&cwb1[8..8 + hdr_len]).unwrap();
+    assert_eq!(hdr["positions_encoding"].as_str(), Some("qdelta16-split-v2"));
+    assert_eq!(hdr["arrays"]["positions_qdelta_escapes"]["shape"], json!([2]));
+    assert!(hdr["arrays"]["positions"].is_null());
+}
+
+#[tokio::test]
+async fn frames_bin_brotli_applies_only_to_qdelta16_and_honors_vary_and_q_zero() {
+    let root = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let mut settings = Settings::default();
+    settings.workspace.root = root.path().to_path_buf();
+    settings.workspace.allow_outside_root = false;
+    settings.security.enable_token = true;
+    settings.security.token = "tok-frames-bin-br".to_string();
+    settings.client_cache.directory = Some(cache.path().to_path_buf());
+    settings.compression.brotli.enabled = true;
+    settings.server.idle_shutdown_seconds = 0;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (app, _state) = build_app(settings, addr.port());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let auth = "Bearer tok-frames-bin-br";
+
+    // Generate a 20-frame x 30-atom trajectory (> 1 KiB payload so Brotli triggers for qdelta16).
+    let mut traj = String::new();
+    for f in 0..20 {
+        traj.push_str("30\nLattice=\"20 0 0 0 20 0 0 0 20\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n");
+        for a in 0..30 {
+            let x = (a as f64) * 0.5 + (f as f64) * 0.01;
+            let y = ((a % 5) as f64) * 1.1 + (f as f64) * 0.005;
+            let z = ((a / 5) as f64) * 1.2 - (f as f64) * 0.004;
+            traj.push_str(&format!("C {x:.4} {y:.4} {z:.4}\n"));
+        }
+    }
+    fs::write(root.path().join("chunk_br.extxyz"), traj).unwrap();
+
+    // 1) codec=raw with Accept-Encoding: br must NOT be Brotli-compressed.
+    let (status_raw, hdrs_raw, body_raw) = raw_http(
+        addr,
+        "GET",
+        "/api/structures/ase/frames.bin?path=chunk_br.extxyz&start=0&count=20",
+        &[("Authorization", auth), ("Accept-Encoding", "br")],
+        &[],
+    )
+    .await;
+    assert_eq!(status_raw, 200);
+    assert!(
+        !hdrs_raw.to_ascii_lowercase().contains("content-encoding: br"),
+        "raw frames.bin should skip Brotli, got:\n{hdrs_raw}"
+    );
+    assert!(body_raw.starts_with(b"CWB1"));
+
+    // 2) codec=qdelta16 with Accept-Encoding: br MUST be Brotli-compressed + Vary: Accept-Encoding.
+    let (status_qd, hdrs_qd, body_qd) = raw_http(
+        addr,
+        "GET",
+        "/api/structures/ase/frames.bin?path=chunk_br.extxyz&start=0&count=20&codec=qdelta16",
+        &[("Authorization", auth), ("Accept-Encoding", "br")],
+        &[],
+    )
+    .await;
+    assert_eq!(status_qd, 200);
+    let hdrs_qd_lc = hdrs_qd.to_ascii_lowercase();
+    assert!(hdrs_qd_lc.contains("content-encoding: br"), "got:\n{hdrs_qd}");
+    assert!(hdrs_qd_lc.contains("vary: accept-encoding"), "got:\n{hdrs_qd}");
+    let mut decompressed = Vec::new();
+    brotli::BrotliDecompress(&mut std::io::Cursor::new(&body_qd), &mut decompressed).unwrap();
+    assert!(decompressed.starts_with(b"CWB1"));
+    assert!(body_qd.len() < body_raw.len());
+
+    // 3) codec=qdelta16 with explicit br;q=0 overriding *;q=1 must NOT compress, but still emit Vary.
+    let (status_q0, hdrs_q0, body_q0) = raw_http(
+        addr,
+        "GET",
+        "/api/structures/ase/frames.bin?path=chunk_br.extxyz&start=0&count=20&codec=qdelta16",
+        &[("Authorization", auth), ("Accept-Encoding", "br;q=0, *;q=1")],
+        &[],
+    )
+    .await;
+    handle.abort();
+    assert_eq!(status_q0, 200);
+    let hdrs_q0_lc = hdrs_q0.to_ascii_lowercase();
+    assert!(!hdrs_q0_lc.contains("content-encoding: br"), "got:\n{hdrs_q0}");
+    assert!(hdrs_q0_lc.contains("vary: accept-encoding"), "got:\n{hdrs_q0}");
+    assert!(body_q0.starts_with(b"CWB1"));
 }

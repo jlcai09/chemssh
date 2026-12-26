@@ -173,10 +173,15 @@ export function evaluateStructureDynamicDisplay(
   })
 }
 
-export async function readStructureFrameChunk(source: StructureSource | null | undefined, path: string, start: number, count: number, format?: string | null, force = false, options: StructureRequestOptions = {}): Promise<AseFrameChunk> {
+export interface StructureFrameChunkOptions extends StructureRequestOptions {
+  codec?: 'raw' | 'qdelta16'
+}
+
+export async function readStructureFrameChunk(source: StructureSource | null | undefined, path: string, start: number, count: number, format?: string | null, force = false, options: StructureFrameChunkOptions = {}): Promise<AseFrameChunk> {
   const params = aseQuery(path, format, force)
   params.set('start', String(start))
   params.set('count', String(count))
+  if (options.codec && options.codec !== 'raw') params.set('codec', options.codec)
 
   const response = await fetchWithAuthRetry(`${API_BASE}${sourceBase(source)}/frames.bin?${params.toString()}`, {
     credentials: 'include',
@@ -204,13 +209,18 @@ export async function readStructureFrameChunk(source: StructureSource | null | u
   return parseStructureBinaryChunk(buffer)
 }
 
+const cwbTextDecoder = new TextDecoder()
+
 /**
  * Parse a CWB1 binary structure chunk from an ArrayBuffer.
  * Shared by both the HTTP chunk endpoint and the SSE stream path.
  */
 export function parseStructureBinaryChunk(buffer: ArrayBuffer): AseFrameChunk {
+  if (buffer.byteLength < 8) {
+    throw new ApiError('INVALID_STRUCTURE_BINARY', 'Truncated structure binary payload')
+  }
   const view = new DataView(buffer)
-  const magic = new TextDecoder().decode(buffer.slice(0, 4))
+  const magic = cwbTextDecoder.decode(new Uint8Array(buffer, 0, 4))
   if (magic !== 'CWB1') {
     throw new ApiError('INVALID_STRUCTURE_BINARY', 'Invalid structure binary payload')
   }
@@ -218,12 +228,31 @@ export function parseStructureBinaryChunk(buffer: ArrayBuffer): AseFrameChunk {
   const headerLength = view.getUint32(4, true)
   const headerStart = 8
   const headerEnd = headerStart + headerLength
-  const header: AseFrameChunkHeader = JSON.parse(new TextDecoder().decode(buffer.slice(headerStart, headerEnd)))
   const padding = (4 - (headerLength % 4)) % 4
   const dataStart = headerEnd + padding
+  if (headerLength === 0 || headerEnd > buffer.byteLength || dataStart > buffer.byteLength) {
+    throw new ApiError('INVALID_STRUCTURE_BINARY', 'Structure binary header is out of bounds')
+  }
+  let parsedHeader: unknown
+  try {
+    parsedHeader = JSON.parse(cwbTextDecoder.decode(new Uint8Array(buffer, headerStart, headerLength)))
+  } catch {
+    throw new ApiError('INVALID_STRUCTURE_BINARY', 'Structure binary header JSON is malformed')
+  }
+  if (!parsedHeader || typeof parsedHeader !== 'object' || Array.isArray(parsedHeader)) {
+    throw new ApiError('INVALID_STRUCTURE_BINARY', 'Structure binary header metadata is invalid')
+  }
+  const rawArrays = (parsedHeader as Record<string, unknown>).arrays
+  if (!rawArrays || typeof rawArrays !== 'object' || Array.isArray(rawArrays)) {
+    throw new ApiError('INVALID_STRUCTURE_BINARY', 'Structure binary header arrays metadata is invalid')
+  }
+  const header = parsedHeader as AseFrameChunkHeader
 
   function ensureArrayBounds(spec: BinaryArraySpec | undefined, elementSize: number, name: string) {
-    if (!spec) return
+    if (spec === undefined || spec === null) return
+    if (typeof spec !== 'object' || Array.isArray(spec)) {
+      throw new ApiError('INVALID_STRUCTURE_BINARY', `Structure binary array ${name} metadata is invalid`)
+    }
     if (!Number.isSafeInteger(spec.offset) || !Number.isSafeInteger(spec.byte_length) ||
         spec.offset < 0 || spec.byte_length < 0 || dataStart + spec.offset + spec.byte_length > buffer.byteLength) {
       throw new ApiError('INVALID_STRUCTURE_BINARY', `Structure binary array ${name} is out of bounds`)
@@ -237,19 +266,19 @@ export function parseStructureBinaryChunk(buffer: ArrayBuffer): AseFrameChunk {
   }
 
   function floatArray(spec?: BinaryArraySpec, name = 'float') {
-    if (!spec) return undefined
+    if (spec === undefined || spec === null) return undefined
     ensureArrayBounds(spec, Float32Array.BYTES_PER_ELEMENT, name)
     return new Float32Array(buffer, dataStart + spec.offset, spec.byte_length / Float32Array.BYTES_PER_ELEMENT)
   }
 
   function intArray(spec?: BinaryArraySpec, name = 'int') {
-    if (!spec) return undefined
+    if (spec === undefined || spec === null) return undefined
     ensureArrayBounds(spec, Int32Array.BYTES_PER_ELEMENT, name)
     return new Int32Array(buffer, dataStart + spec.offset, spec.byte_length / Int32Array.BYTES_PER_ELEMENT)
   }
 
   function uint8Array(spec?: BinaryArraySpec, name = 'uint8') {
-    if (!spec) return undefined
+    if (spec === undefined || spec === null) return undefined
     ensureArrayBounds(spec, Uint8Array.BYTES_PER_ELEMENT, name)
     return new Uint8Array(buffer, dataStart + spec.offset, spec.byte_length)
   }
@@ -264,7 +293,8 @@ export function parseStructureBinaryChunk(buffer: ArrayBuffer): AseFrameChunk {
   if (frameIndices) assertLength('frame_indices', frameIndices.length, header.count)
 
   let positions: Float32Array
-  if (header.positions_encoding === 'qdelta16-split-v1') {
+  if (header.positions_encoding === 'qdelta16-split-v1' || header.positions_encoding === 'qdelta16-split-v2') {
+    const isV2 = header.positions_encoding === 'qdelta16-split-v2'
     const frameLen = header.n_atoms * 3
     const planeLen = (header.count - 1) * frameLen
     const scale = header.positions_scale || 1000
@@ -278,16 +308,42 @@ export function parseStructureBinaryChunk(buffer: ArrayBuffer): AseFrameChunk {
     assertLength('positions_q0', q0?.length, frameLen)
     assertLength('positions_qdelta_split', split?.length, 2 * planeLen)
     if (!q0 || !split) throw new ApiError('INVALID_STRUCTURE_BINARY', 'Missing quantized positions arrays')
+    const escapes = isV2 ? intArray(header.arrays.positions_qdelta_escapes, 'positions_qdelta_escapes') : undefined
+    if (isV2 && !escapes) {
+      throw new ApiError('INVALID_STRUCTURE_BINARY', 'Missing quantized positions escape array')
+    }
 
     positions = new Float32Array(header.count * frameLen)
     const acc = q0.slice()
     const invScale = 1 / scale
     for (let j = 0; j < frameLen; j++) positions[j] = acc[j] * invScale
-    for (let f = 1; f < header.count; f++) {
-      for (let j = 0; j < frameLen; j++) {
-        const k = (f - 1) * frameLen + j
-        acc[j] += ((split[k] | (split[planeLen + k] << 8)) << 16) >> 16
-        positions[f * frameLen + j] = acc[j] * invScale
+    if (isV2 && escapes) {
+      let escIdx = 0
+      for (let f = 1; f < header.count; f++) {
+        for (let j = 0; j < frameLen; j++) {
+          const k = (f - 1) * frameLen + j
+          const d = ((split[k] | (split[planeLen + k] << 8)) << 16) >> 16
+          if (d === -32768) {
+            if (escIdx >= escapes.length) {
+              throw new ApiError('INVALID_STRUCTURE_BINARY', 'Quantized positions escape array is truncated')
+            }
+            acc[j] = escapes[escIdx++]
+          } else {
+            acc[j] += d
+          }
+          positions[f * frameLen + j] = acc[j] * invScale
+        }
+      }
+      if (escIdx !== escapes.length) {
+        throw new ApiError('INVALID_STRUCTURE_BINARY', 'Quantized positions escape array has trailing entries')
+      }
+    } else {
+      for (let f = 1; f < header.count; f++) {
+        for (let j = 0; j < frameLen; j++) {
+          const k = (f - 1) * frameLen + j
+          acc[j] += ((split[k] | (split[planeLen + k] << 8)) << 16) >> 16
+          positions[f * frameLen + j] = acc[j] * invScale
+        }
       }
     }
   } else {

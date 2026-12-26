@@ -5,7 +5,10 @@ import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import type { StructureBinaryStreamOptions } from '../src/api/structures.ts'
 import type { AseFrame, AseFrameChunk, AsePreviewResponse } from '../src/types/structure.ts'
-import { adaptiveStreamPolicy, MIN_SAMPLE_BYTES, PROBE_STALL_MS } from '../src/viewer/adaptiveStreamPolicy.ts'
+import {
+  adaptiveStreamPolicy, estimateServerStreamChunkFrames, estimateTrajectoryRawBytes,
+  MIN_SAMPLE_BYTES, PROBE_STALL_MS
+} from '../src/viewer/adaptiveStreamPolicy.ts'
 import * as cacheHelpers from '../src/viewer/trajectoryCacheBudget.ts'
 
 const require = createRequire(import.meta.url)
@@ -66,8 +69,8 @@ const flush = () => new Promise<void>(resolve => setImmediate(resolve))
 
 type Tier = 'raw' | 'qdelta16' | 'weak'
 interface MockPolicy {
-  preferredTier: () => Tier
-  recordSample: (bytes: number, elapsedMs: number, options?: { compressed?: boolean }) => Tier
+  preferredTier: (totalRawBytes?: number) => Tier
+  recordSample: (bytes: number, elapsedMs: number, options?: { compressed?: boolean; totalRawBytes?: number }) => Tier
 }
 
 function viewerHarness(
@@ -104,7 +107,7 @@ function viewerHarness(
       if (name === 'vue') return vue
       if (name === '../api/structures') return { ...actualApi, ...api }
       if (name === '../viewer/trajectoryCacheBudget') return { ...cacheHelpers, trajectoryCacheBudget: budget }
-      if (name === '../viewer/adaptiveStreamPolicy') return { adaptiveStreamPolicy: { ...policy, computeSkeletonStride: adaptiveStreamPolicy.computeSkeletonStride }, MIN_SAMPLE_BYTES, PROBE_STALL_MS }
+      if (name === '../viewer/adaptiveStreamPolicy') return { adaptiveStreamPolicy: { ...policy, computeSkeletonStride: adaptiveStreamPolicy.computeSkeletonStride }, estimateServerStreamChunkFrames, estimateTrajectoryRawBytes, MIN_SAMPLE_BYTES, PROBE_STALL_MS }
       if (name === '../i18n') return { t: (value: string) => value }
       return {}
     }
@@ -543,6 +546,122 @@ test('weak policy decision or stalled chunk zero uses one sparse skeleton and le
     assert.equal(harness.viewer.current.frame_index, 1)
     harness.unmount()
   }
+})
+
+test('watchdog samples partial wire throughput and switches to full qdelta16 instead of weak when link is viable', async () => {
+  const mock = binaryStreamMock()
+  const preferredArgs: Array<number | undefined> = []
+  const samples: Array<{ bytes: number; elapsedMs: number; totalRawBytes?: number }> = []
+  const initial = { ...preview(), n_frames: 1000 }
+  const expectedTotalRawBytes = 1000 * initial.n_atoms * 12
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), mock, initial, {
+    preferredTier: (totalRawBytes) => { preferredArgs.push(totalRawBytes); return 'raw' },
+    recordSample: (bytes, elapsedMs, options) => {
+      samples.push({ bytes, elapsedMs, totalRawBytes: options?.totalRawBytes })
+      return 'qdelta16'
+    }
+  })
+  const pending = startBinaryTest(harness)
+  const [raw] = mock.streams
+  assert.deepEqual(preferredArgs, [expectedTotalRawBytes])
+  assert.deepEqual(harness.timerDelays(), [PROBE_STALL_MS])
+  // Simulate a large chunk zero still in flight at 900ms with 2 MiB already received on the wire.
+  raw.options.onWireChunk?.({ bytes: 1024 * 1024, elapsedMs: 420 })
+  raw.options.onWireChunk?.({ bytes: 1024 * 1024, elapsedMs: 850 })
+  harness.flushTimers()
+  assert.equal(raw.closes, 1)
+  assert.deepEqual(samples, [{ bytes: 2 * 1024 * 1024, elapsedMs: 850, totalRawBytes: expectedTotalRawBytes }])
+  const compressed = mock.streams[1]
+  assert.equal(compressed.options.codec, 'qdelta16')
+  assert.equal(compressed.options.stride, undefined)
+  assert.equal(compressed.options.start, 1)
+  assert.equal(harness.viewer.onDemand, false)
+  compressed.onChunk(indexedChunk([1, 2], { compressed: true }))
+  compressed.done()
+  await pending
+  assert.equal(compressed.closes, 1)
+  assert.equal(harness.viewer.onDemand, false)
+  assert.equal(harness.viewer.count, 3)
+  harness.unmount()
+})
+
+test('watchdog keeps raw connection when wire throughput sample classifies as raw, and falls back to weak below MIN_SAMPLE_BYTES', async () => {
+  // Case 1: >= MIN_SAMPLE_BYTES received and policy classifies as raw -> keep raw stream open.
+  {
+    const mock = binaryStreamMock()
+    const initial = { ...preview(), n_frames: 1000 }
+    const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), mock, initial, {
+      preferredTier: () => 'raw',
+      recordSample: () => 'raw'
+    })
+    const pending = startBinaryTest(harness)
+    const [raw] = mock.streams
+    raw.options.onWireChunk?.({ bytes: MIN_SAMPLE_BYTES, elapsedMs: 2 })
+    harness.flushTimers()
+    assert.equal(mock.streams.length, 1)
+    assert.equal(raw.closes, 0)
+    assert.equal(harness.viewer.onDemand, false)
+    raw.onChunk(indexedChunk([1], { bytes: MIN_SAMPLE_BYTES }))
+    raw.done()
+    await pending
+    assert.equal(raw.closes, 1)
+    harness.unmount()
+  }
+
+  // Case 2: < MIN_SAMPLE_BYTES received before watchdog fires -> fallback to weak skeleton.
+  {
+    const mock = binaryStreamMock()
+    let sampleCalls = 0
+    const initial = { ...preview(), n_frames: 1000 }
+    const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), mock, initial, {
+      preferredTier: () => 'raw',
+      recordSample: () => { sampleCalls += 1; return 'qdelta16' }
+    })
+    const pending = startBinaryTest(harness)
+    const [raw] = mock.streams
+    raw.options.onWireChunk?.({ bytes: MIN_SAMPLE_BYTES - 1, elapsedMs: 850 })
+    harness.flushTimers()
+    assert.equal(sampleCalls, 0)
+    assert.equal(raw.closes, 1)
+    const skeleton = mock.streams[1]
+    assert.equal(skeleton.options.codec, 'qdelta16')
+    assert.ok((skeleton.options.stride ?? 0) > 1)
+    assert.equal(harness.viewer.onDemand, true)
+    skeleton.done()
+    await pending
+    harness.unmount()
+  }
+})
+
+test('high-atom-count trajectory with <=256 frames still enables watchdog and switches when backend splits by byte budget', async () => {
+  // 200 frames x 2592 atoms -> backend stream_binary_chunk_count is 178 < 200 (multi-chunk).
+  const mock = binaryStreamMock()
+  const atoms = 2592
+  const positions = Array.from({ length: atoms }, () => [0, 0, 0])
+  const numbers = Array.from({ length: atoms }, () => 1)
+  const symbols = Array.from({ length: atoms }, () => 'H')
+  const bigFrame: AseFrame = {
+    frame_index: 0, positions, cell: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+    pbc: [true, true, true], tags: [], fixed_indices: [], symbols, numbers, energy: 0, fmax: 0
+  }
+  const initial: AsePreviewResponse = { ...preview(), n_frames: 200, n_atoms: atoms, frame: bigFrame }
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), mock, initial, {
+    preferredTier: () => 'raw',
+    recordSample: () => 'qdelta16'
+  })
+  const pending = startBinaryTest(harness)
+  const [raw] = mock.streams
+  assert.deepEqual(harness.timerDelays(), [PROBE_STALL_MS])
+  raw.options.onWireChunk?.({ bytes: MIN_SAMPLE_BYTES, elapsedMs: 400 })
+  harness.flushTimers()
+  assert.equal(raw.closes, 1)
+  const compressed = mock.streams[1]
+  assert.equal(compressed.options.codec, 'qdelta16')
+  assert.equal(compressed.options.stride, undefined)
+  assert.equal(harness.viewer.onDemand, false)
+  compressed.done()
+  await pending
+  harness.unmount()
 })
 
 test('SSE done, error, explicit close, reset and unmount all settle without polling', async () => {

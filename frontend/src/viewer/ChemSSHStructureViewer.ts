@@ -6,6 +6,7 @@ import {
   ATOM_MODE_LINE,
   ATOM_MODE_SPHERE,
   ATOM_MODE_STICK,
+  POINT_CLOUD_ATOM_THRESHOLD,
   ThreeStructureRenderer,
   atomDisplayModeToCode,
   codeToStyleMode,
@@ -133,6 +134,7 @@ export class ChemSSHStructureViewer {
   private frame: InternalFrame | null = null
   private trajectory: TrajectoryStore | null = null
   private bonds: Bond[] = []
+  private bondsDirty = false
   private width = 1
   private height = 1
   private dpr = 1
@@ -267,12 +269,19 @@ export class ChemSSHStructureViewer {
     const previous = this.style
     const previousBondScale = this.style.bondScale
     this.style = { ...this.style, ...style }
+    let structureUpdated = false
     if (this.frame && style.bondScale !== undefined && style.bondScale !== previousBondScale) {
-      this.bonds = estimateBonds(this.frame, this.style.bondScale)
+      this.updateBondsForCurrentFrame()
       this.renderer.setStructure(this.frame, this.bonds, this.center, this.displayAtomModes, this.selectedAtomOrder)
+      structureUpdated = true
+    } else if (this.ensureBondsUpToDate() && this.frame) {
+      this.renderer.setStructure(this.frame, this.bonds, this.center, this.displayAtomModes, this.selectedAtomOrder)
+      structureUpdated = true
     }
     this.root.style.background = this.style.backgroundColor
-    this.renderer.setStyle(this.style)
+    if (!structureUpdated || previous.backgroundColor !== this.style.backgroundColor || previous.mode !== this.style.mode || previous.atomScale !== this.style.atomScale || previous.bondRadius !== this.style.bondRadius || previous.showCell !== this.style.showCell) {
+      this.renderer.setStyle(this.style)
+    }
     if (previous.mode !== this.style.mode || previous.atomScale !== this.style.atomScale) this.invalidateProjectedAtoms()
     if (this.frame) this.requestRender()
   }
@@ -281,8 +290,13 @@ export class ChemSSHStructureViewer {
     this.style = { ...this.style, mode }
     this.sourceAtomModes = null
     this.displayAtomModes = null
+    const bondsUpdated = this.ensureBondsUpToDate()
     this.renderer.setStyle(this.style)
-    this.renderer.setAtomModes(null)
+    if (bondsUpdated && this.frame) {
+      this.renderer.setStructure(this.frame, this.bonds, this.center, null, this.selectedAtomOrder)
+    } else {
+      this.renderer.setAtomModes(null)
+    }
     this.invalidateProjectedAtoms()
     this.emitDisplayModeChange()
     this.requestRender()
@@ -348,7 +362,11 @@ export class ChemSSHStructureViewer {
     if (!codes || codes.length === 0) {
       this.sourceAtomModes = null
       this.displayAtomModes = null
-      this.renderer.setAtomModes(null)
+      if (this.ensureBondsUpToDate() && this.frame) {
+        this.renderer.setStructure(this.frame, this.bonds, this.center, null, this.selectedAtomOrder)
+      } else {
+        this.renderer.setAtomModes(null)
+      }
       this.invalidateProjectedAtoms()
       this.emitDisplayModeChange()
       this.requestRender()
@@ -507,6 +525,7 @@ export class ChemSSHStructureViewer {
     this.sourceFrame = null
     this.frame = null
     this.bonds = []
+    this.bondsDirty = false
     this.sourceAtomModes = null
     this.displayAtomModes = null
     this.followSelection = false
@@ -679,7 +698,7 @@ export class ChemSSHStructureViewer {
     this.syncAtomModesForFrame(frame.nAtoms)
     this.frame = this.buildEffectiveDisplayFrame(frame)
     this.displayAtomModes = this.expandAtomModesForDisplay(frame.nAtoms, this.frame.nAtoms)
-    this.bonds = estimateBonds(this.frame, this.style.bondScale)
+    this.updateBondsForCurrentFrame()
     if (options.updateBounds) this.updateBounds()
     if (!options.keepView) this.resetCamera()
     this.syncSelectionForFrame(options.keepView, false)
@@ -696,12 +715,40 @@ export class ChemSSHStructureViewer {
     if (!this.sourceFrame) return
     this.frame = this.buildEffectiveDisplayFrame(this.sourceFrame)
     this.displayAtomModes = this.expandAtomModesForDisplay(this.sourceFrame.nAtoms, this.frame.nAtoms)
-    this.bonds = estimateBonds(this.frame, this.style.bondScale)
+    this.updateBondsForCurrentFrame()
     if (updateBounds) this.updateBounds()
     this.syncSelectionForFrame(true, false)
     this.renderer.setStructure(this.frame, this.bonds, this.center, this.displayAtomModes, this.selectedAtomOrder)
     this.invalidateProjectedAtoms()
     this.requestRender()
+  }
+
+  private shouldComputeBonds(frame: InternalFrame): boolean {
+    if (frame.nAtoms < 2 || frame.nAtoms >= POINT_CLOUD_ATOM_THRESHOLD) return false
+    if (!this.displayAtomModes && this.style.mode === 'sphere') return false
+    return true
+  }
+
+  private updateBondsForCurrentFrame() {
+    if (!this.frame) {
+      this.bonds = []
+      this.bondsDirty = false
+      return
+    }
+    if (!this.shouldComputeBonds(this.frame)) {
+      this.bonds = []
+      this.bondsDirty = true
+      return
+    }
+    this.bonds = estimateBonds(this.frame, this.style.bondScale)
+    this.bondsDirty = false
+  }
+
+  private ensureBondsUpToDate(): boolean {
+    if (!this.bondsDirty || !this.frame || !this.shouldComputeBonds(this.frame)) return false
+    this.bonds = estimateBonds(this.frame, this.style.bondScale)
+    this.bondsDirty = false
+    return true
   }
 
   private buildEffectiveDisplayFrame(source: InternalFrame): InternalFrame {
@@ -765,11 +812,20 @@ export class ChemSSHStructureViewer {
       this.style = { ...this.style, mode: uniform }
       this.sourceAtomModes = null
       this.displayAtomModes = null
+      const bondsUpdated = this.ensureBondsUpToDate()
       this.renderer.setStyle(this.style)
-      this.renderer.setAtomModes(null)
+      if (bondsUpdated) {
+        this.renderer.setStructure(this.frame, this.bonds, this.center, null, this.selectedAtomOrder)
+      } else {
+        this.renderer.setAtomModes(null)
+      }
     } else {
       this.displayAtomModes = this.expandAtomModesForDisplay(this.sourceFrame.nAtoms, this.frame.nAtoms)
-      this.renderer.setAtomModes(this.displayAtomModes)
+      if (this.ensureBondsUpToDate()) {
+        this.renderer.setStructure(this.frame, this.bonds, this.center, this.displayAtomModes, this.selectedAtomOrder)
+      } else {
+        this.renderer.setAtomModes(this.displayAtomModes)
+      }
     }
     // Remove hidden atoms from active selection
     const filteredSelection = this.selectedAtomOrder.filter(idx => !this.isDisplayAtomHidden(idx))
@@ -2016,40 +2072,61 @@ function buildDisplayFrame(source: InternalFrame, options: ReturnType<typeof nor
   const nAtoms = source.nAtoms
   const totalAtoms = nAtoms * copyCount
   const positions = new Float32Array(totalAtoms * 3)
-  const tags = source.tags ? new Int32Array(totalAtoms) : undefined
-  const fixedMask = source.fixedMask ? new Uint8Array(totalAtoms) : undefined
-  const symbols = new Array<string>(totalAtoms)
-  const numbers = new Array<number>(totalAtoms)
-  const a = cellVector(cell, 0)
-  const b = cellVector(cell, 1)
-  const c = cellVector(cell, 2)
+  const reuseMetadata = copyCount === 1
+  const tags = reuseMetadata ? source.tags : (source.tags ? new Int32Array(totalAtoms) : undefined)
+  const fixedMask = reuseMetadata ? source.fixedMask : (source.fixedMask ? new Uint8Array(totalAtoms) : undefined)
+  const symbols = reuseMetadata ? source.symbols : new Array<string>(totalAtoms)
+  const numbers = reuseMetadata ? source.numbers : new Array<number>(totalAtoms)
+  const a0 = cell?.[0] ?? 0
+  const a1 = cell?.[1] ?? 0
+  const a2 = cell?.[2] ?? 0
+  const b0 = cell?.[3] ?? 0
+  const b1 = cell?.[4] ?? 0
+  const b2 = cell?.[5] ?? 0
+  const c0 = cell?.[6] ?? 0
+  const c1 = cell?.[7] ?? 0
+  const c2 = cell?.[8] ?? 0
+  const inv0 = inverse?.[0] ?? 0
+  const inv1 = inverse?.[1] ?? 0
+  const inv2 = inverse?.[2] ?? 0
+  const inv3 = inverse?.[3] ?? 0
+  const inv4 = inverse?.[4] ?? 0
+  const inv5 = inverse?.[5] ?? 0
+  const inv6 = inverse?.[6] ?? 0
+  const inv7 = inverse?.[7] ?? 0
+  const inv8 = inverse?.[8] ?? 0
+  const srcPositions = source.positions
   let outputIndex = 0
 
   for (let ix = 0; ix < copiesX; ix += 1) {
     for (let iy = 0; iy < copiesY; iy += 1) {
       for (let iz = 0; iz < copiesZ; iz += 1) {
-        const tx = ix * a[0] + iy * b[0] + iz * c[0]
-        const ty = ix * a[1] + iy * b[1] + iz * c[1]
-        const tz = ix * a[2] + iy * b[2] + iz * c[2]
+        const tx = ix * a0 + iy * b0 + iz * c0
+        const ty = ix * a1 + iy * b1 + iz * c1
+        const tz = ix * a2 + iy * b2 + iz * c2
         for (let atomIndex = 0; atomIndex < nAtoms; atomIndex += 1) {
           const sourceOffset = atomIndex * 3
           const outputOffset = outputIndex * 3
-          let x = source.positions[sourceOffset] ?? 0
-          let y = source.positions[sourceOffset + 1] ?? 0
-          let z = source.positions[sourceOffset + 2] ?? 0
-          if (wrap && cell && inverse) {
-            const wrapped = wrapToCell(x, y, z, cell, inverse)
-            x = wrapped[0]
-            y = wrapped[1]
-            z = wrapped[2]
+          let x = srcPositions[sourceOffset] ?? 0
+          let y = srcPositions[sourceOffset + 1] ?? 0
+          let z = srcPositions[sourceOffset + 2] ?? 0
+          if (wrap) {
+            const fx = wrapFraction(x * inv0 + y * inv3 + z * inv6)
+            const fy = wrapFraction(x * inv1 + y * inv4 + z * inv7)
+            const fz = wrapFraction(x * inv2 + y * inv5 + z * inv8)
+            x = fx * a0 + fy * b0 + fz * c0
+            y = fx * a1 + fy * b1 + fz * c1
+            z = fx * a2 + fy * b2 + fz * c2
           }
           positions[outputOffset] = x + tx
           positions[outputOffset + 1] = y + ty
           positions[outputOffset + 2] = z + tz
-          symbols[outputIndex] = source.symbols[atomIndex] ?? 'X'
-          numbers[outputIndex] = source.numbers[atomIndex] ?? 0
-          if (tags) tags[outputIndex] = source.tags?.[atomIndex] ?? 0
-          if (fixedMask) fixedMask[outputIndex] = source.fixedMask?.[atomIndex] ?? 0
+          if (!reuseMetadata) {
+            symbols[outputIndex] = source.symbols[atomIndex] ?? 'X'
+            numbers[outputIndex] = source.numbers[atomIndex] ?? 0
+            if (tags) tags[outputIndex] = source.tags?.[atomIndex] ?? 0
+            if (fixedMask) fixedMask[outputIndex] = source.fixedMask?.[atomIndex] ?? 0
+          }
           outputIndex += 1
         }
       }
@@ -2110,12 +2187,6 @@ function normalizeCell(cell?: Float32Array | number[][]) {
   return output
 }
 
-function cellVector(cell: Float32Array | undefined, row: number): Vec3 {
-  if (!cell) return [0, 0, 0]
-  const offset = row * 3
-  return [cell[offset] ?? 0, cell[offset + 1] ?? 0, cell[offset + 2] ?? 0]
-}
-
 function invertCell(cell: Float32Array) {
   const a = cell[0] ?? 0
   const b = cell[1] ?? 0
@@ -2142,17 +2213,6 @@ function invertCell(cell: Float32Array) {
   ])
 }
 
-function wrapToCell(x: number, y: number, z: number, cell: Float32Array, inverse: Float32Array): Vec3 {
-  const fx = wrapFraction(x * inverse[0] + y * inverse[3] + z * inverse[6])
-  const fy = wrapFraction(x * inverse[1] + y * inverse[4] + z * inverse[7])
-  const fz = wrapFraction(x * inverse[2] + y * inverse[5] + z * inverse[8])
-  return [
-    fx * cell[0] + fy * cell[3] + fz * cell[6],
-    fx * cell[1] + fy * cell[4] + fz * cell[7],
-    fx * cell[2] + fy * cell[5] + fz * cell[8]
-  ]
-}
-
 function wrapFraction(value: number) {
   if (!Number.isFinite(value)) return 0
   const wrapped = value - Math.floor(value)
@@ -2176,17 +2236,39 @@ function normalizeFixedMask(mask: Uint8Array | undefined, indices: number[] | un
 }
 
 function normalizeSymbols(symbols: string[], numbers: number[], nAtoms: number) {
-  const output: string[] = []
+  if (symbols.length === nAtoms) {
+    let valid = true
+    for (let index = 0; index < nAtoms; index += 1) {
+      const symbol = symbols[index]
+      if (typeof symbol !== 'string' || symbol.length === 0) {
+        valid = false
+        break
+      }
+    }
+    if (valid) return symbols
+  }
+  const output = new Array<string>(nAtoms)
   for (let index = 0; index < nAtoms; index += 1) {
-    output.push(symbols[index] ?? elementFromNumber(numbers[index]) ?? 'X')
+    output[index] = symbols[index] ?? elementFromNumber(numbers[index]) ?? 'X'
   }
   return output
 }
 
 function normalizeNumbers(numbers: number[], nAtoms: number) {
-  const output: number[] = []
+  if (numbers.length === nAtoms) {
+    let valid = true
+    for (let index = 0; index < nAtoms; index += 1) {
+      const value = numbers[index]
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        valid = false
+        break
+      }
+    }
+    if (valid) return numbers
+  }
+  const output = new Array<number>(nAtoms)
   for (let index = 0; index < nAtoms; index += 1) {
-    output.push(numbers[index] ?? 0)
+    output[index] = numbers[index] ?? 0
   }
   return output
 }

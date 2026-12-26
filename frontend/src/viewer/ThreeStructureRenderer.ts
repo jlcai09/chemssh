@@ -150,12 +150,20 @@ export class ThreeStructureRenderer {
   private cachedAtomGroups: Array<{
     symbol: string
     indices: number[]
+    radii: Float32Array
     mesh: InstancedMesh
     outlineMesh: InstancedMesh | null
     outlineScale: number
     fixedAttr: InstancedBufferAttribute
   }> = []
-  private cachedDimGroup: { indices: number[]; mesh: InstancedMesh } | null = null
+  private cachedDimGroup: { indices: number[]; radii: Float32Array; mesh: InstancedMesh } | null = null
+  private cachedPointCloud: {
+    visibleIndices: number[]
+    posAttr: Float32BufferAttribute
+    fixedAttr: Float32BufferAttribute
+  } | null = null
+  private cachedCellKey: string | null = null
+  private cachedCellAttr: Float32BufferAttribute | null = null
   private cachedAtomNAtoms = 0
   private cachedAtomSymbolHash = 0
   private cachedAtomPointCloud = false
@@ -215,6 +223,7 @@ export class ThreeStructureRenderer {
     this.renderer.setClearColor(this.style.backgroundColor, 1)
     if (!this.frame) return
     if (previous.mode !== this.style.mode || previous.atomScale !== this.style.atomScale) {
+      this.atomLayoutDirty = true
       this.updateAtoms()
       this.updateSelection()
     }
@@ -372,6 +381,10 @@ export class ThreeStructureRenderer {
     this.disposeObject(this.bondMesh)
     this.disposeObject(this.dimBondMesh)
     this.disposeObject(this.cellLines)
+    this.cellLines = null
+    this.cachedCellAttr = null
+    this.cachedCellKey = null
+    this.cachedPointCloud = null
     for (const geometry of this.atomGeometries) geometry.dispose()
     this.selectionGeometry.dispose()
     this.bondGeometry.dispose()
@@ -416,33 +429,36 @@ export class ThreeStructureRenderer {
     this.atomMaterials = []
     this.cachedAtomGroups = []
     this.cachedDimGroup = null
+    this.cachedPointCloud = null
     this.cachedAtomNAtoms = 0
     this.cachedAtomSymbolHash = 0
     this.cachedAtomPointCloud = false
   }
 
   private updateAtomsInPlace(frame: RenderAtomFrame) {
+    const cx = this.center[0]
+    const cy = this.center[1]
+    const cz = this.center[2]
+    const positions = frame.positions
+    const fixedMask = frame.fixedMask
+    const showFixed = this.fixedMarkersVisible
+
     for (const group of this.cachedAtomGroups) {
-      const { symbol, indices, mesh, outlineMesh, outlineScale, fixedAttr } = group
+      const { indices, radii, mesh, outlineMesh, outlineScale, fixedAttr } = group
       const fixedFlags = fixedAttr.array as Float32Array
+      const meshMatrices = mesh.instanceMatrix.array as Float32Array
+      const outlineMatrices = outlineMesh ? (outlineMesh.instanceMatrix.array as Float32Array) : null
       for (let instanceIndex = 0; instanceIndex < indices.length; instanceIndex += 1) {
         const atomIndex = indices[instanceIndex]
-        const modeCode = this.modeCodeForAtom(atomIndex)
-        const radius = atomWorldRadiusForMode(symbol, modeCode, this.style)
-        fixedFlags[instanceIndex] = this.fixedMarkersVisible && frame.fixedMask?.[atomIndex] === 1 ? 1 : 0
+        const radius = radii[instanceIndex]
+        fixedFlags[instanceIndex] = showFixed && fixedMask?.[atomIndex] === 1 ? 1 : 0
         const offset = atomIndex * 3
-        this.position.set(
-          (frame.positions[offset] ?? 0) - this.center[0],
-          (frame.positions[offset + 1] ?? 0) - this.center[1],
-          (frame.positions[offset + 2] ?? 0) - this.center[2]
-        )
-        this.scale.setScalar(radius)
-        this.matrix.compose(this.position, this.quaternion.identity(), this.scale)
-        mesh.setMatrixAt(instanceIndex, this.matrix)
-        if (outlineMesh) {
-          this.scale.setScalar(radius * outlineScale)
-          this.matrix.compose(this.position, this.quaternion, this.scale)
-          outlineMesh.setMatrixAt(instanceIndex, this.matrix)
+        const x = (positions[offset] ?? 0) - cx
+        const y = (positions[offset + 1] ?? 0) - cy
+        const z = (positions[offset + 2] ?? 0) - cz
+        writeScaleTranslationMatrix(meshMatrices, instanceIndex, x, y, z, radius)
+        if (outlineMatrices) {
+          writeScaleTranslationMatrix(outlineMatrices, instanceIndex, x, y, z, radius * outlineScale)
         }
       }
       if (outlineMesh) outlineMesh.instanceMatrix.needsUpdate = true
@@ -451,20 +467,16 @@ export class ThreeStructureRenderer {
     }
 
     if (this.cachedDimGroup) {
-      const { indices, mesh } = this.cachedDimGroup
+      const { indices, radii, mesh } = this.cachedDimGroup
+      const dimMatrices = mesh.instanceMatrix.array as Float32Array
       for (let instanceIndex = 0; instanceIndex < indices.length; instanceIndex += 1) {
         const atomIndex = indices[instanceIndex]
-        const symbol = frame.symbols[atomIndex] ?? elementFromNumber(frame.numbers[atomIndex]) ?? 'X'
-        const radius = atomWorldRadiusForMode(symbol, ATOM_MODE_DIM, this.style)
+        const radius = radii[instanceIndex]
         const offset = atomIndex * 3
-        this.position.set(
-          (frame.positions[offset] ?? 0) - this.center[0],
-          (frame.positions[offset + 1] ?? 0) - this.center[1],
-          (frame.positions[offset + 2] ?? 0) - this.center[2]
-        )
-        this.scale.setScalar(radius)
-        this.matrix.compose(this.position, this.quaternion.identity(), this.scale)
-        mesh.setMatrixAt(instanceIndex, this.matrix)
+        const x = (positions[offset] ?? 0) - cx
+        const y = (positions[offset + 1] ?? 0) - cy
+        const z = (positions[offset + 2] ?? 0) - cz
+        writeScaleTranslationMatrix(dimMatrices, instanceIndex, x, y, z, radius)
       }
       mesh.instanceMatrix.needsUpdate = true
     }
@@ -477,16 +489,29 @@ export class ThreeStructureRenderer {
       return
     }
 
+    const symbolHash = this.computeAtomSymbolHash(frame)
     const usePointCloud = this.shouldUseAtomPointCloud(frame.nAtoms)
     if (usePointCloud) {
+      if (
+        !this.atomLayoutDirty &&
+        this.cachedAtomPointCloud &&
+        this.cachedPointCloud &&
+        this.atomPointCloud &&
+        this.cachedAtomNAtoms === frame.nAtoms &&
+        this.cachedAtomSymbolHash === symbolHash
+      ) {
+        this.updateAtomPointCloudInPlace(frame)
+        return
+      }
       this.clearAtomMeshes()
+      this.cachedAtomNAtoms = frame.nAtoms
+      this.cachedAtomSymbolHash = symbolHash
       this.cachedAtomPointCloud = true
       this.atomLayoutDirty = false
       this.updateAtomPointCloud(frame)
       return
     }
 
-    const symbolHash = this.computeAtomSymbolHash(frame)
     if (
       !this.atomLayoutDirty &&
       !this.cachedAtomPointCloud &&
@@ -516,6 +541,13 @@ export class ThreeStructureRenderer {
       else groups.set(symbol, [index])
     }
 
+    const cx = this.center[0]
+    const cy = this.center[1]
+    const cz = this.center[2]
+    const positions = frame.positions
+    const fixedMask = frame.fixedMask
+    const showFixed = this.fixedMarkersVisible
+
     for (const [symbol, indices] of groups) {
       const color = elementColor(symbol)
       const geometry = atomGeometry.clone()
@@ -532,24 +564,22 @@ export class ThreeStructureRenderer {
         outlineMesh.instanceMatrix.setUsage(DynamicDrawUsage)
         outlineMesh.frustumCulled = false
       }
+      const radii = new Float32Array(indices.length)
+      const meshMatrices = mesh.instanceMatrix.array as Float32Array
+      const outlineMatrices = outlineMesh ? (outlineMesh.instanceMatrix.array as Float32Array) : null
       for (let instanceIndex = 0; instanceIndex < indices.length; instanceIndex += 1) {
         const atomIndex = indices[instanceIndex]
         const modeCode = this.modeCodeForAtom(atomIndex)
         const radius = atomWorldRadiusForMode(symbol, modeCode, this.style)
-        fixedFlags[instanceIndex] = this.fixedMarkersVisible && frame.fixedMask?.[atomIndex] === 1 ? 1 : 0
+        radii[instanceIndex] = radius
+        fixedFlags[instanceIndex] = showFixed && fixedMask?.[atomIndex] === 1 ? 1 : 0
         const offset = atomIndex * 3
-        this.position.set(
-          (frame.positions[offset] ?? 0) - this.center[0],
-          (frame.positions[offset + 1] ?? 0) - this.center[1],
-          (frame.positions[offset + 2] ?? 0) - this.center[2]
-        )
-        this.scale.setScalar(radius)
-        this.matrix.compose(this.position, this.quaternion.identity(), this.scale)
-        mesh.setMatrixAt(instanceIndex, this.matrix)
-        if (outlineMesh) {
-          this.scale.setScalar(radius * outlineScale)
-          this.matrix.compose(this.position, this.quaternion, this.scale)
-          outlineMesh.setMatrixAt(instanceIndex, this.matrix)
+        const x = (positions[offset] ?? 0) - cx
+        const y = (positions[offset + 1] ?? 0) - cy
+        const z = (positions[offset + 2] ?? 0) - cz
+        writeScaleTranslationMatrix(meshMatrices, instanceIndex, x, y, z, radius)
+        if (outlineMatrices) {
+          writeScaleTranslationMatrix(outlineMatrices, instanceIndex, x, y, z, radius * outlineScale)
         }
       }
       if (outlineMesh) {
@@ -561,7 +591,7 @@ export class ThreeStructureRenderer {
       fixedAttr.needsUpdate = true
       this.atomMeshes.push(mesh)
       this.atomMaterials.push(material)
-      this.cachedAtomGroups.push({ symbol, indices, mesh, outlineMesh, outlineScale, fixedAttr })
+      this.cachedAtomGroups.push({ symbol, indices, radii, mesh, outlineMesh, outlineScale, fixedAttr })
       this.model.add(mesh)
     }
 
@@ -572,26 +602,25 @@ export class ThreeStructureRenderer {
       dimMesh.renderOrder = 2
       const tempColor = new Color()
       const grayTarget = new Color(0xcbd5e1)
+      const radii = new Float32Array(dimIndices.length)
+      const dimMatrices = dimMesh.instanceMatrix.array as Float32Array
       for (let instanceIndex = 0; instanceIndex < dimIndices.length; instanceIndex += 1) {
         const atomIndex = dimIndices[instanceIndex]
         const symbol = frame.symbols[atomIndex] ?? elementFromNumber(frame.numbers[atomIndex]) ?? 'X'
         const radius = atomWorldRadiusForMode(symbol, ATOM_MODE_DIM, this.style)
+        radii[instanceIndex] = radius
         const offset = atomIndex * 3
-        this.position.set(
-          (frame.positions[offset] ?? 0) - this.center[0],
-          (frame.positions[offset + 1] ?? 0) - this.center[1],
-          (frame.positions[offset + 2] ?? 0) - this.center[2]
-        )
-        this.scale.setScalar(radius)
-        this.matrix.compose(this.position, this.quaternion.identity(), this.scale)
-        dimMesh.setMatrixAt(instanceIndex, this.matrix)
+        const x = (positions[offset] ?? 0) - cx
+        const y = (positions[offset + 1] ?? 0) - cy
+        const z = (positions[offset + 2] ?? 0) - cz
+        writeScaleTranslationMatrix(dimMatrices, instanceIndex, x, y, z, radius)
         tempColor.set(elementColor(symbol)).lerp(grayTarget, 0.52)
         dimMesh.setColorAt(instanceIndex, tempColor)
       }
       dimMesh.instanceMatrix.needsUpdate = true
       if (dimMesh.instanceColor) dimMesh.instanceColor.needsUpdate = true
       this.atomMeshes.push(dimMesh)
-      this.cachedDimGroup = { indices: dimIndices, mesh: dimMesh }
+      this.cachedDimGroup = { indices: dimIndices, radii, mesh: dimMesh }
       this.model.add(dimMesh)
     }
 
@@ -792,16 +821,40 @@ export class ThreeStructureRenderer {
   }
 
   private updateCell() {
+    if (!this.style.showCell || !this.frame?.cell || !hasCell(this.frame.cell)) {
+      this.disposeObject(this.cellLines)
+      this.cellLines = null
+      this.cachedCellAttr = null
+      this.cachedCellKey = null
+      return
+    }
+
+    const cell = this.frame.cell
+    const nx = normalizeCellCopyCount(this.frame.cellCopies?.x)
+    const ny = normalizeCellCopyCount(this.frame.cellCopies?.y)
+    const nz = normalizeCellCopyCount(this.frame.cellCopies?.z)
+    const key = `${cell[0]},${cell[1]},${cell[2]},${cell[3]},${cell[4]},${cell[5]},${cell[6]},${cell[7]},${cell[8]}|${this.center[0]},${this.center[1]},${this.center[2]}|${nx},${ny},${nz}`
+    if (this.cellLines && this.cachedCellKey === key) return
+
+    const vertices = cellLineVertices(cell, this.frame.cellCopies, this.center)
+    if (this.cellLines && this.cachedCellAttr && this.cachedCellAttr.array.length === vertices.length) {
+      const target = this.cachedCellAttr.array as Float32Array
+      for (let i = 0; i < vertices.length; i += 1) target[i] = vertices[i]
+      this.cachedCellAttr.needsUpdate = true
+      this.cachedCellKey = key
+      return
+    }
+
     this.disposeObject(this.cellLines)
     this.cellLines = null
-    if (!this.style.showCell || !this.frame?.cell || !hasCell(this.frame.cell)) return
-
-    const vertices = cellLineVertices(this.frame.cell, this.frame.cellCopies, this.center)
+    const posAttr = new Float32BufferAttribute(vertices, 3)
     const geometry = new BufferGeometry()
-    geometry.setAttribute('position', new Float32BufferAttribute(vertices, 3))
+    geometry.setAttribute('position', posAttr)
     const lines = new LineSegments(geometry, this.cellMaterial)
     lines.frustumCulled = false
     this.cellLines = lines
+    this.cachedCellAttr = posAttr
+    this.cachedCellKey = key
     this.model.add(lines)
   }
 
@@ -830,6 +883,31 @@ export class ThreeStructureRenderer {
 
   private shouldUseAtomPointCloud(atomCount: number) {
     return atomCount >= POINT_CLOUD_ATOM_THRESHOLD
+  }
+
+  private updateAtomPointCloudInPlace(frame: RenderAtomFrame) {
+    const cached = this.cachedPointCloud
+    if (!cached) return
+    const { visibleIndices, posAttr, fixedAttr } = cached
+    const outPositions = posAttr.array as Float32Array
+    const outFixed = fixedAttr.array as Float32Array
+    const inPositions = frame.positions
+    const fixedMask = frame.fixedMask
+    const showFixed = this.fixedMarkersVisible
+    const cx = this.center[0]
+    const cy = this.center[1]
+    const cz = this.center[2]
+    for (let i = 0; i < visibleIndices.length; i += 1) {
+      const index = visibleIndices[i]
+      const sourceOffset = index * 3
+      const targetOffset = i * 3
+      outPositions[targetOffset] = (inPositions[sourceOffset] ?? 0) - cx
+      outPositions[targetOffset + 1] = (inPositions[sourceOffset + 1] ?? 0) - cy
+      outPositions[targetOffset + 2] = (inPositions[sourceOffset + 2] ?? 0) - cz
+      outFixed[i] = showFixed && fixedMask?.[index] === 1 ? 1 : 0
+    }
+    posAttr.needsUpdate = true
+    fixedAttr.needsUpdate = true
   }
 
   private updateAtomPointCloud(frame: RenderAtomFrame) {
@@ -866,16 +944,21 @@ export class ThreeStructureRenderer {
       fixedFlags[i] = this.fixedMarkersVisible && frame.fixedMask?.[index] === 1 ? 1 : 0
     }
 
+    const posAttr = new Float32BufferAttribute(positions, 3)
+    posAttr.setUsage(DynamicDrawUsage)
+    const fixedAttr = new Float32BufferAttribute(fixedFlags, 1)
+    fixedAttr.setUsage(DynamicDrawUsage)
     const geometry = new BufferGeometry()
-    geometry.setAttribute('position', new Float32BufferAttribute(positions, 3))
+    geometry.setAttribute('position', posAttr)
     geometry.setAttribute('atomColor', new Float32BufferAttribute(colors, 3))
     geometry.setAttribute('atomRadius', new Float32BufferAttribute(radii, 1))
-    geometry.setAttribute('fixedFlag', new Float32BufferAttribute(fixedFlags, 1))
+    geometry.setAttribute('fixedFlag', fixedAttr)
     geometry.computeBoundingSphere()
 
     const points = new Points(geometry, this.atomPointMaterial)
     points.frustumCulled = false
     this.atomPointCloud = points
+    this.cachedPointCloud = { visibleIndices, posAttr, fixedAttr }
     this.model.add(points)
   }
 
@@ -1173,7 +1256,34 @@ function hasCell(cell: Float32Array) {
   return cell.length >= 9 && cell.some(value => Math.abs(value) > 1e-6)
 }
 
-const POINT_CLOUD_ATOM_THRESHOLD = 50001
+function writeScaleTranslationMatrix(
+  array: Float32Array,
+  instanceIndex: number,
+  x: number,
+  y: number,
+  z: number,
+  scale: number
+) {
+  const base = instanceIndex * 16
+  array[base] = scale
+  array[base + 1] = 0
+  array[base + 2] = 0
+  array[base + 3] = 0
+  array[base + 4] = 0
+  array[base + 5] = scale
+  array[base + 6] = 0
+  array[base + 7] = 0
+  array[base + 8] = 0
+  array[base + 9] = 0
+  array[base + 10] = scale
+  array[base + 11] = 0
+  array[base + 12] = x
+  array[base + 13] = y
+  array[base + 14] = z
+  array[base + 15] = 1
+}
+
+export const POINT_CLOUD_ATOM_THRESHOLD = 50001
 const SELECTION_POINT_CLOUD_THRESHOLD = 5000
 const CELL_DASH_LENGTH = 0.18
 const CELL_DASH_GAP = 0.12
