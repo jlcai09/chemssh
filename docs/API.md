@@ -732,25 +732,36 @@ Debug 诊断事件类型仅在后端以 `--debug` 启动，或配置 `server.deb
 
 ### `POST /api/structures/ase/dynamic-display`
 
-每帧动态显示规则批量求值接口，复用后端 `FragmentGraph` LRU 缓存，在单次请求中按规则列表顺序叠加求值并返回整帧逐原子显示模式编码（`0=stick, 1=sphere, 2=line, 3=dim, 4=hidden`），适用于溶剂/溶质原子交换、质子转移、溶剂化壳层进出与界面切片等复杂轨迹预览场景。
+单帧显示规则求值接口，内部按规则按需惰性构建并复用后端 `FragmentGraph` LRU 缓存（64 帧，基于 Minkowski 晶格约化 + Fincke-Pohst 精确最小镜像与空间网格 cell-list 实现 $O(N)$ 成键与壳层检索，支持 1D/2D 奇异平板晶胞与强倾斜三斜晶胞），在单次请求中按规则列表顺序在 `default_style` 之上叠加求值静态与动态显示规则，并返回整帧逐原子显示模式编码（`0=stick, 1=sphere, 2=line, 3=dim, 4=hidden`），适用于溶剂/溶质原子交换、质子转移、溶剂化壳层进出、界面切片以及静态原子样式与动态规则混合叠加的场景。
 
-支持 6 类动态规则（`DynamicDisplayRule.type`）：
-- `"formula"`：按当前帧连通片段的 Hill 化学式匹配（如 `["H2O"]`）。
-- `"shell"`：按距离指定元素或锚点原子的最小镜像半径壳层匹配，支持 `outside`（半径外）与 `expand_fragments`（扩展为完整片段）。
-- `"coordination"`：按当前帧配位数（`eq`/`ne`/`lt`/`le`/`gt`/`ge`）及可选元素过滤。
-- `"slice"`：按 X/Y/Z 笛卡尔或分数坐标区间匹配，支持 `outside` 与 `expand_fragments`。
-- `"minority"`：按化学式原子数占比 `<= max_fraction` 匹配非常规/反应物种，`invert=true` 时改为匹配主流背景溶剂。
-- `"element_fixed"`：按元素集合及/或固定约束（`fixed_only`）匹配。
+支持 7 类显示规则（`DynamicDisplayRule.type`）：
+- `"atoms"`（静态）：按固定原胞原子索引 `atom_indices` 匹配；`outside=true` 时改为匹配 `atom_indices` 以外的全部原子（如「仅显示选中」）。
+- `"formula"`（动态）：按当前帧连通片段的 Hill 化学式匹配（如 `["H2O"]`）。
+- `"shell"`（动态）：按距离指定元素或锚点原子的最小镜像半径壳层匹配，支持 `outside`（半径外）与 `expand_fragments`（扩展为完整片段）。
+- `"coordination"`（动态）：按当前帧配位数（`eq`/`ne`/`lt`/`le`/`gt`/`ge`）及可选元素过滤，支持 `expand_fragments`（扩展为完整片段）。
+- `"slice"`（动态）：按 X/Y/Z 笛卡尔或分数坐标区间匹配，支持 `outside` 与 `expand_fragments`。
+- `"minority"`（动态）：按化学式原子数占比 `<= max_fraction` 匹配非常规/反应物种，`invert=true` 时改为匹配主流背景溶剂。
+- `"element_fixed"`（动态）：按元素集合及/或固定约束（`fixed_only`）匹配。
+
+本地直算与后端协同：
+- 当已启用规则全部不需要成键拓扑（`atoms`、`element_fixed` 以及 `expand_fragments=false` 的 `slice`）时，前端通过 `frontend/src/viewer/displayRules.ts`（`canEvaluateDisplayRulesLocally` / `evaluateLocalDisplayRules`）在本地同步求值，零 HTTP 往返；其余情况按列表顺序提交后端求值，保持叠加优先级一致。
 
 响应体（`AseDynamicDisplayResponse`）包含 `frame_index`、`atom_modes: number[]`、`rule_match_counts: Record<string, number>` 与 `available_formulas: string[]`。
 
-前端封装：`frontend/src/api/structures.ts` 的 `evaluateStructureDynamicDisplay(source, payload, options?)`。
+前端封装：`frontend/src/api/structures.ts` 的 `evaluateStructureDynamicDisplay(source, payload, options?)`，本地求值与状态辅助位于 `frontend/src/viewer/displayRules.ts`。
+
+### `POST /api/structures/ase/dynamic-display-batch`
+
+多帧显示规则批量预取接口，接收与单帧接口相同的规则集和 `frame_indices: number[]`（后端自动去重并按首次出现顺序返回，去重后单次最多 64 帧），一次请求内复用文件句柄与 `FragmentGraph` LRU 缓存并支持请求取消，返回 `AseDynamicDisplayBatchResponse`（`{ frames: AseDynamicDisplayResponse[] }`）。
+
+前端封装：`frontend/src/api/structures.ts` 的 `evaluateStructureDynamicDisplayBatch(source, payload, options?)`。`MoleculeViewer.vue` 在启用需要后端拓扑计算的动态规则播放/拖动轨迹时，会按前瞻滑窗后台批量预取后续帧的 `atom_modes` 并缓存（上限 512 帧），命中缓存或本地直算时在 `setFrame(index, atomModes)` 单次提交中完成渲染，同时跳过隐藏/纯球形原子的成键估算并在 `ThreeStructureRenderer.ts` 中复用各元素 `InstancedMesh` 池。
 
 结构预览器交互约定：
 - 打开或切换结构时，有可用晶胞的首个显示帧默认启用「按原子包裹」。无有效晶胞时关闭包裹。切换有晶胞的轨迹帧时保留手动选择，显示变换不修改原始坐标。
 - 右键原地单击（位移 ≤ 4px）唤出上下文菜单，**不自动改变当前选区**；右键拖拽超过 4px 正常进入视角旋转。
 - 菜单文案全部通过 `frontend/src/i18n.ts` 跟随当前语言状态。
-- 逐原子显示模式（`stick` / `sphere` / `line` / `dim` / `hidden`）与选区均按原胞原子索引存储，在多帧切换与超胞调整时保留；当画面存在多种显示方式、弱化或隐藏原子时，左上角全局模式选项卡自动熄灭，再次点击任一选项卡将全部原子重置为该模式。
+- 静态与动态显示状态统一纳入左侧工具栏的「显示规则」面板（图标角标显示当前启用的规则总数）：右键「显示方式」与「仅显示选中」会作为静态规则（`type="atoms"`）加入规则栈，支持单独勾选启停、修改样式、上下排序、重选对应原子、删除及一键「清空全部」。
+- 左上角全局样式选项卡（球棍 / 球形 / 线框）统一控制默认底样式，切换时保留已启用的显示规则；右键「显示全部」会禁用当前所有已启用的 `hidden` 规则（非破坏性，保留其它样式规则并在面板中可重新开启）。
 
 ## 插件
 

@@ -2,7 +2,7 @@
   <div ref="rootEl" class="molecule-viewer" tabindex="-1" @keydown="handleViewerKeydown">
     <div class="viewer-toolbar">
       <div class="viewer-style-group">
-        <el-radio-group :model-value="selectedStyle" size="small" @change="handleGlobalStyleChange">
+        <el-radio-group :model-value="lastBaseStyle" size="small" @change="handleGlobalStyleChange">
           <el-radio-button label="stick">{{ t('viewer.styleStick') }}</el-radio-button>
           <el-radio-button label="sphere">{{ t('viewer.styleSphere') }}</el-radio-button>
           <el-radio-button label="line">{{ t('viewer.styleLine') }}</el-radio-button>
@@ -38,6 +38,7 @@
           :show-tooltip="false"
           size="small"
           @input="scheduleFrameChange(true)"
+          @change="scheduleFrameChange(false)"
         />
       </div>
 
@@ -193,13 +194,13 @@
           </div>
         </el-popover>
 
-        <el-popover trigger="click" placement="right-start" :width="210" :disabled="!structureHasCell" :teleported="false">
+        <el-popover trigger="click" placement="right-start" :width="210" :disabled="!structureHasPeriodicCell" :teleported="false">
           <template #reference>
             <el-button
               :aria-label="t('viewer.wrapAtoms')"
               :aria-pressed="wrapMode !== 'off'"
               :type="wrapMode !== 'off' ? 'success' : undefined"
-              :disabled="!structureHasCell"
+              :disabled="!structureHasPeriodicCell"
               :icon="Crop"
               circle
               size="small"
@@ -236,8 +237,11 @@
         :match-counts="dynamicRuleMatchCounts"
         :available-formulas="dynamicAvailableFormulas"
         :selected-atoms="selectedSourceAtoms"
+        :atom-symbols="currentFrameSymbols"
+        :atom-index-base="atomIndexBase"
         :has-cell="structureHasCell"
         @update:rules="handleDynamicRulesUpdate"
+        @select-atoms="handleSelectRuleAtoms"
         @close="dynamicPanelOpen = false"
       />
       <div v-if="asePreview" class="viewer-overlay" :class="{ 'is-collapsed': overlayCollapsed }">
@@ -371,6 +375,7 @@
       :y="contextMenu.y"
       :has-selection="selectedSourceAtoms.length > 0"
       :has-hidden="hasHiddenAtoms"
+      :active-rule-count="activeDynamicRuleCount"
       :is-trajectory="Boolean(asePreview?.is_trajectory)"
       :follow-selection="followSelection"
       @close="closeContextMenu"
@@ -406,7 +411,7 @@
 <script setup lang="ts">
 import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { CaretBottom, CaretTop, Close, Connection, Crop, Download, Filter, Grid, Refresh, View, WarningFilled } from '@element-plus/icons-vue'
-import { ASE_STRUCTURE_SOURCE, compactFrameFromStructureChunk, evaluateStructureDynamicDisplay, queryStructureFragments, readStructureFrame, readStructureFrameChunk, readStructureFrameJsonChunk, readStructureMetrics, streamStructureFramesBinary, type StructureStreamHandle } from '../api/structures'
+import { ASE_STRUCTURE_SOURCE, compactFrameFromStructureChunk, evaluateStructureDynamicDisplay, evaluateStructureDynamicDisplayBatch, queryStructureFragments, readStructureFrame, readStructureFrameChunk, readStructureFrameJsonChunk, readStructureMetrics, streamStructureFramesBinary, type StructureStreamHandle } from '../api/structures'
 import { downloadSelectionUrl, downloadUrl } from '../api/http'
 import { t } from '../i18n'
 import type { AseFrame, AseFrameChunk, AseMetricsPointSeries, AseMetricsResponse, AsePreviewResponse, DynamicDisplayRule, DynamicDisplayStyle, FragmentQueryMode } from '../types/structure'
@@ -417,6 +422,8 @@ import {
   MIN_SAMPLE_BYTES, PROBE_STALL_MS
 } from '../viewer/adaptiveStreamPolicy'
 import { estimateDenseTrajectoryBytes, isCompactAseFrame, materializeAseFrame, nextTrajectoryChunkIndex, trajectoryCacheBudget, trajectoryChunkRequest, type CachedTrajectoryFrame, type CompactAseFrame } from '../viewer/trajectoryCacheBudget'
+import { canEvaluateDisplayRulesLocally, disableHiddenDisplayRules, evaluateLocalDisplayRules, upsertStaticAtomRule, type LocalDisplayFrameInput } from '../viewer/displayRules'
+import { hasUsableCell, hasUsablePeriodicCell } from '../viewer/pbcCell'
 import { exportSelectedAtomsToXYZ, exportToXYZ, exportToXSD, downloadTrajectoryExport, TrajectoryExportTooLargeError, downloadTextFile, getBaseFilename } from '../utils/structureExport'
 import StructureContextMenu, { type StructureContextAction } from './StructureContextMenu.vue'
 import DynamicDisplayPanel from './DynamicDisplayPanel.vue'
@@ -548,6 +555,7 @@ const cachedFrameCount = ref(0)
 const cacheRevision = ref(0)
 const isOnDemandTrajectory = ref(false)
 const currentFrame = shallowRef<CachedTrajectoryFrame>(props.asePreview?.frame ?? emptyFrame())
+const currentFrameSymbols = computed<string[]>(() => currentFrame.value.symbols ?? props.asePreview?.frame.symbols ?? [])
 const globalMetrics = shallowRef<AseMetricsResponse | null>(null)
 const overlayCollapsed = ref(false)
 const structureWarningDismissed = ref(false)
@@ -577,6 +585,8 @@ let finishActiveStream: (() => void) | null = null
 let foregroundRequest: AbortController | null = null
 let backgroundRequest: AbortController | null = null
 let backgroundTargets: Array<{ start: number; count: number }> = []
+let backgroundActiveTarget: { start: number; count: number } | null = null
+let backgroundActivePromise: Promise<void> | null = null
 let backgroundPreview: AsePreviewResponse | null = null
 let backgroundGeneration = -1
 let metricsRequest: AbortController | null = null
@@ -584,8 +594,12 @@ let exportRequest: AbortController | null = null
 let fragmentRequest: AbortController | null = null
 let wrapRequest: AbortController | null = null
 let dynamicDisplayRequest: AbortController | null = null
+let dynamicDisplayPrefetchRequest: AbortController | null = null
 const moleculeWrapCache = new Map<string, number[][]>()
 const dynamicDisplayCache = new Map<string, { atomModes: Uint8Array; matchCounts: Record<string, number>; formulas: string[] }>()
+const dynamicDisplayCacheMaxEntries = 512
+const dynamicDisplayPrefetchBatchSize = 16
+const dynamicDisplayPrefetchLowWater = 6
 let generation = 0
 let disposed = false
 
@@ -625,6 +639,7 @@ const cacheStatus = computed(() => {
 const hasSupercell = computed(() => supercellX.value > 1 || supercellY.value > 1 || supercellZ.value > 1)
 
 const structureHasCell = computed(() => hasUsableCell(currentFrame.value.cell))
+const structureHasPeriodicCell = computed(() => hasUsablePeriodicCell(currentFrame.value.cell, currentFrame.value.pbc))
 const atomIndexBaseStatus = computed(() => t('viewer.atomIndexBaseStatus', { start: atomIndexBase.value }))
 const effectiveFrameNumberMode = computed<FrameNumberMode>(() => props.asePreview?.is_trajectory ? frameNumberMode.value : 'frame')
 const frameNumberModeLabel = computed(() => effectiveFrameNumberMode.value === 'frame' ? t('viewer.frame') : t('viewer.index'))
@@ -735,7 +750,14 @@ function handleGlobalStyleChange(value: string | number | boolean | undefined) {
   if (value !== 'stick' && value !== 'sphere' && value !== 'line') return
   selectedStyle.value = value
   lastBaseStyle.value = value
+  abortDynamicDisplayPrefetch()
   if (activeDynamicRuleCount.value > 0) {
+    chemsshViewer?.setStyle({
+      mode: value,
+      bondScale: bondScale.value,
+      backgroundColor: props.backgroundColor,
+      showCell: true
+    })
     void evaluateDynamicRulesForFrame(currentFrame.value.frame_index)
   } else {
     chemsshViewer?.setAllAtomsDisplayMode(value)
@@ -755,7 +777,13 @@ function closeContextMenu() {
 function handleContextDisplayMode(mode: AtomDisplayMode) {
   const atoms = chemsshViewer?.getSelectedSourceAtomIndices() ?? []
   if (!atoms.length) return
-  chemsshViewer?.setAtomDisplayMode(atoms, mode)
+  handleDynamicRulesUpdate(
+    upsertStaticAtomRule(dynamicRules.value, {
+      atomIndices: atoms,
+      style: mode,
+      outside: false
+    })
+  )
 }
 
 function handleContextMenuAction(action: StructureContextAction) {
@@ -805,12 +833,26 @@ function handleContextMenuAction(action: StructureContextAction) {
       break
     case 'show-only-selected': {
       const atoms = chemsshViewer.getSelectedSourceAtomIndices()
-      if (atoms.length) chemsshViewer.showOnlyAtoms(atoms)
+      if (atoms.length) {
+        handleDynamicRulesUpdate(
+          upsertStaticAtomRule(dynamicRules.value, {
+            atomIndices: atoms,
+            style: 'hidden',
+            outside: true
+          })
+        )
+      }
       break
     }
-    case 'show-all':
-      chemsshViewer.showAllAtoms()
+    case 'show-all': {
+      const { rules: nextRules, changed } = disableHiddenDisplayRules(dynamicRules.value)
+      if (changed) {
+        handleDynamicRulesUpdate(nextRules)
+      } else {
+        chemsshViewer.showAllAtoms()
+      }
       break
+    }
     case 'focus-selection':
       chemsshViewer.focusOnSelection()
       break
@@ -850,7 +892,7 @@ async function runFragmentQuery(
         bond_scale: bondScale.value,
         seed_atoms: seeds,
         mode,
-        use_pbc: structureHasCell.value,
+        use_pbc: structureHasPeriodicCell.value,
         radius: options.radius,
         expand_fragments: options.expandFragments ?? true
       },
@@ -913,7 +955,7 @@ async function createDynamicFormulaRuleFromSelection(style: DynamicDisplayStyle)
       bond_scale: bondScale.value,
       seed_atoms: seeds,
       mode: 'connected',
-      use_pbc: structureHasCell.value
+      use_pbc: structureHasPeriodicCell.value
     })
     if (!response.formulas.length) return
     const newRule: DynamicDisplayRule = {
@@ -931,11 +973,215 @@ async function createDynamicFormulaRuleFromSelection(style: DynamicDisplayStyle)
   }
 }
 
+function abortDynamicDisplayPrefetch() {
+  dynamicDisplayPrefetchRequest?.abort()
+  dynamicDisplayPrefetchRequest = null
+}
+
+function buildDynamicDisplaySignature(
+  preview: AsePreviewResponse,
+  enabledRules: readonly DynamicDisplayRule[],
+  rulesDigest?: string
+): string {
+  const digest = rulesDigest ?? JSON.stringify(enabledRules)
+  return `${preview.path}|${bondScale.value.toFixed(2)}|${lastBaseStyle.value}|${structureHasPeriodicCell.value ? 1 : 0}|${digest}`
+}
+
+function dynamicDisplayCacheKey(
+  preview: AsePreviewResponse,
+  frameIndex: number,
+  enabledRules: readonly DynamicDisplayRule[],
+  rulesDigest?: string
+): string {
+  return `${frameIndex}|${buildDynamicDisplaySignature(preview, enabledRules, rulesDigest)}`
+}
+
+function putDynamicDisplayCache(
+  key: string,
+  entry: { atomModes: Uint8Array; matchCounts: Record<string, number>; formulas: string[] }
+) {
+  if (dynamicDisplayCache.has(key)) {
+    dynamicDisplayCache.delete(key)
+  } else if (dynamicDisplayCache.size >= dynamicDisplayCacheMaxEntries) {
+    const firstKey = dynamicDisplayCache.keys().next().value
+    if (firstKey !== undefined) dynamicDisplayCache.delete(firstKey)
+  }
+  dynamicDisplayCache.set(key, entry)
+}
+
+function buildLocalDisplayFrameInput(frame: CachedTrajectoryFrame): LocalDisplayFrameInput {
+  const fallbackSymbols = props.asePreview?.frame.symbols ?? null
+  if (isCompactAseFrame(frame)) {
+    return {
+      atomCount: frame.n_atoms,
+      positions: frame.positions,
+      symbols: frame.symbols ?? fallbackSymbols,
+      cell: frame.cell,
+      fixedMask: frame.fixed_mask ?? null
+    }
+  }
+  return {
+    atomCount: frame.positions.length,
+    positions: frame.positions,
+    symbols: frame.symbols ?? fallbackSymbols,
+    cell: frame.cell,
+    fixedIndices: frame.fixed_indices
+  }
+}
+
+function resolveImmediateDynamicDisplay(
+  frameIndex: number,
+  frame?: CachedTrajectoryFrame | null
+): {
+  atomModes: Uint8Array
+  matchCounts: Record<string, number>
+  formulas: string[]
+  source: 'local' | 'cache'
+} | null {
+  const preview = props.asePreview
+  if (!preview) return null
+  const enabledRules = dynamicRules.value.filter(r => r.enabled)
+  if (!enabledRules.length) return null
+
+  if (canEvaluateDisplayRulesLocally(enabledRules)) {
+    const target = frame ?? (currentFrame.value.frame_index === frameIndex
+      ? currentFrame.value
+      : (frameCache.get(frameIndex) ?? frameFromStore(frameIndex)))
+    if (!target) return null
+    const local = evaluateLocalDisplayRules(
+      buildLocalDisplayFrameInput(target),
+      lastBaseStyle.value,
+      enabledRules
+    )
+    if (!local) return null
+    return {
+      atomModes: local.atomModes,
+      matchCounts: local.matchCounts,
+      formulas: [],
+      source: 'local'
+    }
+  }
+
+  const key = dynamicDisplayCacheKey(preview, frameIndex, enabledRules)
+  const cached = dynamicDisplayCache.get(key)
+  if (!cached) return null
+  return {
+    atomModes: cached.atomModes,
+    matchCounts: cached.matchCounts,
+    formulas: cached.formulas,
+    source: 'cache'
+  }
+}
+
+function maybePrefetchDynamicDisplay(anchorFrameIndex: number) {
+  const preview = props.asePreview
+  if (disposed || !props.active || !preview?.is_trajectory || preview.n_frames <= 1) return
+  if (dynamicDisplayPrefetchRequest) return
+
+  const enabledRules = dynamicRules.value.filter(r => r.enabled)
+  if (!enabledRules.length || canEvaluateDisplayRulesLocally(enabledRules)) return
+
+  const rulesDigest = JSON.stringify(enabledRules)
+  const requestSig = buildDynamicDisplaySignature(preview, enabledRules, rulesDigest)
+  const total = preview.n_frames
+
+  let forwardMissingInLowWater = 0
+  let backwardMissingNear = 0
+  const missing: number[] = []
+  const seen = new Set<number>()
+
+  for (let offset = 1; offset <= dynamicDisplayPrefetchBatchSize && missing.length < dynamicDisplayPrefetchBatchSize; offset += 1) {
+    const idx = anchorFrameIndex + offset
+    if (idx >= total) break
+    const key = `${idx}|${requestSig}`
+    if (!dynamicDisplayCache.has(key)) {
+      seen.add(idx)
+      missing.push(idx)
+      if (offset <= dynamicDisplayPrefetchLowWater) forwardMissingInLowWater += 1
+    }
+  }
+
+  for (let offset = 1; offset <= 4 && missing.length < dynamicDisplayPrefetchBatchSize; offset += 1) {
+    const idx = anchorFrameIndex - offset
+    if (idx < 0) break
+    const key = `${idx}|${requestSig}`
+    if (!seen.has(idx) && !dynamicDisplayCache.has(key)) {
+      seen.add(idx)
+      missing.push(idx)
+      if (offset <= 2) backwardMissingNear += 1
+    }
+  }
+
+  if (!missing.length || (forwardMissingInLowWater === 0 && backwardMissingNear === 0)) return
+
+  const controller = new AbortController()
+  dynamicDisplayPrefetchRequest = controller
+  const requestGen = generation
+  const requestBondScale = bondScale.value
+  const requestUsePbc = structureHasPeriodicCell.value
+  const requestDefaultStyle = lastBaseStyle.value
+
+  void (async () => {
+    try {
+      const response = await evaluateStructureDynamicDisplayBatch(
+        preview.source,
+        {
+          path: preview.path,
+          format: preview.format,
+          force: preview.size_limit_overridden === true,
+          frame_indices: missing,
+          bond_scale: requestBondScale,
+          use_pbc: requestUsePbc,
+          default_style: requestDefaultStyle,
+          rules: enabledRules
+        },
+        { signal: controller.signal }
+      )
+      if (disposed || requestGen !== generation || controller.signal.aborted) return
+
+      for (const item of response.frames ?? []) {
+        const modesArr = new Uint8Array(item.atom_modes)
+        const key = `${item.frame_index}|${requestSig}`
+        putDynamicDisplayCache(key, {
+          atomModes: modesArr,
+          matchCounts: item.rule_match_counts,
+          formulas: item.available_formulas
+        })
+        if (currentFrame.value.frame_index === item.frame_index && props.asePreview) {
+          const liveEnabled = dynamicRules.value.filter(r => r.enabled)
+          if (liveEnabled.length && buildDynamicDisplaySignature(props.asePreview, liveEnabled) === requestSig) {
+            dynamicRuleMatchCounts.value = item.rule_match_counts
+            dynamicAvailableFormulas.value = item.available_formulas
+            chemsshViewer?.applyAtomModeCodes(modesArr)
+          }
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof Error && error.name === 'AbortError')) {
+        console.warn('Dynamic display batch prefetch failed.', error)
+      }
+    } finally {
+      if (dynamicDisplayPrefetchRequest === controller) {
+        dynamicDisplayPrefetchRequest = null
+      }
+    }
+  })()
+}
+
+function handleSelectRuleAtoms(atomIndices: number[]) {
+  if (!atomIndices.length) return
+  chemsshViewer?.setSelectedSourceAtoms(atomIndices)
+}
+
 function handleDynamicRulesUpdate(nextRules: DynamicDisplayRule[]) {
   dynamicRules.value = nextRules
+  abortDynamicDisplayPrefetch()
   const hasEnabled = nextRules.some(r => r.enabled)
   if (!hasEnabled) {
+    dynamicDisplayRequest?.abort()
+    dynamicDisplayRequest = null
     dynamicRuleMatchCounts.value = {}
+    dynamicAvailableFormulas.value = []
     chemsshViewer?.setAllAtomsDisplayMode(lastBaseStyle.value)
     return
   }
@@ -948,16 +1194,23 @@ async function evaluateDynamicRulesForFrame(frameIndex: number) {
   const enabledRules = dynamicRules.value.filter(r => r.enabled)
   if (!enabledRules.length) return
 
-  const cacheKey = `${preview.path}|${frameIndex}|${bondScale.value.toFixed(2)}|${lastBaseStyle.value}|${structureHasCell.value ? 1 : 0}|${JSON.stringify(enabledRules)}`
-  const cached = dynamicDisplayCache.get(cacheKey)
-  if (cached) {
-    dynamicRuleMatchCounts.value = cached.matchCounts
-    dynamicAvailableFormulas.value = cached.formulas
+  const immediate = resolveImmediateDynamicDisplay(frameIndex)
+  if (immediate) {
+    dynamicDisplayRequest?.abort()
+    dynamicDisplayRequest = null
     if (currentFrame.value.frame_index === frameIndex) {
-      chemsshViewer.applyAtomModeCodes(cached.atomModes)
+      dynamicRuleMatchCounts.value = immediate.matchCounts
+      dynamicAvailableFormulas.value = immediate.formulas
+      chemsshViewer.applyAtomModeCodes(immediate.atomModes)
+    }
+    if (immediate.source === 'cache') {
+      maybePrefetchDynamicDisplay(frameIndex)
     }
     return
   }
+
+  const rulesDigest = JSON.stringify(enabledRules)
+  const cacheKey = dynamicDisplayCacheKey(preview, frameIndex, enabledRules, rulesDigest)
 
   dynamicDisplayRequest?.abort()
   const controller = new AbortController()
@@ -973,7 +1226,7 @@ async function evaluateDynamicRulesForFrame(frameIndex: number) {
         force: preview.size_limit_overridden === true,
         frame_index: frameIndex,
         bond_scale: bondScale.value,
-        use_pbc: structureHasCell.value,
+        use_pbc: structureHasPeriodicCell.value,
         default_style: lastBaseStyle.value,
         rules: enabledRules
       },
@@ -981,11 +1234,7 @@ async function evaluateDynamicRulesForFrame(frameIndex: number) {
     )
     if (disposed || requestGen !== generation || controller.signal.aborted) return
     const modesArr = new Uint8Array(response.atom_modes)
-    if (dynamicDisplayCache.size >= 128) {
-      const firstKey = dynamicDisplayCache.keys().next().value
-      if (firstKey !== undefined) dynamicDisplayCache.delete(firstKey)
-    }
-    dynamicDisplayCache.set(cacheKey, {
+    putDynamicDisplayCache(cacheKey, {
       atomModes: modesArr,
       matchCounts: response.rule_match_counts,
       formulas: response.available_formulas
@@ -995,6 +1244,7 @@ async function evaluateDynamicRulesForFrame(frameIndex: number) {
       dynamicAvailableFormulas.value = response.available_formulas
       chemsshViewer.applyAtomModeCodes(modesArr)
     }
+    maybePrefetchDynamicDisplay(frameIndex)
   } catch (error) {
     if (!(error instanceof Error && error.name === 'AbortError')) {
       console.warn('Dynamic display evaluation failed.', error)
@@ -1022,7 +1272,7 @@ function exportSelectedXYZ() {
 
 async function ensureWholeMoleculeWrapForFrame(frameIndex: number) {
   const preview = props.asePreview
-  if (!preview || !chemsshViewer || wrapMode.value !== 'molecule' || !structureHasCell.value) return
+  if (!preview || !chemsshViewer || wrapMode.value !== 'molecule' || !structureHasPeriodicCell.value) return
   const cacheKey = `${preview.path}|${frameIndex}|${bondScale.value.toFixed(2)}`
   const cached = moleculeWrapCache.get(cacheKey)
   if (cached) {
@@ -1304,8 +1554,10 @@ async function renderChemSSHStructure(keepView: boolean, version: number, readGe
         selectedSourceAtoms.value = atoms
       },
       onDisplayModeChange: (uniformMode, hidden) => {
-        selectedStyle.value = uniformMode ?? ''
-        if (uniformMode) lastBaseStyle.value = uniformMode
+        if (activeDynamicRuleCount.value === 0 && uniformMode) {
+          selectedStyle.value = uniformMode
+          lastBaseStyle.value = uniformMode
+        }
         hasHiddenAtoms.value = hidden
       },
       onAtomDoubleClick: atomIndex => {
@@ -1328,10 +1580,21 @@ async function renderChemSSHStructure(keepView: boolean, version: number, readGe
   })
   chemsshViewer.setDisplayOptions(viewerDisplayOptions())
 
+  const initialImmediate = activeDynamicRuleCount.value > 0
+    ? resolveImmediateDynamicDisplay(currentFrame.value.frame_index, currentFrame.value)
+    : null
+  if (initialImmediate) {
+    dynamicDisplayRequest?.abort()
+    dynamicDisplayRequest = null
+    dynamicRuleMatchCounts.value = initialImmediate.matchCounts
+    dynamicAvailableFormulas.value = initialImmediate.formulas
+  }
+
   if (trajectoryStore && props.asePreview.is_trajectory) {
     chemsshViewer.setTrajectory(trajectoryStore, {
       keepView,
-      initialFrameIndex: currentFrame.value.frame_index
+      initialFrameIndex: currentFrame.value.frame_index,
+      atomModes: initialImmediate?.atomModes
     })
     chemsshViewer.renderNow?.()
     hasRenderedCurrentPreview = true
@@ -1339,19 +1602,34 @@ async function renderChemSSHStructure(keepView: boolean, version: number, readGe
       void ensureWholeMoleculeWrapForFrame(currentFrame.value.frame_index)
     }
     if (activeDynamicRuleCount.value > 0) {
-      void evaluateDynamicRulesForFrame(currentFrame.value.frame_index)
+      if (initialImmediate) {
+        if (initialImmediate.source === 'cache') {
+          maybePrefetchDynamicDisplay(currentFrame.value.frame_index)
+        }
+      } else {
+        void evaluateDynamicRulesForFrame(currentFrame.value.frame_index)
+      }
     }
     return
   }
 
-  chemsshViewer.setStructure(frameToViewerFrame(currentFrame.value), { keepView })
+  chemsshViewer.setStructure(frameToViewerFrame(currentFrame.value), {
+    keepView,
+    atomModes: initialImmediate?.atomModes
+  })
   chemsshViewer.renderNow?.()
   hasRenderedCurrentPreview = true
   if (wrapMode.value === 'molecule') {
     void ensureWholeMoleculeWrapForFrame(currentFrame.value.frame_index)
   }
   if (activeDynamicRuleCount.value > 0) {
-    void evaluateDynamicRulesForFrame(currentFrame.value.frame_index)
+    if (initialImmediate) {
+      if (initialImmediate.source === 'cache') {
+        maybePrefetchDynamicDisplay(currentFrame.value.frame_index)
+      }
+    } else {
+      void evaluateDynamicRulesForFrame(currentFrame.value.frame_index)
+    }
   }
 }
 
@@ -1709,7 +1987,11 @@ function clampNumber(value: number, min: number, max: number) {
 
 function scheduleFrameChange(preferSingleFrame = false) {
   if (!props.asePreview) return
-  scheduledFrame = clampFrameIndex(Number(requestedFrameIndex.value))
+  const nextTarget = clampFrameIndex(Number(requestedFrameIndex.value))
+  if (frameRequestHandle && scheduledFrame === nextTarget && !scheduledPreferSingleFrame && preferSingleFrame) {
+    return
+  }
+  scheduledFrame = nextTarget
   scheduledPreferSingleFrame = preferSingleFrame
   if (frameRequestHandle) return
   frameRequestHandle = window.requestAnimationFrame(() => {
@@ -1732,7 +2014,7 @@ function resetSupercell() {
 }
 
 function initialWrapMode(): WrapMode {
-  return hasUsableCell(props.asePreview?.frame.cell) ? 'atom' : 'off'
+  return hasUsablePeriodicCell(props.asePreview?.frame.cell, props.asePreview?.frame.pbc) ? 'atom' : 'off'
 }
 
 function resetStructureSwitchState() {
@@ -1745,6 +2027,7 @@ function resetStructureSwitchState() {
   wrapRequest = null
   dynamicDisplayRequest?.abort()
   dynamicDisplayRequest = null
+  abortDynamicDisplayPrefetch()
   moleculeWrapCache.clear()
   dynamicDisplayCache.clear()
   dynamicPanelOpen.value = false
@@ -1789,36 +2072,6 @@ function clampMultiplier(value: number | undefined, max: number) {
   return Math.min(max, Math.max(1, Math.round(numeric)))
 }
 
-function hasUsableCell(cell: Float32Array | number[][] | undefined) {
-  if (!cell) return false
-  if (cell instanceof Float32Array) {
-    if (cell.length < 9) return false
-    const ax = cell[0] ?? 0
-    const ay = cell[1] ?? 0
-    const az = cell[2] ?? 0
-    const bx = cell[3] ?? 0
-    const by = cell[4] ?? 0
-    const bz = cell[5] ?? 0
-    const cx = cell[6] ?? 0
-    const cy = cell[7] ?? 0
-    const cz = cell[8] ?? 0
-    const det = ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)
-    return Math.abs(det) > 1e-10
-  }
-  if (cell.length < 3) return false
-  const ax = cell[0]?.[0] ?? 0
-  const ay = cell[0]?.[1] ?? 0
-  const az = cell[0]?.[2] ?? 0
-  const bx = cell[1]?.[0] ?? 0
-  const by = cell[1]?.[1] ?? 0
-  const bz = cell[1]?.[2] ?? 0
-  const cx = cell[2]?.[0] ?? 0
-  const cy = cell[2]?.[1] ?? 0
-  const cz = cell[2]?.[2] ?? 0
-  const det = ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)
-  return Math.abs(det) > 1e-10
-}
-
 function effectiveChunkSize(preview: AsePreviewResponse | null | undefined = props.asePreview) {
   const preferred = preview?.preferred_chunk_frames
   if (preferred && Number.isFinite(preferred) && preferred > 0) {
@@ -1845,6 +2098,40 @@ function scheduleWarmFramesAround(index: number, nextIndex = index + 1) {
   }, warmDebounceMs)
 }
 
+function isFrameCachedForWarm(index: number): boolean {
+  if (trajectoryStore) return isStoreFrameAvailable(trajectoryStore, index)
+  return index === currentFrame.value.frame_index || frameCache.has(index)
+}
+
+function canWarmTrajectory(preview: AsePreviewResponse | null | undefined = props.asePreview): boolean {
+  if (disposed || !props.active || !preview?.is_trajectory) return false
+  if (!trajectoryStore) return true
+  // Sparse dense store (e.g. weak-link skeleton mode or a stream that stopped early with gaps):
+  // once no active background stream is populating it, warm neighbor chunks on demand.
+  return finishActiveStream === null && storeAvailableCount < trajectoryStore.nFrames
+}
+
+function hasAdjacentCachedFrame(index: number, nFrames: number): boolean {
+  return (index > 0 && isFrameCachedForWarm(index - 1))
+    || (index + 1 < nFrames && isFrameCachedForWarm(index + 1))
+}
+
+function warmAfterCacheHit(target: number, preferSingle: boolean, previousIndex: number) {
+  const preview = props.asePreview
+  if (!canWarmTrajectory(preview) || !preview) return
+  // Even during slider input (preferSingle=true), moving continuously through cached
+  // frames or stepping by 1 frame must warm ahead immediately instead of resetting a
+  // 140ms debounce timer until the playhead hits the cache boundary.
+  const shouldWarmImmediately = !preferSingle
+    || Math.abs(target - previousIndex) === 1
+    || hasAdjacentCachedFrame(target, preview.n_frames)
+  if (shouldWarmImmediately) {
+    warmFramesAround(target)
+  } else {
+    scheduleWarmFramesAround(target)
+  }
+}
+
 async function setFrame(index: number, options: { preferSingleFrame?: boolean } = {}) {
   const preview = props.asePreview
   if (!preview || !props.active || disposed) return
@@ -1852,21 +2139,22 @@ async function setFrame(index: number, options: { preferSingleFrame?: boolean } 
   foregroundRequest = null
   clearWarmDebounceTimer()
   const target = clampFrameIndex(index)
+  const previousIndex = currentFrame.value.frame_index
   requestedFrameIndex.value = target
   const requestVersion = ++frameLoadVersion
   const readGeneration = generation
   const isCurrent = () => !disposed && props.active && generation === readGeneration
     && props.asePreview === preview && requestVersion === frameLoadVersion && requestedFrameIndex.value === target
   const preferSingle = Boolean(options.preferSingleFrame)
-  if (target === currentFrame.value.frame_index) {
+  if (target === previousIndex) {
     clearFrameLoading(requestVersion)
-    if (preferSingle) scheduleWarmFramesAround(target)
-    else warmFramesAround(target)
+    warmAfterCacheHit(target, preferSingle, previousIndex)
     return
   }
 
   if (trajectoryStore && isStoreFrameAvailable(trajectoryStore, target)) {
     applyTrajectoryFrame(target, requestVersion)
+    if (isCurrent()) warmAfterCacheHit(target, preferSingle, previousIndex)
     return
   }
   const cachedFrame = frameCache.take(target)
@@ -1874,11 +2162,32 @@ async function setFrame(index: number, options: { preferSingleFrame?: boolean } 
     clearFrameLoading(requestVersion)
     applyCachedFrame(cachedFrame)
     await renderStructure(true)
-    if (isCurrent()) {
-      if (preferSingle) scheduleWarmFramesAround(target)
-      else warmFramesAround(target)
-    }
+    if (isCurrent()) warmAfterCacheHit(target, preferSingle, previousIndex)
     return
+  }
+
+  if (backgroundCoversFrame(preview, readGeneration, target, preferSingle)) {
+    const pendingBackground = backgroundActivePromise
+    showFrameLoading(requestVersion)
+    try {
+      await pendingBackground
+    } catch {
+      // Handled below if the frame is still unavailable.
+    }
+    if (!isCurrent()) return
+    if (trajectoryStore && isStoreFrameAvailable(trajectoryStore, target)) {
+      applyTrajectoryFrame(target, requestVersion)
+      if (isCurrent()) warmAfterCacheHit(target, preferSingle, previousIndex)
+      return
+    }
+    const prefetchedFrame = frameCache.take(target)
+    if (prefetchedFrame) {
+      clearFrameLoading(requestVersion)
+      applyCachedFrame(prefetchedFrame)
+      await renderStructure(true)
+      if (isCurrent()) warmAfterCacheHit(target, preferSingle, previousIndex)
+      return
+    }
   }
 
   cancelBackgroundRequest()
@@ -1946,12 +2255,26 @@ function applyTrajectoryFrame(index: number, requestVersion = frameLoadVersion) 
   currentFrame.value = frame
   requestedFrameIndex.value = index
   clearFrameLoading(requestVersion)
-  chemsshViewer?.setFrame(index)
+  if (activeDynamicRuleCount.value > 0) {
+    const immediate = resolveImmediateDynamicDisplay(index, frame)
+    if (immediate) {
+      dynamicDisplayRequest?.abort()
+      dynamicDisplayRequest = null
+      dynamicRuleMatchCounts.value = immediate.matchCounts
+      dynamicAvailableFormulas.value = immediate.formulas
+      chemsshViewer?.setFrame(index, immediate.atomModes)
+      if (immediate.source === 'cache') {
+        maybePrefetchDynamicDisplay(index)
+      }
+    } else {
+      chemsshViewer?.setFrame(index)
+      void evaluateDynamicRulesForFrame(index)
+    }
+  } else {
+    chemsshViewer?.setFrame(index)
+  }
   if (wrapMode.value === 'molecule') {
     void ensureWholeMoleculeWrapForFrame(index)
-  }
-  if (activeDynamicRuleCount.value > 0) {
-    void evaluateDynamicRulesForFrame(index)
   }
 }
 
@@ -2187,6 +2510,8 @@ function cancelBackgroundRequest() {
   backgroundRequest?.abort()
   backgroundRequest = null
   backgroundTargets = []
+  backgroundActiveTarget = null
+  backgroundActivePromise = null
   backgroundPreview = null
   backgroundGeneration = -1
 }
@@ -2199,6 +2524,19 @@ function backgroundCoversTargets(
   return targets.every(target =>
     backgroundTargets.some(active => active.start === target.start && active.count >= target.count)
   )
+}
+
+function backgroundCoversFrame(
+  preview: AsePreviewResponse,
+  expectedGeneration: number,
+  target: number,
+  preferSingle: boolean
+): boolean {
+  if (!backgroundRequest || !backgroundActiveTarget || !backgroundActivePromise) return false
+  if (backgroundPreview !== preview || backgroundGeneration !== expectedGeneration) return false
+  const { start, count } = backgroundActiveTarget
+  if (target < start || target >= start + count) return false
+  return !preferSingle || target - start < Math.min(16, count)
 }
 
 function assertReadActive(context: FrameReadContext) {
@@ -2313,7 +2651,7 @@ function computeWarmTargets(index: number, nFrames: number, nextIndex: number): 
   // Forward runway check: count contiguous cached frames immediately after `index`.
   let forwardCursor = Math.max(index + 1, nextIndex)
   const forwardHorizon = Math.min(nFrames, index + stepSize + 1)
-  while (forwardCursor < forwardHorizon && frameCache.has(forwardCursor)) {
+  while (forwardCursor < forwardHorizon && isFrameCachedForWarm(forwardCursor)) {
     forwardCursor += 1
   }
   const forwardRunway = forwardCursor - (index + 1)
@@ -2325,7 +2663,7 @@ function computeWarmTargets(index: number, nFrames: number, nextIndex: number): 
   // Backward runway check: count contiguous cached frames immediately before `index`.
   let backwardCursor = index - 1
   const backwardHorizon = Math.max(0, index - stepSize)
-  while (backwardCursor >= backwardHorizon && frameCache.has(backwardCursor)) {
+  while (backwardCursor >= backwardHorizon && isFrameCachedForWarm(backwardCursor)) {
     backwardCursor -= 1
   }
   const backwardRunway = (index - 1) - backwardCursor
@@ -2340,7 +2678,7 @@ function computeWarmTargets(index: number, nFrames: number, nextIndex: number): 
 
 function warmFramesAround(index: number, nextIndex = index + 1) {
   const preview = props.asePreview
-  if (disposed || !props.active || !preview?.is_trajectory || trajectoryStore) return
+  if (!canWarmTrajectory(preview) || !preview) return
   const targets = computeWarmTargets(index, preview.n_frames, nextIndex)
   if (targets.length === 0) return
   if (backgroundCoversTargets(preview, targets)) return
@@ -2356,9 +2694,21 @@ function warmFramesAround(index: number, nextIndex = index + 1) {
     try {
       for (const target of targets) {
         assertReadActive(context)
-        const result = await readFrameForDisplay(target.start, context, target.count)
-        assertReadActive(context)
-        if (result.frame) cacheFrame(result.frame)
+        const stepPromise = (async () => {
+          const result = await readFrameForDisplay(target.start, context, target.count)
+          assertReadActive(context)
+          if (!trajectoryStore && result.frame) cacheFrame(result.frame)
+        })()
+        backgroundActiveTarget = target
+        backgroundActivePromise = stepPromise
+        try {
+          await stepPromise
+        } finally {
+          if (backgroundActivePromise === stepPromise) {
+            backgroundActiveTarget = null
+            backgroundActivePromise = null
+          }
+        }
       }
     } catch {
       // Cancelled or transient background prefetch failure; foreground reads will retry on demand.
@@ -2366,6 +2716,8 @@ function warmFramesAround(index: number, nextIndex = index + 1) {
       if (backgroundRequest === controller) {
         backgroundRequest = null
         backgroundTargets = []
+        backgroundActiveTarget = null
+        backgroundActivePromise = null
         backgroundPreview = null
         backgroundGeneration = -1
       }
@@ -2513,7 +2865,20 @@ function writeChunkToStore(chunk: AseFrameChunk) {
     if (!currentWasAvailable && isStoreFrameAvailable(store, currentIndex)) {
       const frame = frameFromStore(currentIndex)
       if (frame) currentFrame.value = frame
-      chemsshViewer?.setFrame(currentIndex)
+      if (activeDynamicRuleCount.value > 0) {
+        const immediate = resolveImmediateDynamicDisplay(currentIndex, frame)
+        if (immediate) {
+          dynamicRuleMatchCounts.value = immediate.matchCounts
+          dynamicAvailableFormulas.value = immediate.formulas
+          chemsshViewer?.setFrame(currentIndex, immediate.atomModes)
+          if (immediate.source === 'cache') maybePrefetchDynamicDisplay(currentIndex)
+        } else {
+          chemsshViewer?.setFrame(currentIndex)
+          void evaluateDynamicRulesForFrame(currentIndex)
+        }
+      } else {
+        chemsshViewer?.setFrame(currentIndex)
+      }
     }
     return
   }
@@ -2567,7 +2932,22 @@ function writeChunkToStore(chunk: AseFrameChunk) {
   if (currentIndex >= start && currentIndex < start + count) {
     const frame = frameFromStore(currentIndex)
     if (frame) currentFrame.value = frame
-    if (!currentWasAvailable) chemsshViewer?.setFrame(currentIndex)
+    if (!currentWasAvailable) {
+      if (activeDynamicRuleCount.value > 0) {
+        const immediate = resolveImmediateDynamicDisplay(currentIndex, frame)
+        if (immediate) {
+          dynamicRuleMatchCounts.value = immediate.matchCounts
+          dynamicAvailableFormulas.value = immediate.formulas
+          chemsshViewer?.setFrame(currentIndex, immediate.atomModes)
+          if (immediate.source === 'cache') maybePrefetchDynamicDisplay(currentIndex)
+        } else {
+          chemsshViewer?.setFrame(currentIndex)
+          void evaluateDynamicRulesForFrame(currentIndex)
+        }
+      } else {
+        chemsshViewer?.setFrame(currentIndex)
+      }
+    }
   }
 }
 
@@ -2784,6 +3164,7 @@ onBeforeUnmount(() => {
   wrapRequest = null
   dynamicDisplayRequest?.abort()
   dynamicDisplayRequest = null
+  abortDynamicDisplayPrefetch()
   moleculeWrapCache.clear()
   dynamicDisplayCache.clear()
   disposed = true
@@ -2824,6 +3205,7 @@ watch(
   async active => {
     if (!active) {
       pauseTrajectoryPreload()
+      abortDynamicDisplayPrefetch()
       return
     }
     await nextTick()
@@ -2836,16 +3218,18 @@ watch(
 )
 
 watch(
-  [bondScale, showAtomIndex, showAtomTag, atomIndexBase, supercellX, supercellY, supercellZ, wrapMode, () => props.backgroundColor, structureHasCell],
+  [bondScale, showAtomIndex, showAtomTag, atomIndexBase, supercellX, supercellY, supercellZ, wrapMode, () => props.backgroundColor, structureHasCell, structureHasPeriodicCell],
   () => {
     if (!props.asePreview) return
 
     // Keep cell-only controls constrained without blocking atom labels or bond styling.
     if (!structureHasCell.value) {
       if (supercellX.value !== 1 || supercellY.value !== 1 || supercellZ.value !== 1) resetSupercell()
-      if (wrapMode.value !== 'off') wrapMode.value = 'off'
     } else {
       clampSupercell()
+    }
+    if (!structureHasPeriodicCell.value && wrapMode.value !== 'off') {
+      wrapMode.value = 'off'
     }
 
     if (!chemsshViewer || !hasRenderedCurrentPreview) return
@@ -2862,10 +3246,11 @@ watch(
       atomIndexBase: atomIndexBase.value
     })
     chemsshViewer.setDisplayOptions(viewerDisplayOptions())
-    if (wrapMode.value === 'molecule' && structureHasCell.value) {
+    if (wrapMode.value === 'molecule' && structureHasPeriodicCell.value) {
       void ensureWholeMoleculeWrapForFrame(currentFrame.value.frame_index)
     }
     if (activeDynamicRuleCount.value > 0) {
+      abortDynamicDisplayPrefetch()
       void evaluateDynamicRulesForFrame(currentFrame.value.frame_index)
     }
   }

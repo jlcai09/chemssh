@@ -1499,3 +1499,266 @@ async fn frames_bin_brotli_applies_only_to_qdelta16_and_honors_vary_and_q_zero()
     assert!(hdrs_q0_lc.contains("vary: accept-encoding"), "got:\n{hdrs_q0}");
     assert!(body_q0.starts_with(b"CWB1"));
 }
+
+#[tokio::test]
+async fn dynamic_display_supports_static_atoms_rules_in_stack_order() {
+    let srv = spawn_server("tok-display-rules").await;
+    // 5 atoms: H2O (atoms 0, 1, 2) + Pt2 dimer (atoms 3, 4) far apart.
+    let xyz = concat!(
+        "5\n",
+        "Lattice=\"20 0 0 0 20 0 0 0 20\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n",
+        "O 0.0000 0.0000 0.0000\n",
+        "H 0.7570 0.5860 0.0000\n",
+        "H -0.7570 0.5860 0.0000\n",
+        "Pt 10.0000 10.0000 10.0000\n",
+        "Pt 12.6000 10.0000 10.0000\n",
+    );
+    fs::write(srv.root.path().join("water_pt.extxyz"), xyz).unwrap();
+
+    let payload = serde_json::to_vec(&json!({
+        "path": "water_pt.extxyz",
+        "frame_index": 0,
+        "default_style": "stick",
+        "rules": [
+            {
+                "id": "r_water",
+                "enabled": true,
+                "type": "formula",
+                "formulas": ["H2O"],
+                "style": "hidden"
+            },
+            {
+                "id": "r_pin_o",
+                "enabled": true,
+                "type": "atoms",
+                "atom_indices": [0, 99],
+                "outside": false,
+                "style": "sphere"
+            },
+            {
+                "id": "r_outside",
+                "enabled": true,
+                "type": "atoms",
+                "atom_indices": [0, 3],
+                "outside": true,
+                "style": "dim"
+            },
+            {
+                "id": "r_disabled",
+                "enabled": false,
+                "type": "atoms",
+                "atom_indices": [0, 1, 2, 3, 4],
+                "outside": false,
+                "style": "line"
+            }
+        ]
+    }))
+    .unwrap();
+
+    let auth = format!("Bearer {}", srv.token);
+    let (status, _hdrs, body) = raw_http(
+        srv.addr,
+        "POST",
+        "/api/structures/ase/dynamic-display",
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        &payload,
+    )
+    .await;
+    assert_eq!(status, 200, "body: {}", String::from_utf8_lossy(&body));
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    // Atom 0: H2O(4) -> pin_o(1) -> kept by outside => 1 (sphere)
+    // Atom 1,2: H2O(4) -> outside(3) => 3 (dim)
+    // Atom 3: default(0) -> kept by outside => 0 (stick)
+    // Atom 4: default(0) -> outside(3) => 3 (dim)
+    assert_eq!(parsed["atom_modes"], json!([1, 3, 3, 0, 3]));
+    assert_eq!(parsed["rule_match_counts"]["r_water"], json!(3));
+    assert_eq!(parsed["rule_match_counts"]["r_pin_o"], json!(1));
+    assert_eq!(parsed["rule_match_counts"]["r_outside"], json!(3));
+    assert!(parsed["rule_match_counts"].get("r_disabled").is_none());
+}
+
+#[tokio::test]
+async fn dynamic_display_batch_and_slice_coordination_options() {
+    let srv = spawn_server("tok-display-batch").await;
+    // Two frames: frame 0 has H2O at z=1 + Pt2 at z=10; frame 1 moves H2O to z=12 and dissociates one H.
+    let xyz = concat!(
+        "5\n",
+        "Lattice=\"20 0 0 0 20 0 0 0 20\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n",
+        "O 1.0000 1.0000 1.0000\n",
+        "H 1.7570 1.5860 1.0000\n",
+        "H 0.8500 1.0000 1.8500\n",
+        "Pt 10.0000 10.0000 10.0000\n",
+        "Pt 12.6000 10.0000 10.0000\n",
+        "5\n",
+        "Lattice=\"20 0 0 0 20 0 0 0 20\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n",
+        "O 1.0000 1.0000 12.0000\n",
+        "H 1.7570 1.5860 12.0000\n",
+        "H 5.0000 5.0000 12.0000\n",
+        "Pt 10.0000 10.0000 10.0000\n",
+        "Pt 12.6000 10.0000 10.0000\n",
+    );
+    fs::write(srv.root.path().join("batch_traj.extxyz"), xyz).unwrap();
+
+    // 1) Batch request over [0, 1] with slice (z in [0, 1.5], expand_fragments=true, outside=false)
+    // Frame 0: O(z=1.0) & H1(z=1.0) inside slice, H2(z=2.1) bonded to O -> expanded to all 3 H2O atoms!
+    // Frame 1: no atoms inside z <= 1.5 -> 0 matched.
+    let payload = serde_json::to_vec(&json!({
+        "path": "batch_traj.extxyz",
+        "frame_indices": [0, 1],
+        "default_style": "stick",
+        "rules": [
+            {
+                "id": "r_slice_expand",
+                "enabled": true,
+                "type": "slice",
+                "axis": "z",
+                "min_val": 0.0,
+                "max_val": 1.5,
+                "fractional": false,
+                "outside": false,
+                "expand_fragments": true,
+                "style": "dim"
+            },
+            {
+                "id": "r_coord_oh",
+                "enabled": true,
+                "type": "coordination",
+                "elements": ["O"],
+                "operator": "eq",
+                "count": 1,
+                "expand_fragments": true,
+                "style": "sphere"
+            }
+        ]
+    }))
+    .unwrap();
+
+    let auth = format!("Bearer {}", srv.token);
+    let (status, _hdrs, body) = raw_http(
+        srv.addr,
+        "POST",
+        "/api/structures/ase/dynamic-display-batch",
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        &payload,
+    )
+    .await;
+    assert_eq!(status, 200, "body: {}", String::from_utf8_lossy(&body));
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    let frames = parsed["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+
+    // Frame 0: atoms 0,1,2 matched by slice+expand -> dim(3), Pt(3,4) -> stick(0).
+    assert_eq!(frames[0]["frame_index"], json!(0));
+    assert_eq!(frames[0]["atom_modes"], json!([3, 3, 3, 0, 0]));
+    assert_eq!(frames[0]["rule_match_counts"]["r_slice_expand"], json!(3));
+    assert_eq!(frames[0]["rule_match_counts"]["r_coord_oh"], json!(0));
+
+    // Frame 1: slice matches 0; O has CN=1 (bonded only to H1), expand_fragments=true matches {0, 1} -> sphere(1)!
+    assert_eq!(frames[1]["frame_index"], json!(1));
+    assert_eq!(frames[1]["atom_modes"], json!([1, 1, 0, 0, 0]));
+    assert_eq!(frames[1]["rule_match_counts"]["r_slice_expand"], json!(0));
+    assert_eq!(frames[1]["rule_match_counts"]["r_coord_oh"], json!(2));
+
+    // 2) Duplicate frame_indices should be deduplicated preserving first-seen order.
+    let dedup_payload = serde_json::to_vec(&json!({
+        "path": "batch_traj.extxyz",
+        "frame_indices": [1, 0, 1, 0],
+        "default_style": "stick",
+        "rules": [
+            {
+                "id": "r_atoms",
+                "enabled": true,
+                "type": "atoms",
+                "atom_indices": [0],
+                "style": "dim"
+            }
+        ]
+    }))
+    .unwrap();
+    let (status_d, _hdrs_d, body_d) = raw_http(
+        srv.addr,
+        "POST",
+        "/api/structures/ase/dynamic-display-batch",
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        &dedup_payload,
+    )
+    .await;
+    assert_eq!(status_d, 200, "body: {}", String::from_utf8_lossy(&body_d));
+    let parsed_d: Value = serde_json::from_slice(&body_d).unwrap();
+    let frames_d = parsed_d["frames"].as_array().unwrap();
+    assert_eq!(frames_d.len(), 2);
+    assert_eq!(frames_d[0]["frame_index"], json!(1));
+    assert_eq!(frames_d[1]["frame_index"], json!(0));
+
+    // 3) Rank-2 skewed slab with zero Z vector: periodic bond & shell across in-plane boundary!
+    let slab_xyz = concat!(
+        "3\n",
+        "Lattice=\"10 0 0 9 1 0 0 0 0\" Properties=species:S:1:pos:R:3 pbc=\"T T F\"\n",
+        "O 0.0000 0.0000 5.0000\n",
+        "H 9.3100 0.4900 5.0000\n",
+        "H 0.0000 0.0000 15.0000\n",
+    );
+    fs::write(srv.root.path().join("slab_2d.extxyz"), slab_xyz).unwrap();
+    let slab_payload = serde_json::to_vec(&json!({
+        "path": "slab_2d.extxyz",
+        "frame_index": 0,
+        "use_pbc": true,
+        "default_style": "stick",
+        "rules": [
+            {
+                "id": "r_oh",
+                "enabled": true,
+                "type": "formula",
+                "formulas": ["HO"],
+                "style": "hidden"
+            }
+        ]
+    }))
+    .unwrap();
+    let (status_s, _hdrs_s, body_s) = raw_http(
+        srv.addr,
+        "POST",
+        "/api/structures/ase/dynamic-display",
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        &slab_payload,
+    )
+    .await;
+    assert_eq!(status_s, 200, "body: {}", String::from_utf8_lossy(&body_s));
+    let parsed_s: Value = serde_json::from_slice(&body_s).unwrap();
+    // Atom 0 (O) + Atom 1 (H across acute 2D periodic boundary) form HO -> hidden(4); Atom 2 (z=15) stays stick(0).
+    assert_eq!(parsed_s["atom_modes"], json!([4, 4, 0]));
+    assert_eq!(parsed_s["rule_match_counts"]["r_oh"], json!(2));
+
+    // 2) Reject empty frame_indices with 400
+    let empty_payload = serde_json::to_vec(&json!({
+        "path": "batch_traj.extxyz",
+        "frame_indices": [],
+        "default_style": "stick",
+        "rules": []
+    }))
+    .unwrap();
+    let (bad_status, _, bad_body) = raw_http(
+        srv.addr,
+        "POST",
+        "/api/structures/ase/dynamic-display-batch",
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        &empty_payload,
+    )
+    .await;
+    assert_eq!(bad_status, 400, "body: {}", String::from_utf8_lossy(&bad_body));
+}

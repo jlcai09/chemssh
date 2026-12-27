@@ -2423,10 +2423,18 @@ function upsertActivePreviewTab(path: string, item: FileItem | null, options: { 
       if (item) recordPreviewVersion(existing, item)
       else void resetPreviewVersion(existing)
     }
-  if (previewMode.value === 'text' || previewMode.value === 'image') existing.file = preview.value
+    if (previewMode.value === 'text' || previewMode.value === 'image') existing.file = preview.value
     else if (previewMode.value === 'frequencies' || previewMode.value === 'volume') existing.file = null
-    if (existing.imageUrl && existing.imageUrl !== previewImageUrl.value && previewCandidate.value?.path === path) URL.revokeObjectURL(existing.imageUrl)
-    existing.imageUrl = previewCandidate.value?.path === path ? previewImageUrl.value : existing.imageUrl
+    const shouldSyncImageUrl =
+      previewMode.value === 'image' ||
+      normalizeComparablePath(previewCandidate.value?.path ?? '') === comparablePath
+    if (shouldSyncImageUrl) {
+      const previousTabImageUrl = existing.imageUrl
+      existing.imageUrl = previewImageUrl.value
+      if (previousTabImageUrl && previousTabImageUrl !== existing.imageUrl) {
+        revokeUnusedImageUrl(previousTabImageUrl, existing.id)
+      }
+    }
     if (previewMode.value === 'structure') existing.aseStructure = asePreview.value
     existing.mode = previewMode.value
     existing.previewError = previewError.value
@@ -2455,11 +2463,16 @@ function upsertActivePreviewTab(path: string, item: FileItem | null, options: { 
     fileVersion: item ? { mtime: item.mtime, size: item.size } : null
   }
   const next = [...previewTabs.value, record]
+  let evictedImageUrl: string | null = null
   if (next.length > MAX_PREVIEW_TABS) {
     const evictIndex = next.findIndex(tab => !tab.dirty && tab.id !== path)
-    if (evictIndex >= 0) next.splice(evictIndex, 1)
+    if (evictIndex >= 0) {
+      const [evicted] = next.splice(evictIndex, 1)
+      evictedImageUrl = evicted?.imageUrl ?? null
+    }
   }
   previewTabs.value = next
+  revokeUnusedImageUrl(evictedImageUrl)
   activePreviewTabId.value = record.id
   if (!item && activePreviewTab.value) void resetPreviewVersion(activePreviewTab.value)
 }
@@ -2529,8 +2542,13 @@ async function closePreviewTabsByIds(tabIds: string[]) {
     ? previewTabs.value.findIndex(item => item.id === activePreviewTabId.value)
     : -1
   const next = previewTabs.value.filter(item => !targetSet.has(item.id))
+  const retainedImageUrls = new Set(next.map(tab => tab.imageUrl).filter((url): url is string => Boolean(url)))
+  const revokedImageUrls = new Set<string>()
   for (const tab of targets) {
-    if (targetSet.has(tab.id) && tab.imageUrl) URL.revokeObjectURL(tab.imageUrl)
+    if (targetSet.has(tab.id) && tab.imageUrl && !retainedImageUrls.has(tab.imageUrl) && !revokedImageUrls.has(tab.imageUrl)) {
+      revokedImageUrls.add(tab.imageUrl)
+      URL.revokeObjectURL(tab.imageUrl)
+    }
   }
   if ((activePreviewTabId.value && targetSet.has(activePreviewTabId.value)) ||
       targets.some(tab => targetSet.has(tab.id) && tab.path === pendingPreviewPath)) {
@@ -2544,7 +2562,10 @@ async function closePreviewTabsByIds(tabIds: string[]) {
     return
   }
   activePreviewTabId.value = null
-  revokePreviewImageUrl()
+  if (previewImageUrl.value && !revokedImageUrls.has(previewImageUrl.value)) {
+    URL.revokeObjectURL(previewImageUrl.value)
+  }
+  previewImageUrl.value = null
   preview.value = null
   asePreview.value = null
   previewCandidate.value = null
@@ -2565,11 +2586,16 @@ function duplicatePreviewTab(tabId: string) {
   }
   const next = [...previewTabs.value]
   next.splice(index + 1, 0, duplicated)
+  let evictedImageUrl: string | null = null
   if (next.length > MAX_PREVIEW_TABS) {
     const evictIndex = next.findIndex(tab => !tab.dirty && tab.id !== duplicated.id && tab.id !== source.id)
-    if (evictIndex >= 0) next.splice(evictIndex, 1)
+    if (evictIndex >= 0) {
+      const [evicted] = next.splice(evictIndex, 1)
+      evictedImageUrl = evicted?.imageUrl ?? null
+    }
   }
   previewTabs.value = next
+  revokeUnusedImageUrl(evictedImageUrl)
   selectPreviewTab(duplicated.id)
 }
 
@@ -2785,9 +2811,10 @@ async function readImagePreview(path: string) {
       return
     }
     if (imageUrl) {
-      revokePreviewImageUrl()
+      const previousUrl = previewImageUrl.value
       previewImageUrl.value = imageUrl
       upsertActivePreviewTab(path, null, { reloaded: true })
+      revokeUnusedImageUrl(previousUrl)
     }
   } catch (error) {
     if (isCurrent()) ElMessage.error(previewApiErrorMessage(error))
@@ -2908,10 +2935,18 @@ async function readImagePreviewWithLargeConfirmation(path: string, options: { au
   }
 }
 
+function revokeUnusedImageUrl(url: string | null | undefined, ignoreTabId?: string) {
+  if (!url) return
+  if (previewImageUrl.value === url) return
+  if (previewTabs.value.some(tab => tab.id !== ignoreTabId && tab.imageUrl === url)) return
+  URL.revokeObjectURL(url)
+}
+
 function revokePreviewImageUrl() {
-  if (!previewImageUrl.value) return
-  URL.revokeObjectURL(previewImageUrl.value)
+  const url = previewImageUrl.value
+  if (!url) return
   previewImageUrl.value = null
+  revokeUnusedImageUrl(url)
 }
 
 async function readStructurePreviewWithLargeConfirmation(
@@ -3592,10 +3627,13 @@ onBeforeUnmount(() => {
   mounted = false
   ++autoOpenRequestSerial
   cancelPreviewRequest()
+  const imageUrlsToRevoke = new Set<string>()
   for (const tab of previewTabs.value) {
-    if (tab.imageUrl) URL.revokeObjectURL(tab.imageUrl)
+    if (tab.imageUrl) imageUrlsToRevoke.add(tab.imageUrl)
   }
-  revokePreviewImageUrl()
+  if (previewImageUrl.value) imageUrlsToRevoke.add(previewImageUrl.value)
+  for (const url of imageUrlsToRevoke) URL.revokeObjectURL(url)
+  previewImageUrl.value = null
   cancelViewerWarmup?.()
   if (uploadConflictDialog.value.resolve) chooseUploadConflict('cancel')
   stopResize()

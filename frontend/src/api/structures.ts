@@ -1,6 +1,8 @@
 import { applyAuthQuery, authHeaders, fetchWithAuthRetry, request, requestBlob } from './http'
 import { API_BASE, ApiError } from './http'
 import type {
+  AseDynamicDisplayBatchRequest,
+  AseDynamicDisplayBatchResponse,
   AseDynamicDisplayRequest,
   AseDynamicDisplayResponse,
   AseFragmentRequest,
@@ -166,6 +168,19 @@ export function evaluateStructureDynamicDisplay(
   options: StructureRequestOptions = {}
 ) {
   return request<AseDynamicDisplayResponse>(`${sourceBase(source)}/dynamic-display`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: options.signal
+  })
+}
+
+export function evaluateStructureDynamicDisplayBatch(
+  source: StructureSource | null | undefined,
+  payload: AseDynamicDisplayBatchRequest,
+  options: StructureRequestOptions = {}
+) {
+  return request<AseDynamicDisplayBatchResponse>(`${sourceBase(source)}/dynamic-display-batch`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),

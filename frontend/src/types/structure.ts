@@ -138,6 +138,7 @@ export interface AseFragmentResponse {
 }
 
 export type DynamicRuleType =
+  | 'atoms'
   | 'formula'
   | 'shell'
   | 'coordination'
@@ -154,6 +155,7 @@ export interface DynamicDisplayRule {
   enabled: boolean
   type: DynamicRuleType
   style: DynamicDisplayStyle
+  atom_indices?: number[]
   formulas?: string[]
   anchor_type?: 'atoms' | 'elements'
   anchor_atoms?: number[]
@@ -189,4 +191,19 @@ export interface AseDynamicDisplayResponse {
   atom_modes: number[]
   rule_match_counts: Record<string, number>
   available_formulas: string[]
+}
+
+export interface AseDynamicDisplayBatchRequest {
+  path: string
+  format?: string | null
+  force?: boolean
+  frame_indices: number[]
+  bond_scale: number
+  use_pbc: boolean
+  default_style: DynamicDisplayStyle
+  rules: DynamicDisplayRule[]
+}
+
+export interface AseDynamicDisplayBatchResponse {
+  frames: AseDynamicDisplayResponse[]
 }

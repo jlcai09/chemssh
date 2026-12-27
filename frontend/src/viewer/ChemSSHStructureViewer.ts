@@ -13,6 +13,7 @@ import {
   styleModeToCode
 } from './ThreeStructureRenderer'
 import { NUMBER_SYMBOLS, elementFromNumber, elementColor, covalentRadius } from './elements'
+import { buildWrapBasis, wrapFraction } from './pbcCell'
 import type {
   AtomDisplayMode,
   FixedAtomOptions,
@@ -135,6 +136,7 @@ export class ChemSSHStructureViewer {
   private trajectory: TrajectoryStore | null = null
   private bonds: Bond[] = []
   private bondsDirty = false
+  private bondEligibilityMask: Uint8Array | null = null
   private width = 1
   private height = 1
   private dpr = 1
@@ -230,7 +232,8 @@ export class ChemSSHStructureViewer {
     this.volumeBounds = options.volumeBounds ?? null
     this.useSourceFrame(normalizeFrame(frame), {
       keepView: Boolean(options.keepView),
-      updateBounds: options.updateBounds ?? true
+      updateBounds: options.updateBounds ?? true,
+      atomModes: options.atomModes
     })
   }
 
@@ -251,17 +254,19 @@ export class ChemSSHStructureViewer {
     if (!frame) return
     this.useSourceFrame(normalizeFrame(frame), {
       keepView: Boolean(options.keepView),
-      updateBounds: true
+      updateBounds: true,
+      atomModes: options.atomModes
     })
   }
 
-  setFrame(index: number) {
+  setFrame(index: number, atomModes?: Uint8Array | null) {
     if (!this.trajectory) return
     const frame = frameFromTrajectoryStore(this.trajectory, index)
     if (!frame) return
     this.useSourceFrame(normalizeFrame(frame), {
       keepView: true,
-      updateBounds: false
+      updateBounds: false,
+      atomModes
     })
   }
 
@@ -689,25 +694,67 @@ export class ChemSSHStructureViewer {
     return output.toDataURL('image/png')
   }
 
-  private useSourceFrame(frame: InternalFrame, options: { keepView: boolean; updateBounds: boolean }) {
+  private useSourceFrame(
+    frame: InternalFrame,
+    options: { keepView: boolean; updateBounds: boolean; atomModes?: Uint8Array | null }
+  ) {
     this.sourceFrame = frame
     if (this.moleculeWrappedFrameIndex !== frame.frameIndex) {
       this.moleculeWrappedFrameIndex = null
       this.moleculeWrappedPositions = null
     }
-    this.syncAtomModesForFrame(frame.nAtoms)
+    const modesProvided = options.atomModes !== undefined
+    if (modesProvided) {
+      const incoming = options.atomModes
+      if (!incoming || incoming.length === 0) {
+        this.sourceAtomModes = null
+      } else {
+        const next = new Uint8Array(frame.nAtoms)
+        const defaultCode = styleModeToCode(this.style.mode)
+        next.fill(defaultCode)
+        const copyLen = Math.min(frame.nAtoms, incoming.length)
+        for (let i = 0; i < copyLen; i += 1) {
+          const code = incoming[i]
+          if (code >= ATOM_MODE_STICK && code <= ATOM_MODE_HIDDEN) {
+            next[i] = code
+          }
+        }
+        this.sourceAtomModes = next
+        const uniform = this.getUniformDisplayMode()
+        if (uniform) {
+          if (this.style.mode !== uniform) {
+            this.style = { ...this.style, mode: uniform }
+            this.renderer.setStyle(this.style)
+          }
+          this.sourceAtomModes = null
+        }
+      }
+    } else {
+      this.syncAtomModesForFrame(frame.nAtoms)
+    }
     this.frame = this.buildEffectiveDisplayFrame(frame)
     this.displayAtomModes = this.expandAtomModesForDisplay(frame.nAtoms, this.frame.nAtoms)
     this.updateBondsForCurrentFrame()
     if (options.updateBounds) this.updateBounds()
     if (!options.keepView) this.resetCamera()
     this.syncSelectionForFrame(options.keepView, false)
+    if (modesProvided && this.selectedAtomOrder.length) {
+      const filteredSelection = this.selectedAtomOrder.filter(idx => !this.isDisplayAtomHidden(idx))
+      if (filteredSelection.length !== this.selectedAtomOrder.length) {
+        this.selectedAtomOrder = filteredSelection
+        this.emitSelectionChange()
+      }
+    }
+    if (this.hoveredAtom !== null && this.isDisplayAtomHidden(this.hoveredAtom)) {
+      this.hoveredAtom = null
+    }
     if (this.followSelection && this.selectedAtomOrder.length && this.frame) {
       const bounds = this.selectionWorldBounds(this.frame, this.selectedAtomOrder)
       if (bounds) this.center = bounds.center
     }
     this.renderer.setStructure(this.frame, this.bonds, this.center, this.displayAtomModes, this.selectedAtomOrder)
     this.invalidateProjectedAtoms()
+    if (modesProvided) this.emitDisplayModeChange()
     this.requestRender()
   }
 
@@ -723,31 +770,87 @@ export class ChemSSHStructureViewer {
     this.requestRender()
   }
 
-  private shouldComputeBonds(frame: InternalFrame): boolean {
-    if (frame.nAtoms < 2 || frame.nAtoms >= POINT_CLOUD_ATOM_THRESHOLD) return false
-    if (!this.displayAtomModes && this.style.mode === 'sphere') return false
-    return true
+  private computeBondEligibility(frame: InternalFrame): { needsBonds: boolean; mask: Uint8Array | null } {
+    if (frame.nAtoms < 2 || frame.nAtoms >= POINT_CLOUD_ATOM_THRESHOLD) {
+      return { needsBonds: false, mask: null }
+    }
+    const modes = this.displayAtomModes
+    if (!modes) {
+      return { needsBonds: this.style.mode !== 'sphere', mask: null }
+    }
+    const n = frame.nAtoms
+    let hasHiddenOrSphere = false
+    let hasBondCapable = false
+    for (let i = 0; i < n; i += 1) {
+      const code = modes[i] ?? ATOM_MODE_STICK
+      if (code === ATOM_MODE_HIDDEN || code === ATOM_MODE_SPHERE) {
+        hasHiddenOrSphere = true
+      } else {
+        hasBondCapable = true
+      }
+    }
+    if (!hasBondCapable) {
+      return { needsBonds: false, mask: null }
+    }
+    if (!hasHiddenOrSphere) {
+      return { needsBonds: true, mask: null }
+    }
+    const mask = new Uint8Array(n)
+    for (let i = 0; i < n; i += 1) {
+      const code = modes[i] ?? ATOM_MODE_STICK
+      if (code === ATOM_MODE_HIDDEN) mask[i] = 0
+      else if (code === ATOM_MODE_SPHERE) mask[i] = 1
+      else mask[i] = 2
+    }
+    return { needsBonds: true, mask }
+  }
+
+  private bondEligibilityExpanded(nextMask: Uint8Array | null): boolean {
+    const prev = this.bondEligibilityMask
+    if (prev === null) return false
+    if (nextMask === null) return true
+    if (prev.length !== nextMask.length) return true
+    for (let i = 0; i < nextMask.length; i += 1) {
+      if (nextMask[i] > prev[i]) return true
+    }
+    return false
   }
 
   private updateBondsForCurrentFrame() {
     if (!this.frame) {
       this.bonds = []
       this.bondsDirty = false
+      this.bondEligibilityMask = null
       return
     }
-    if (!this.shouldComputeBonds(this.frame)) {
+    const { needsBonds, mask } = this.computeBondEligibility(this.frame)
+    if (!needsBonds) {
       this.bonds = []
       this.bondsDirty = true
+      this.bondEligibilityMask = null
       return
     }
-    this.bonds = estimateBonds(this.frame, this.style.bondScale)
+    this.bonds = estimateBonds(this.frame, this.style.bondScale, mask)
     this.bondsDirty = false
+    this.bondEligibilityMask = mask
   }
 
   private ensureBondsUpToDate(): boolean {
-    if (!this.bondsDirty || !this.frame || !this.shouldComputeBonds(this.frame)) return false
-    this.bonds = estimateBonds(this.frame, this.style.bondScale)
+    if (!this.frame) return false
+    const { needsBonds, mask } = this.computeBondEligibility(this.frame)
+    if (!needsBonds) {
+      if (this.bonds.length > 0 || !this.bondsDirty) {
+        this.bonds = []
+        this.bondsDirty = true
+        this.bondEligibilityMask = null
+        return true
+      }
+      return false
+    }
+    if (!this.bondsDirty && !this.bondEligibilityExpanded(mask)) return false
+    this.bonds = estimateBonds(this.frame, this.style.bondScale, mask)
     this.bondsDirty = false
+    this.bondEligibilityMask = mask
     return true
   }
 
@@ -2062,8 +2165,8 @@ function displayOptionsEqual(left: ReturnType<typeof normalizeDisplayOptions>, r
 
 function buildDisplayFrame(source: InternalFrame, options: ReturnType<typeof normalizeDisplayOptions>): InternalFrame {
   const cell = source.cell && hasCell(source.cell) ? source.cell : undefined
-  const inverse = cell ? invertCell(cell) : null
-  const wrap = options.wrapMode === 'atom' && Boolean(cell && inverse)
+  const wrapBasis = cell ? buildWrapBasis(cell, source.pbc) : null
+  const wrap = options.wrapMode === 'atom' && Boolean(wrapBasis)
   const { x: copiesX, y: copiesY, z: copiesZ } = displaySupercellCopies(source, options)
   const copyCount = copiesX * copiesY * copiesZ
   const cellCopies = cell ? { x: copiesX, y: copiesY, z: copiesZ } : undefined
@@ -2086,6 +2189,20 @@ function buildDisplayFrame(source: InternalFrame, options: ReturnType<typeof nor
   const c0 = cell?.[6] ?? 0
   const c1 = cell?.[7] ?? 0
   const c2 = cell?.[8] ?? 0
+  const wb = wrapBasis?.basis
+  const wa0 = wb?.[0] ?? 0
+  const wa1 = wb?.[1] ?? 0
+  const wa2 = wb?.[2] ?? 0
+  const wb0 = wb?.[3] ?? 0
+  const wb1 = wb?.[4] ?? 0
+  const wb2 = wb?.[5] ?? 0
+  const wc0 = wb?.[6] ?? 0
+  const wc1 = wb?.[7] ?? 0
+  const wc2 = wb?.[8] ?? 0
+  const inverse = wrapBasis?.inverse
+  const wrapX = wrapBasis?.wrapAxes[0] ?? false
+  const wrapY = wrapBasis?.wrapAxes[1] ?? false
+  const wrapZ = wrapBasis?.wrapAxes[2] ?? false
   const inv0 = inverse?.[0] ?? 0
   const inv1 = inverse?.[1] ?? 0
   const inv2 = inverse?.[2] ?? 0
@@ -2111,12 +2228,15 @@ function buildDisplayFrame(source: InternalFrame, options: ReturnType<typeof nor
           let y = srcPositions[sourceOffset + 1] ?? 0
           let z = srcPositions[sourceOffset + 2] ?? 0
           if (wrap) {
-            const fx = wrapFraction(x * inv0 + y * inv3 + z * inv6)
-            const fy = wrapFraction(x * inv1 + y * inv4 + z * inv7)
-            const fz = wrapFraction(x * inv2 + y * inv5 + z * inv8)
-            x = fx * a0 + fy * b0 + fz * c0
-            y = fx * a1 + fy * b1 + fz * c1
-            z = fx * a2 + fy * b2 + fz * c2
+            const rawFx = x * inv0 + y * inv3 + z * inv6
+            const rawFy = x * inv1 + y * inv4 + z * inv7
+            const rawFz = x * inv2 + y * inv5 + z * inv8
+            const fx = wrapX ? wrapFraction(rawFx) : rawFx
+            const fy = wrapY ? wrapFraction(rawFy) : rawFy
+            const fz = wrapZ ? wrapFraction(rawFz) : rawFz
+            x = fx * wa0 + fy * wb0 + fz * wc0
+            y = fx * wa1 + fy * wb1 + fz * wc1
+            z = fx * wa2 + fy * wb2 + fz * wc2
           }
           positions[outputOffset] = x + tx
           positions[outputOffset + 1] = y + ty
@@ -2185,38 +2305,6 @@ function normalizeCell(cell?: Float32Array | number[][]) {
     output[offset + 2] = values[2] ?? 0
   }
   return output
-}
-
-function invertCell(cell: Float32Array) {
-  const a = cell[0] ?? 0
-  const b = cell[1] ?? 0
-  const c = cell[2] ?? 0
-  const d = cell[3] ?? 0
-  const e = cell[4] ?? 0
-  const f = cell[5] ?? 0
-  const g = cell[6] ?? 0
-  const h = cell[7] ?? 0
-  const i = cell[8] ?? 0
-  const det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
-  if (Math.abs(det) < 1e-10) return null
-  const invDet = 1 / det
-  return new Float32Array([
-    (e * i - f * h) * invDet,
-    (c * h - b * i) * invDet,
-    (b * f - c * e) * invDet,
-    (f * g - d * i) * invDet,
-    (a * i - c * g) * invDet,
-    (c * d - a * f) * invDet,
-    (d * h - e * g) * invDet,
-    (b * g - a * h) * invDet,
-    (a * e - b * d) * invDet
-  ])
-}
-
-function wrapFraction(value: number) {
-  if (!Number.isFinite(value)) return 0
-  const wrapped = value - Math.floor(value)
-  return wrapped >= 1 ? 0 : wrapped
 }
 
 function normalizeTags(tags: Int32Array | number[] | undefined, nAtoms: number) {
@@ -2300,7 +2388,7 @@ function createInitialTransform() {
   ])
 }
 
-function estimateBonds(frame: InternalFrame, bondScale: number) {
+function estimateBonds(frame: InternalFrame, bondScale: number, eligibilityMask?: Uint8Array | null) {
   const bonds: Bond[] = []
   const nAtoms = frame.nAtoms
   if (nAtoms < 2 || nAtoms > 50000) return bonds
@@ -2308,16 +2396,20 @@ function estimateBonds(frame: InternalFrame, bondScale: number) {
   const positions = frame.positions
   const radii = new Float32Array(nAtoms)
   let maxRadius = 0
+  let activeCount = 0
   for (let i = 0; i < nAtoms; i += 1) {
+    if (eligibilityMask && eligibilityMask[i] === 0) continue
+    activeCount += 1
     const r = covalentRadius(frame.symbols[i])
     radii[i] = r
     if (r > maxRadius) maxRadius = r
   }
+  if (activeCount < 2) return bonds
 
   const cellSize = Math.max(2.4, maxRadius * 2 * bondScale + 0.2)
   const invCellSize = 1 / cellSize
   let tableSize = 64
-  while (tableSize < nAtoms * 2) tableSize <<= 1
+  while (tableSize < activeCount * 2) tableSize <<= 1
   const mask = tableSize - 1
 
   const head = new Int32Array(tableSize)
@@ -2328,6 +2420,7 @@ function estimateBonds(frame: InternalFrame, bondScale: number) {
   const cellZ = new Int32Array(nAtoms)
 
   for (let i = 0; i < nAtoms; i += 1) {
+    if (eligibilityMask && eligibilityMask[i] === 0) continue
     const off = i * 3
     const ix = Math.floor((positions[off] ?? 0) * invCellSize)
     const iy = Math.floor((positions[off + 1] ?? 0) * invCellSize)
@@ -2340,8 +2433,10 @@ function estimateBonds(frame: InternalFrame, bondScale: number) {
     head[slot] = i
   }
 
-  const maxBonds = nAtoms * 8
+  const maxBonds = activeCount * 8
   for (let i = 0; i < nAtoms && bonds.length < maxBonds; i += 1) {
+    const eligI = eligibilityMask ? eligibilityMask[i] : 2
+    if (eligI === 0) continue
     const ix = cellX[i]
     const iy = cellY[i]
     const iz = cellZ[i]
@@ -2363,16 +2458,18 @@ function estimateBonds(frame: InternalFrame, bondScale: number) {
           let other = head[slot]
           while (other !== -1) {
             if (other > i && cellX[other] === nx && cellY[other] === ny && cellZ[other] === nz) {
-              const offJ = other * 3
-              const ddx = xi - (positions[offJ] ?? 0)
-              const ddy = yi - (positions[offJ + 1] ?? 0)
-              const ddz = zi - (positions[offJ + 2] ?? 0)
-              const distSq = ddx * ddx + ddy * ddy + ddz * ddz
-              if (distSq >= 0.16) {
-                const cutoff = Math.max(0.45, (ri + radii[other]) * bondScale + 0.18)
-                if (distSq <= cutoff * cutoff) {
-                  bonds.push({ a: i, b: other })
-                  if (bonds.length >= maxBonds) break
+              if (!eligibilityMask || eligI !== 1 || eligibilityMask[other] !== 1) {
+                const offJ = other * 3
+                const ddx = xi - (positions[offJ] ?? 0)
+                const ddy = yi - (positions[offJ + 1] ?? 0)
+                const ddz = zi - (positions[offJ + 2] ?? 0)
+                const distSq = ddx * ddx + ddy * ddy + ddz * ddz
+                if (distSq >= 0.16) {
+                  const cutoff = Math.max(0.45, (ri + radii[other]) * bondScale + 0.18)
+                  if (distSq <= cutoff * cutoff) {
+                    bonds.push({ a: i, b: other })
+                    if (bonds.length >= maxBonds) break
+                  }
                 }
               }
             }

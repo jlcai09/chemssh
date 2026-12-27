@@ -10,6 +10,8 @@ import {
   MIN_SAMPLE_BYTES, PROBE_STALL_MS
 } from '../src/viewer/adaptiveStreamPolicy.ts'
 import * as cacheHelpers from '../src/viewer/trajectoryCacheBudget.ts'
+import * as pbcCellHelpers from '../src/viewer/pbcCell.ts'
+import * as displayRuleHelpers from '../src/viewer/displayRules.ts'
 
 const require = createRequire(import.meta.url)
 const ts = require('typescript')
@@ -107,6 +109,8 @@ function viewerHarness(
       if (name === 'vue') return vue
       if (name === '../api/structures') return { ...actualApi, ...api }
       if (name === '../viewer/trajectoryCacheBudget') return { ...cacheHelpers, trajectoryCacheBudget: budget }
+      if (name === '../viewer/pbcCell') return pbcCellHelpers
+      if (name === '../viewer/displayRules') return displayRuleHelpers
       if (name === '../viewer/adaptiveStreamPolicy') return { adaptiveStreamPolicy: { ...policy, computeSkeletonStride: adaptiveStreamPolicy.computeSkeletonStride }, estimateServerStreamChunkFrames, estimateTrajectoryRawBytes, MIN_SAMPLE_BYTES, PROBE_STALL_MS }
       if (name === '../i18n') return { t: (value: string) => value }
       return {}
@@ -144,6 +148,14 @@ test('atom wrap defaults to usable cells and resets only on structure switch', (
   props.asePreview.frame.cell = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
   viewer.resetStructureSwitchState()
   assert.equal(viewer.viewerDisplayOptions().wrapMode, 'off')
+  props.asePreview.frame.cell = [[10, 0, 0], [0, 10, 0], [0, 0, 10]]
+  props.asePreview.frame.pbc = [false, false, false]
+  viewer.resetStructureSwitchState()
+  assert.equal(viewer.viewerDisplayOptions().wrapMode, 'off')
+  props.asePreview.frame.cell = [[10, 0, 0], [9, 1, 0], [0, 0, 0]]
+  props.asePreview.frame.pbc = [true, true, false]
+  viewer.resetStructureSwitchState()
+  assert.equal(viewer.viewerDisplayOptions().wrapMode, 'atom')
 })
 
 test('fixed binary without dense reads the unaligned target as compact frame and prefetches bidirectionally', async () => {
@@ -1140,4 +1152,175 @@ test('switching structures reuses WebGL viewer without disposing and defers stre
   // Only unmount disposes the WebGL viewer.
   harness.unmount()
   assert.equal(disposeCalls, 1)
+})
+
+test('weak skeleton dense store prefetches next chunk before boundary during stepping and slider input', async () => {
+  const mock = binaryStreamMock()
+  const makeRangeChunk = (start: number, count: number): AseFrameChunk => {
+    const positions = new Float32Array(count * 3)
+    const cells = new Float32Array(count * 9)
+    const tags = new Int32Array(count)
+    const energy = new Float32Array(count)
+    const fmax = new Float32Array(count)
+    for (let i = 0; i < count; i += 1) {
+      positions[i * 3] = start + i
+      cells[i * 9] = 1
+      cells[i * 9 + 4] = 1
+      cells[i * 9 + 8] = 1
+      tags[i] = start + i
+      energy[i] = start + i
+      fmax[i] = (start + i) / 2
+    }
+    return {
+      header: {
+        version: 1, dtype: 'float32-le', int_dtype: 'int32-le', start, count,
+        n_frames_total: 1024, n_atoms: 1, topology_stable: true,
+        symbols: ['H'], numbers: [1], pbc: [true, true, true], arrays: {}
+      },
+      buffer: new ArrayBuffer(0), dataStart: 0, positions, cells, tags, energy, fmax
+    }
+  }
+  const initial = { ...preview(), n_frames: 1024 }
+  const pendingNext = deferred<AseFrameChunk>()
+  const requests: Array<{ start: number, count: number, signal: AbortSignal }> = []
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), {
+    ...mock,
+    readStructureFrameChunk: async (_source: unknown, _path: string, start: number, count: number, _format: unknown, _force: boolean, options: { signal: AbortSignal }) => {
+      requests.push({ start, count, signal: options.signal })
+      if (start === 129) return pendingNext.promise
+      return makeRangeChunk(start, count)
+    }
+  }, initial, {
+    preferredTier: () => 'weak',
+    recordSample: () => 'weak'
+  })
+  const pending = startBinaryTest(harness)
+  const skeleton = mock.streams[0]!
+  skeleton.onChunk(indexedChunk([0, 500, 1023], { compressed: true }))
+  skeleton.done()
+  await pending
+  assert.equal(harness.viewer.onDemand, true)
+  assert.ok(harness.viewer.store)
+  assert.deepEqual(requests, [])
+
+  // Step into frame 1: loads chunk [1..128] into the dense store.
+  await harness.viewer.setFrame(1)
+  await flush()
+  assert.deepEqual(requests.map(({ start, count }) => ({ start, count })), [{ start: 1, count: 128 }])
+  assert.equal(harness.viewer.store.availableFrames[128], 1)
+  assert.equal(harness.viewer.store.availableFrames[129], 0)
+
+  // Continuous slider input through cached frames near the boundary must warm ahead immediately
+  // without waiting for the 140ms scrub debounce.
+  await harness.viewer.setFrame(65, { preferSingleFrame: true })
+  await flush()
+  assert.deepEqual(requests.map(({ start, count }) => ({ start, count })), [
+    { start: 1, count: 128 },
+    { start: 129, count: 128 }
+  ])
+  assert.equal(harness.pendingTimerCount(), 0)
+  const prefetchSignal = requests[1]!.signal
+  await harness.viewer.setFrame(66, { preferSingleFrame: true })
+  await harness.viewer.setFrame(67, { preferSingleFrame: true })
+  await flush()
+  assert.equal(prefetchSignal.aborted, false)
+  assert.equal(requests.length, 2)
+
+  // Once the background chunk arrives, crossing to 129 is an instant dense-store hit.
+  pendingNext.resolve(makeRangeChunk(129, 128))
+  await flush()
+  assert.equal(harness.viewer.store.availableFrames[129], 1)
+  assert.equal(harness.viewer.store.availableFrames[256], 1)
+  await harness.viewer.setFrame(129, { preferSingleFrame: true })
+  await flush()
+  assert.equal(harness.viewer.current.frame_index, 129)
+  assert.equal(requests.length, 2)
+
+  // Wild jump onto an isolated skeleton frame (500, with 499 and 501 uncached) still debounces.
+  await harness.viewer.setFrame(500, { preferSingleFrame: true })
+  await flush()
+  assert.equal(harness.viewer.current.frame_index, 500)
+  assert.equal(requests.length, 2)
+  assert.equal(harness.pendingTimerCount(), 1)
+  harness.unmount()
+})
+
+test('crossing into an in-flight background chunk awaits it instead of aborting and re-requesting', async () => {
+  const budget = new cacheHelpers.TrajectoryCacheBudget(200000, 200000)
+  const makeRangeChunk = (start: number, count: number): AseFrameChunk => {
+    const positions = new Float32Array(count * 3)
+    const cells = new Float32Array(count * 9)
+    const tags = new Int32Array(count)
+    const energy = new Float32Array(count)
+    const fmax = new Float32Array(count)
+    for (let i = 0; i < count; i += 1) {
+      positions[i * 3] = start + i
+      cells[i * 9] = 1
+      cells[i * 9 + 4] = 1
+      cells[i * 9 + 8] = 1
+      tags[i] = start + i
+      energy[i] = start + i
+      fmax[i] = (start + i) / 2
+    }
+    return {
+      header: {
+        version: 1, dtype: 'float32-le', int_dtype: 'int32-le', start, count,
+        n_frames_total: 1000, n_atoms: 1, topology_stable: true,
+        symbols: ['H'], numbers: [1], pbc: [true, true, true], arrays: {}
+      },
+      buffer: new ArrayBuffer(0), dataStart: 0, positions, cells, tags, energy, fmax
+    }
+  }
+  const bigPreview: AsePreviewResponse = {
+    ...preview(),
+    n_frames: 1000,
+    initial_frame_index: 0,
+    topology_stable: false,
+    frame: frame(0)
+  }
+  const pendingNext = deferred<AseFrameChunk>()
+  const pendingSecond = deferred<AseFrameChunk>()
+  const requests: Array<{ start: number, count: number, signal: AbortSignal }> = []
+  const harness = viewerHarness(budget, {
+    readStructureFrameChunk: async (_source: unknown, _path: string, start: number, count: number, _format: unknown, _force: boolean, options: { signal: AbortSignal }) => {
+      requests.push({ start, count, signal: options.signal })
+      if (start === 129) return pendingNext.promise
+      if (start === 257) return pendingSecond.promise
+      return makeRangeChunk(start, count)
+    }
+  }, bigPreview)
+  harness.viewer.resetAseState()
+  await flush()
+  assert.deepEqual(requests.map(({ start, count }) => ({ start, count })), [{ start: 1, count: 128 }])
+
+  // Continuous slider input at 65 launches [129..256] immediately (not starved by 140ms debounce).
+  await harness.viewer.setFrame(65, { preferSingleFrame: true })
+  await flush()
+  assert.equal(requests.length, 2)
+  assert.deepEqual({ start: requests[1]!.start, count: requests[1]!.count }, { start: 129, count: 128 })
+  const prefetchSignal = requests[1]!.signal
+
+  // User reaches missing frame 129 before [129..256] finishes: await it instead of aborting!
+  const stepIntoBoundary = harness.viewer.setFrame(129, { preferSingleFrame: true })
+  await flush()
+  assert.equal(prefetchSignal.aborted, false)
+  assert.equal(requests.length, 2)
+  pendingNext.resolve(makeRangeChunk(129, 128))
+  await stepIntoBoundary
+  await flush()
+  assert.equal(harness.viewer.current.frame_index, 129)
+  assert.equal(harness.viewer.frameCache.has(256), true)
+  assert.equal(requests.length, 2)
+
+  // Trigger another in-flight prefetch [257..384], then jump far away to 600: unrelated prefetch aborts.
+  await harness.viewer.setFrame(193, { preferSingleFrame: true })
+  await flush()
+  assert.equal(requests.length, 3)
+  const secondSignal = requests[2]!.signal
+  await harness.viewer.setFrame(600, { preferSingleFrame: true })
+  await flush()
+  assert.equal(secondSignal.aborted, true)
+  assert.equal(harness.viewer.current.frame_index, 600)
+  assert.deepEqual({ start: requests[3]!.start, count: requests[3]!.count }, { start: 600, count: 1 })
+  harness.unmount()
 })

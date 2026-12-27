@@ -59,11 +59,13 @@ export interface SetStructureOptions {
   keepView?: boolean
   updateBounds?: boolean
   volumeBounds?: number[][]
+  atomModes?: Uint8Array | null
 }
 
 export interface SetTrajectoryOptions {
   keepView?: boolean
   initialFrameIndex?: number
+  atomModes?: Uint8Array | null
 }
 
 export interface StructureFrame {

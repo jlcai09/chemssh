@@ -208,15 +208,6 @@
           >
             <span class="ctx-label">{{ t('viewer.contextMenu.dynamicDimOutsideShell') }}</span>
           </button>
-          <div class="ctx-divider" />
-          <button
-            type="button"
-            class="ctx-item"
-            role="menuitem"
-            @click="emitAction('manage-dynamic-rules')"
-          >
-            <span class="ctx-label">{{ t('viewer.contextMenu.manageDynamicRules') }}</span>
-          </button>
         </div>
       </div>
 
@@ -240,6 +231,16 @@
         @click="emitAction('show-all')"
       >
         <span class="ctx-label">{{ t('viewer.contextMenu.showAll') }}</span>
+      </button>
+
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        @click="emitAction('manage-dynamic-rules')"
+      >
+        <span class="ctx-label">{{ t('viewer.contextMenu.manageDynamicRules') }}</span>
+        <span v-if="activeRuleCount" class="ctx-shortcut">{{ activeRuleCount }}</span>
       </button>
 
       <div class="ctx-divider" />
@@ -316,6 +317,7 @@ const props = defineProps<{
   y: number
   hasSelection: boolean
   hasHidden: boolean
+  activeRuleCount?: number
   isTrajectory: boolean
   followSelection: boolean
 }>()

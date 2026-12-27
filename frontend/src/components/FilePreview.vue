@@ -83,8 +83,8 @@
             @click="toggleWordWrap"
           />
         </el-tooltip>
-        <el-tooltip v-if="canEditText" :content="t('toolbar.refresh')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-          <el-button :icon="Refresh" circle size="small" @click="requestReload" />
+        <el-tooltip v-if="canRefreshPreview" :content="t('toolbar.refresh')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+          <el-button :icon="Refresh" circle size="small" :loading="Boolean(loading)" @click="requestReload" />
         </el-tooltip>
         <el-tooltip v-if="canEditText" :content="editingEnabled ? t('preview.readonly') : t('preview.edit')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
           <el-button
@@ -232,8 +232,8 @@
                 @click="toggleWordWrap"
               />
             </el-tooltip>
-            <el-tooltip v-if="canEditText" :content="t('toolbar.refresh')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-              <el-button :icon="Refresh" circle size="small" @click="requestReload" />
+            <el-tooltip v-if="canRefreshPreview" :content="t('toolbar.refresh')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+              <el-button :icon="Refresh" circle size="small" :loading="Boolean(loading)" @click="requestReload" />
             </el-tooltip>
             <el-tooltip v-if="canEditText" :content="t('preview.edit')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
               <el-button
@@ -642,6 +642,7 @@ watch(
 )
 
 const canEditText = computed(() => props.mode === 'text' && Boolean(props.file))
+const canRefreshPreview = computed(() => canEditText.value || (props.mode === 'image' && Boolean(displayPath.value || props.imageUrl)))
 const dirty = computed(() => props.mode === 'text' && Boolean(props.file) && draft.value !== props.file?.content)
 const canSave = computed(() => editingEnabled.value && dirty.value)
 const showStructurePane = computed(() => props.mode === 'structure' && Boolean(props.aseStructure))
@@ -653,7 +654,7 @@ const scientificViewMode = computed(() => props.mode === 'volume' ? 'volume' : '
 const showEmptyState = computed(() => !props.loading && !showStructurePane.value && !showTextPane.value && !showImagePane.value && !showScientificPane.value)
 const showStructureLoadingOverlay = computed(() => showStructurePane.value && (props.loading || structureModuleLoading.value || structureRenderPending.value || structureModuleFailed.value))
 const showPopoutStructureLoadingOverlay = computed(() => showPopoutStructurePane.value && (props.loading || structureModuleLoading.value || structureRenderPending.value || structureModuleFailed.value))
-const showPopoutLoadingOverlay = computed(() => popoutOpen.value && props.loading && !showStructurePane.value && !showTextPane.value)
+const showPopoutLoadingOverlay = computed(() => popoutOpen.value && props.loading && !showStructurePane.value && !showTextPane.value && !showImagePane.value)
 const showStructureErrorWarning = computed(() => Boolean(props.structureError && isOutcarPath(displayPath.value)))
 const canOpenPopout = computed(() =>
   showStructurePane.value ||

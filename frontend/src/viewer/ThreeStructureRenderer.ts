@@ -101,6 +101,34 @@ export interface RenderView {
 
 interface RendererStyle extends Required<ViewerStyle> {}
 
+interface PooledAtomGroup {
+  symbol: string
+  lodIndex: number
+  capacity: number
+  geometry: BufferGeometry
+  material: Material
+  mesh: InstancedMesh
+  outlineMesh: InstancedMesh | null
+  outlineScale: number
+  fixedAttr: InstancedBufferAttribute
+  fixedFlags: Float32Array
+  indices: number[]
+  radii: Float32Array
+  active: boolean
+}
+
+interface PooledDimGroup {
+  capacity: number
+  fastOpaque: boolean
+  mesh: InstancedMesh
+  indices: number[]
+  radii: Float32Array
+  active: boolean
+}
+
+const HIGH_DIM_COUNT_THRESHOLD = 400
+const ATOM_POOL_PRUNE_THRESHOLD = 24
+
 export class ThreeStructureRenderer {
   readonly canvas: HTMLCanvasElement
 
@@ -111,12 +139,13 @@ export class ThreeStructureRenderer {
   private readonly model = new Group()
   private surfaces: Mesh<BufferGeometry, MeshPhongMaterial>[] = []
   private readonly atomGeometries = [
-    new SphereGeometry(1, 24, 16),
-    new SphereGeometry(1, 16, 10),
+    new SphereGeometry(1, 20, 14),
+    new SphereGeometry(1, 14, 10),
     new SphereGeometry(1, 10, 6)
   ]
+  private readonly dimAtomGeometry = new SphereGeometry(1, 10, 6)
   private readonly selectionGeometry = new SphereGeometry(1, 12, 8)
-  private readonly bondGeometry = new CylinderGeometry(1, 1, 1, 12, 1)
+  private readonly bondGeometry = new CylinderGeometry(1, 1, 1, 8, 1)
   private readonly bondMaterial = new MeshBasicMaterial({ color: 0x596575 })
   private readonly dimBondMaterial = new MeshBasicMaterial({
     color: 0x8e9aa8,
@@ -124,18 +153,28 @@ export class ThreeStructureRenderer {
     opacity: 0.28,
     depthWrite: false
   })
+  private readonly dimBondOpaqueMaterial = new MeshBasicMaterial({
+    color: 0xc2cbd6,
+    transparent: false,
+    depthWrite: true
+  })
   private readonly dimAtomMaterial = new MeshBasicMaterial({
     color: 0xffffff,
     transparent: true,
     opacity: 0.30,
     depthWrite: false
   })
+  private readonly dimAtomOpaqueMaterial = new MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: false,
+    depthWrite: true
+  })
   private readonly cellMaterial = new LineBasicMaterial({ color: 0x8b99a6, transparent: true, opacity: 0.78 })
   private readonly lightAtomOutlineMaterial = new MeshBasicMaterial({ color: 0x465568, side: BackSide })
   private readonly selectionBackMaterial = new MeshBasicMaterial({ color: 0x0b0f14, side: BackSide })
   private readonly selectionFrontMaterial = new MeshBasicMaterial({ color: 0xfaff00, side: BackSide })
-  private atomMeshes: InstancedMesh[] = []
-  private atomMaterials: Material[] = []
+  private atomMeshPool = new Map<string, PooledAtomGroup>()
+  private dimMeshPool: PooledDimGroup | null = null
   private atomPointCloud: Points | null = null
   private readonly atomPointMaterial = createAtomPointMaterial()
   private selectionMeshes: InstancedMesh[] = []
@@ -147,16 +186,9 @@ export class ThreeStructureRenderer {
   private frame: RenderAtomFrame | null = null
   private bonds: RenderBond[] = []
   private atomModes: Uint8Array | null = null
-  private cachedAtomGroups: Array<{
-    symbol: string
-    indices: number[]
-    radii: Float32Array
-    mesh: InstancedMesh
-    outlineMesh: InstancedMesh | null
-    outlineScale: number
-    fixedAttr: InstancedBufferAttribute
-  }> = []
-  private cachedDimGroup: { indices: number[]; radii: Float32Array; mesh: InstancedMesh } | null = null
+  private appliedAtomModes: Uint8Array | null = null
+  private cachedAtomGroups: PooledAtomGroup[] = []
+  private cachedDimGroup: PooledDimGroup | null = null
   private cachedPointCloud: {
     visibleIndices: number[]
     posAttr: Float32BufferAttribute
@@ -184,10 +216,14 @@ export class ThreeStructureRenderer {
   private readonly bondMid = new Vector3()
   private readonly bondDirection = new Vector3()
   private readonly zAxis = new Vector3(0, 0, 1)
+  private readonly bgColor = new Color()
+  private readonly tempColor = new Color()
+  private readonly dimGrayTarget = new Color(0xcbd5e1)
 
   constructor(container: HTMLElement, style: RendererStyle) {
     this.style = { ...style }
     this.bondGeometry.rotateX(Math.PI / 2)
+    this.updateDimOpaqueThemeColors()
     this.renderer = new WebGLRenderer({
       antialias: true,
       alpha: false,
@@ -217,12 +253,54 @@ export class ThreeStructureRenderer {
     container.append(this.canvas)
   }
 
+  private updateDimOpaqueThemeColors() {
+    this.bgColor.set(this.style.backgroundColor || '#ffffff')
+    this.dimBondOpaqueMaterial.color.setHex(0x8e9aa8).lerp(this.bgColor, 0.62)
+  }
+
+  private syncAtomModesSnapshot(modes: Uint8Array | null): boolean {
+    if (modes === null) {
+      if (this.appliedAtomModes === null) {
+        this.atomModes = null
+        return false
+      }
+      this.appliedAtomModes = null
+      this.atomModes = null
+      return true
+    }
+    if (this.appliedAtomModes && this.appliedAtomModes.length === modes.length) {
+      let same = true
+      for (let i = 0; i < modes.length; i += 1) {
+        if (this.appliedAtomModes[i] !== modes[i]) {
+          same = false
+          break
+        }
+      }
+      if (same) {
+        this.atomModes = modes
+        return false
+      }
+      this.appliedAtomModes.set(modes)
+      this.atomModes = modes
+      return true
+    }
+    this.appliedAtomModes = new Uint8Array(modes)
+    this.atomModes = modes
+    return true
+  }
+
   setStyle(style: RendererStyle) {
     const previous = this.style
     this.style = { ...this.style, ...style }
     this.renderer.setClearColor(this.style.backgroundColor, 1)
+    const bgChanged = previous.backgroundColor !== this.style.backgroundColor
+    if (bgChanged) this.updateDimOpaqueThemeColors()
     if (!this.frame) return
-    if (previous.mode !== this.style.mode || previous.atomScale !== this.style.atomScale) {
+    if (
+      previous.mode !== this.style.mode ||
+      previous.atomScale !== this.style.atomScale ||
+      (bgChanged && this.cachedDimGroup?.fastOpaque)
+    ) {
       this.atomLayoutDirty = true
       this.updateAtoms()
       this.updateSelection()
@@ -240,10 +318,10 @@ export class ThreeStructureRenderer {
   resetStructureState() {
     this.frame = null
     this.bonds = []
-    if (this.atomModes !== null) {
-      this.atomModes = null
-      this.atomLayoutDirty = true
-    }
+    this.atomModes = null
+    this.appliedAtomModes = null
+    this.atomLayoutDirty = true
+    this.clearAtomMeshes()
     if (this.selectedAtoms.length > 0) {
       this.selectedAtoms = []
       this.updateSelection()
@@ -261,8 +339,7 @@ export class ThreeStructureRenderer {
     this.bonds = bonds
     this.center = center
     if (atomModes !== undefined) {
-      if (this.atomModes !== atomModes) {
-        this.atomModes = atomModes
+      if (this.syncAtomModesSnapshot(atomModes)) {
         this.atomLayoutDirty = true
       }
     }
@@ -351,8 +428,7 @@ export class ThreeStructureRenderer {
   }
 
   setAtomModes(modes: Uint8Array | null) {
-    if (this.atomModes === null && modes === null) return
-    this.atomModes = modes
+    if (!this.syncAtomModesSnapshot(modes)) return
     this.atomLayoutDirty = true
     this.updateAtoms()
     this.updateBonds()
@@ -365,6 +441,7 @@ export class ThreeStructureRenderer {
 
   clear() {
     this.atomModes = null
+    this.appliedAtomModes = null
     this.atomLayoutDirty = true
     this.setStructure(null, [], [0, 0, 0])
     this.render()
@@ -374,8 +451,7 @@ export class ThreeStructureRenderer {
     if (this.disposed) return
     this.disposed = true
     this.setSurfaces([], 0)
-    for (const mesh of this.atomMeshes) this.disposeObject(mesh)
-    this.disposeObject(this.atomPointCloud)
+    this.clearAtomMeshes()
     for (const mesh of this.selectionMeshes) this.disposeObject(mesh)
     this.disposeObject(this.selectionPointCloud)
     this.disposeObject(this.bondMesh)
@@ -386,14 +462,16 @@ export class ThreeStructureRenderer {
     this.cachedCellKey = null
     this.cachedPointCloud = null
     for (const geometry of this.atomGeometries) geometry.dispose()
+    this.dimAtomGeometry.dispose()
     this.selectionGeometry.dispose()
     this.bondGeometry.dispose()
-    for (const material of this.atomMaterials) material.dispose()
     this.atomPointMaterial.dispose()
     this.selectionPointMaterial.dispose()
     this.bondMaterial.dispose()
     this.dimBondMaterial.dispose()
+    this.dimBondOpaqueMaterial.dispose()
     this.dimAtomMaterial.dispose()
+    this.dimAtomOpaqueMaterial.dispose()
     this.cellMaterial.dispose()
     this.lightAtomOutlineMaterial.dispose()
     this.selectionBackMaterial.dispose()
@@ -420,13 +498,24 @@ export class ThreeStructureRenderer {
     return hash
   }
 
+  private disposeAtomPoolEntry(entry: PooledAtomGroup) {
+    this.disposeObject(entry.mesh)
+    if (entry.outlineMesh) this.disposeObject(entry.outlineMesh)
+    entry.material.dispose()
+  }
+
+  private disposeDimPoolEntry(entry: PooledDimGroup | null) {
+    if (!entry) return
+    this.disposeObject(entry.mesh)
+  }
+
   private clearAtomMeshes() {
-    for (const mesh of this.atomMeshes) this.disposeObject(mesh)
-    for (const material of this.atomMaterials) material.dispose()
+    for (const entry of this.atomMeshPool.values()) this.disposeAtomPoolEntry(entry)
+    this.atomMeshPool.clear()
+    this.disposeDimPoolEntry(this.dimMeshPool)
+    this.dimMeshPool = null
     this.disposeObject(this.atomPointCloud)
     this.atomPointCloud = null
-    this.atomMeshes = []
-    this.atomMaterials = []
     this.cachedAtomGroups = []
     this.cachedDimGroup = null
     this.cachedPointCloud = null
@@ -516,16 +605,18 @@ export class ThreeStructureRenderer {
       !this.atomLayoutDirty &&
       !this.cachedAtomPointCloud &&
       this.cachedAtomNAtoms === frame.nAtoms &&
-      this.cachedAtomSymbolHash === symbolHash &&
-      (this.cachedAtomGroups.length > 0 || this.cachedDimGroup !== null)
+      this.cachedAtomSymbolHash === symbolHash
     ) {
       this.updateAtomsInPlace(frame)
       return
     }
 
-    this.clearAtomMeshes()
+    if (this.cachedAtomPointCloud) {
+      this.clearAtomMeshes()
+    }
 
-    const atomGeometry = this.atomGeometryForFrame(frame.nAtoms)
+    const lodIndex = this.atomLodIndexForFrame(frame.nAtoms)
+    const atomGeometry = this.atomGeometries[lodIndex]
     const groups = new Map<string, number[]>()
     const dimIndices: number[] = []
     for (let index = 0; index < frame.nAtoms; index += 1) {
@@ -548,26 +639,79 @@ export class ThreeStructureRenderer {
     const fixedMask = frame.fixedMask
     const showFixed = this.fixedMarkersVisible
 
+    for (const entry of this.atomMeshPool.values()) {
+      entry.active = false
+    }
+    this.cachedAtomGroups = []
+
     for (const [symbol, indices] of groups) {
-      const color = elementColor(symbol)
-      const geometry = atomGeometry.clone()
-      const fixedFlags = new Float32Array(indices.length)
-      const fixedAttr = new InstancedBufferAttribute(fixedFlags, 1)
-      geometry.setAttribute('fixedFlag', fixedAttr)
-      const material = createAtomMaterial(color)
-      const mesh = new InstancedMesh(geometry, material, indices.length)
-      const outlineScale = lightAtomOutlineScale(symbol, color)
-      const outlineMesh = outlineScale > 1 ? new InstancedMesh(atomGeometry, this.lightAtomOutlineMaterial, indices.length) : null
-      mesh.instanceMatrix.setUsage(DynamicDrawUsage)
-      mesh.frustumCulled = false
-      if (outlineMesh) {
-        outlineMesh.instanceMatrix.setUsage(DynamicDrawUsage)
-        outlineMesh.frustumCulled = false
+      const required = indices.length
+      let entry = this.atomMeshPool.get(symbol)
+      const reusable =
+        entry !== undefined &&
+        entry.lodIndex === lodIndex &&
+        entry.capacity >= required &&
+        entry.capacity <= required * 4 + 128
+
+      if (!reusable) {
+        if (entry) this.disposeAtomPoolEntry(entry)
+        const alloc = Math.max(required, Math.ceil(required * 1.25))
+        const color = elementColor(symbol)
+        const geometry = atomGeometry.clone()
+        const fixedFlags = new Float32Array(alloc)
+        const fixedAttr = new InstancedBufferAttribute(fixedFlags, 1)
+        fixedAttr.setUsage(DynamicDrawUsage)
+        geometry.setAttribute('fixedFlag', fixedAttr)
+        const material = createAtomMaterial(color)
+        const mesh = new InstancedMesh(geometry, material, alloc)
+        const outlineScale = lightAtomOutlineScale(symbol, color)
+        const outlineMesh =
+          outlineScale > 1 ? new InstancedMesh(atomGeometry, this.lightAtomOutlineMaterial, alloc) : null
+        mesh.instanceMatrix.setUsage(DynamicDrawUsage)
+        mesh.frustumCulled = false
+        this.model.add(mesh)
+        if (outlineMesh) {
+          outlineMesh.instanceMatrix.setUsage(DynamicDrawUsage)
+          outlineMesh.frustumCulled = false
+          this.model.add(outlineMesh)
+        }
+        entry = {
+          symbol,
+          lodIndex,
+          capacity: alloc,
+          geometry,
+          material,
+          mesh,
+          outlineMesh,
+          outlineScale,
+          fixedAttr,
+          fixedFlags,
+          indices,
+          radii: new Float32Array(alloc),
+          active: true
+        }
+        this.atomMeshPool.set(symbol, entry)
+      } else {
+        entry!.indices = indices
+        entry!.active = true
       }
-      const radii = new Float32Array(indices.length)
-      const meshMatrices = mesh.instanceMatrix.array as Float32Array
-      const outlineMatrices = outlineMesh ? (outlineMesh.instanceMatrix.array as Float32Array) : null
-      for (let instanceIndex = 0; instanceIndex < indices.length; instanceIndex += 1) {
+
+      const activeEntry = entry!
+      activeEntry.mesh.count = required
+      activeEntry.mesh.visible = true
+      if (activeEntry.outlineMesh) {
+        activeEntry.outlineMesh.count = required
+        activeEntry.outlineMesh.visible = true
+      }
+      const meshMatrices = activeEntry.mesh.instanceMatrix.array as Float32Array
+      const outlineMatrices = activeEntry.outlineMesh
+        ? (activeEntry.outlineMesh.instanceMatrix.array as Float32Array)
+        : null
+      const fixedFlags = activeEntry.fixedFlags
+      const radii = activeEntry.radii
+      const outlineScale = activeEntry.outlineScale
+
+      for (let instanceIndex = 0; instanceIndex < required; instanceIndex += 1) {
         const atomIndex = indices[instanceIndex]
         const modeCode = this.modeCodeForAtom(atomIndex)
         const radius = atomWorldRadiusForMode(symbol, modeCode, this.style)
@@ -582,29 +726,73 @@ export class ThreeStructureRenderer {
           writeScaleTranslationMatrix(outlineMatrices, instanceIndex, x, y, z, radius * outlineScale)
         }
       }
-      if (outlineMesh) {
-        outlineMesh.instanceMatrix.needsUpdate = true
-        this.atomMeshes.push(outlineMesh)
-        this.model.add(outlineMesh)
+      if (activeEntry.outlineMesh) activeEntry.outlineMesh.instanceMatrix.needsUpdate = true
+      activeEntry.mesh.instanceMatrix.needsUpdate = true
+      activeEntry.fixedAttr.needsUpdate = true
+      this.cachedAtomGroups.push(activeEntry)
+    }
+
+    const shouldPrune = this.atomMeshPool.size > ATOM_POOL_PRUNE_THRESHOLD
+    for (const [symbol, entry] of this.atomMeshPool) {
+      if (entry.active) continue
+      if (shouldPrune) {
+        this.disposeAtomPoolEntry(entry)
+        this.atomMeshPool.delete(symbol)
+      } else {
+        entry.mesh.count = 0
+        entry.mesh.visible = false
+        if (entry.outlineMesh) {
+          entry.outlineMesh.count = 0
+          entry.outlineMesh.visible = false
+        }
       }
-      mesh.instanceMatrix.needsUpdate = true
-      fixedAttr.needsUpdate = true
-      this.atomMeshes.push(mesh)
-      this.atomMaterials.push(material)
-      this.cachedAtomGroups.push({ symbol, indices, radii, mesh, outlineMesh, outlineScale, fixedAttr })
-      this.model.add(mesh)
     }
 
     if (dimIndices.length > 0) {
-      const dimMesh = new InstancedMesh(atomGeometry, this.dimAtomMaterial, dimIndices.length)
-      dimMesh.instanceMatrix.setUsage(DynamicDrawUsage)
-      dimMesh.frustumCulled = false
-      dimMesh.renderOrder = 2
-      const tempColor = new Color()
-      const grayTarget = new Color(0xcbd5e1)
-      const radii = new Float32Array(dimIndices.length)
-      const dimMatrices = dimMesh.instanceMatrix.array as Float32Array
-      for (let instanceIndex = 0; instanceIndex < dimIndices.length; instanceIndex += 1) {
+      const required = dimIndices.length
+      const fastOpaque = required >= HIGH_DIM_COUNT_THRESHOLD
+      const dimMaterial = fastOpaque ? this.dimAtomOpaqueMaterial : this.dimAtomMaterial
+      const dimRenderOrder = fastOpaque ? 0 : 2
+
+      let dimEntry = this.dimMeshPool
+      const reusable =
+        dimEntry !== null &&
+        dimEntry.capacity >= required &&
+        dimEntry.capacity <= required * 4 + 128
+
+      if (!reusable) {
+        this.disposeDimPoolEntry(dimEntry)
+        const alloc = Math.max(required, Math.ceil(required * 1.25))
+        const dimMesh = new InstancedMesh(this.dimAtomGeometry, dimMaterial, alloc)
+        dimMesh.instanceMatrix.setUsage(DynamicDrawUsage)
+        dimMesh.frustumCulled = false
+        dimMesh.renderOrder = dimRenderOrder
+        this.model.add(dimMesh)
+        dimEntry = {
+          capacity: alloc,
+          fastOpaque,
+          mesh: dimMesh,
+          indices: dimIndices,
+          radii: new Float32Array(alloc),
+          active: true
+        }
+        this.dimMeshPool = dimEntry
+      } else {
+        dimEntry!.indices = dimIndices
+        dimEntry!.fastOpaque = fastOpaque
+        dimEntry!.active = true
+        if (dimEntry!.mesh.material !== dimMaterial) dimEntry!.mesh.material = dimMaterial
+        dimEntry!.mesh.renderOrder = dimRenderOrder
+      }
+
+      const activeDim = dimEntry!
+      activeDim.mesh.count = required
+      activeDim.mesh.visible = true
+      const blendTarget = fastOpaque ? this.bgColor : this.dimGrayTarget
+      const blendFactor = fastOpaque ? 0.72 : 0.52
+      const radii = activeDim.radii
+      const dimMatrices = activeDim.mesh.instanceMatrix.array as Float32Array
+      for (let instanceIndex = 0; instanceIndex < required; instanceIndex += 1) {
         const atomIndex = dimIndices[instanceIndex]
         const symbol = frame.symbols[atomIndex] ?? elementFromNumber(frame.numbers[atomIndex]) ?? 'X'
         const radius = atomWorldRadiusForMode(symbol, ATOM_MODE_DIM, this.style)
@@ -614,14 +802,19 @@ export class ThreeStructureRenderer {
         const y = (positions[offset + 1] ?? 0) - cy
         const z = (positions[offset + 2] ?? 0) - cz
         writeScaleTranslationMatrix(dimMatrices, instanceIndex, x, y, z, radius)
-        tempColor.set(elementColor(symbol)).lerp(grayTarget, 0.52)
-        dimMesh.setColorAt(instanceIndex, tempColor)
+        this.tempColor.set(elementColor(symbol)).lerp(blendTarget, blendFactor)
+        activeDim.mesh.setColorAt(instanceIndex, this.tempColor)
       }
-      dimMesh.instanceMatrix.needsUpdate = true
-      if (dimMesh.instanceColor) dimMesh.instanceColor.needsUpdate = true
-      this.atomMeshes.push(dimMesh)
-      this.cachedDimGroup = { indices: dimIndices, radii, mesh: dimMesh }
-      this.model.add(dimMesh)
+      activeDim.mesh.instanceMatrix.needsUpdate = true
+      if (activeDim.mesh.instanceColor) activeDim.mesh.instanceColor.needsUpdate = true
+      this.cachedDimGroup = activeDim
+    } else {
+      if (this.dimMeshPool) {
+        this.dimMeshPool.mesh.count = 0
+        this.dimMeshPool.mesh.visible = false
+        this.dimMeshPool.active = false
+      }
+      this.cachedDimGroup = null
     }
 
     this.cachedAtomNAtoms = frame.nAtoms
@@ -721,6 +914,8 @@ export class ThreeStructureRenderer {
     const capacity = current ? current.instanceMatrix.count : 0
     if (current && capacity >= required && capacity <= required * 2 + 128) {
       current.count = required
+      if (current.material !== material) current.material = material
+      current.renderOrder = renderOrder
       return current
     }
     if (current) this.disposeObject(current)
@@ -729,7 +924,7 @@ export class ThreeStructureRenderer {
     mesh.count = required
     mesh.instanceMatrix.setUsage(DynamicDrawUsage)
     mesh.frustumCulled = false
-    if (renderOrder !== 0) mesh.renderOrder = renderOrder
+    mesh.renderOrder = renderOrder
     this.model.add(mesh)
     return mesh
   }
@@ -764,8 +959,14 @@ export class ThreeStructureRenderer {
       }
     }
 
-    this.bondMesh = this.ensureBondMesh(this.bondMesh, normalCount, this.bondMaterial)
-    this.dimBondMesh = this.ensureBondMesh(this.dimBondMesh, dimCount, this.dimBondMaterial, 1)
+    const dimBondsFastOpaque = dimCount >= HIGH_DIM_COUNT_THRESHOLD || Boolean(this.cachedDimGroup?.fastOpaque)
+    this.bondMesh = this.ensureBondMesh(this.bondMesh, normalCount, this.bondMaterial, 0)
+    this.dimBondMesh = this.ensureBondMesh(
+      this.dimBondMesh,
+      dimCount,
+      dimBondsFastOpaque ? this.dimBondOpaqueMaterial : this.dimBondMaterial,
+      dimBondsFastOpaque ? 0 : 1
+    )
 
     if (!this.atomModes) {
       const mesh = this.bondMesh
@@ -875,10 +1076,10 @@ export class ThreeStructureRenderer {
     if (geometry && !this.isSharedGeometry(geometry)) geometry.dispose()
   }
 
-  private atomGeometryForFrame(atomCount: number) {
-    if (atomCount >= 30000) return this.atomGeometries[2]
-    if (atomCount >= 8000) return this.atomGeometries[1]
-    return this.atomGeometries[0]
+  private atomLodIndexForFrame(atomCount: number): number {
+    if (atomCount >= 5000) return 2
+    if (atomCount >= 1000) return 1
+    return 0
   }
 
   private shouldUseAtomPointCloud(atomCount: number) {
@@ -963,7 +1164,12 @@ export class ThreeStructureRenderer {
   }
 
   private isSharedGeometry(geometry: BufferGeometry) {
-    return geometry === this.bondGeometry || geometry === this.selectionGeometry || this.atomGeometries.includes(geometry as SphereGeometry)
+    return (
+      geometry === this.bondGeometry ||
+      geometry === this.selectionGeometry ||
+      geometry === this.dimAtomGeometry ||
+      this.atomGeometries.includes(geometry as SphereGeometry)
+    )
   }
 }
 

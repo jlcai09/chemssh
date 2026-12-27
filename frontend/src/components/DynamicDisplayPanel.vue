@@ -50,6 +50,12 @@
             size="small"
             @change="(val: unknown) => toggleRule(rule.id, Boolean(val))"
           />
+          <span
+            class="ddp-kind-tag"
+            :class="isStaticDisplayRule(rule) ? 'is-static' : 'is-dynamic'"
+          >
+            {{ isStaticDisplayRule(rule) ? t('viewer.dynamicRules.kindStatic') : t('viewer.dynamicRules.kindDynamic') }}
+          </span>
           <span class="ddp-card-summary" :title="ruleSummary(rule)">
             {{ idx + 1 }}. {{ ruleSummary(rule) }}
           </span>
@@ -68,10 +74,47 @@
             <el-option v-for="opt in styleOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
           <div class="ddp-card-ops">
-            <button type="button" class="ddp-icon-btn" :disabled="idx === 0" @click="moveRule(idx, -1)">↑</button>
-            <button type="button" class="ddp-icon-btn" :disabled="idx === rules.length - 1" @click="moveRule(idx, 1)">↓</button>
-            <button type="button" class="ddp-icon-btn" @click="startEdit(rule)">✎</button>
-            <button type="button" class="ddp-icon-btn is-danger" @click="removeRule(rule.id)">✕</button>
+            <button
+              v-if="isStaticDisplayRule(rule)"
+              type="button"
+              class="ddp-icon-btn"
+              :disabled="isStaticAtomsUnselectable(rule)"
+              :title="isStaticAtomsUnselectable(rule) ? t('viewer.dynamicRules.selectRuleAtomsHidden') : t('viewer.dynamicRules.selectRuleAtoms')"
+              :aria-label="t('viewer.dynamicRules.selectRuleAtoms')"
+              @click="selectRuleAtoms(rule)"
+            >
+              <el-icon><Aim /></el-icon>
+            </button>
+            <button
+              type="button"
+              class="ddp-icon-btn"
+              :disabled="idx === 0"
+              :title="t('viewer.dynamicRules.moveUp')"
+              :aria-label="t('viewer.dynamicRules.moveUp')"
+              @click="moveRule(idx, -1)"
+            >↑</button>
+            <button
+              type="button"
+              class="ddp-icon-btn"
+              :disabled="idx === rules.length - 1"
+              :title="t('viewer.dynamicRules.moveDown')"
+              :aria-label="t('viewer.dynamicRules.moveDown')"
+              @click="moveRule(idx, 1)"
+            >↓</button>
+            <button
+              type="button"
+              class="ddp-icon-btn"
+              :title="t('viewer.dynamicRules.editRule')"
+              :aria-label="t('viewer.dynamicRules.editRule')"
+              @click="startEdit(rule)"
+            >✎</button>
+            <button
+              type="button"
+              class="ddp-icon-btn is-danger"
+              :title="t('viewer.dynamicRules.removeRule')"
+              :aria-label="t('viewer.dynamicRules.removeRule')"
+              @click="removeRule(rule.id)"
+            >✕</button>
           </div>
         </div>
       </div>
@@ -81,6 +124,7 @@
       <div class="ddp-field">
         <label>{{ t('viewer.dynamicRules.addRule') }}</label>
         <el-select v-model="draft.type" size="small" :teleported="false">
+          <el-option value="atoms" :label="t('viewer.dynamicRules.typeAtoms')" />
           <el-option value="formula" :label="t('viewer.dynamicRules.typeFormula')" />
           <el-option value="shell" :label="t('viewer.dynamicRules.typeShell')" />
           <el-option value="coordination" :label="t('viewer.dynamicRules.typeCoordination')" />
@@ -90,8 +134,35 @@
         </el-select>
       </div>
 
+      <!-- 0. Static Fixed Atoms -->
+      <template v-if="draft.type === 'atoms'">
+        <div class="ddp-static-atoms-box">
+          <span class="ddp-static-atoms-text">
+            {{
+              draft.atom_indices.length > 0
+                ? t('viewer.dynamicRules.atomsBound', {
+                    count: draft.atom_indices.length,
+                    summary: summarizeAtomSelection(draft.atom_indices, atomSymbols, atomIndexBase)
+                  })
+                : t('viewer.dynamicRules.atomsEmpty')
+            }}
+          </span>
+          <el-button
+            size="small"
+            plain
+            :disabled="selectedAtoms.length === 0"
+            @click="captureSelectedAtoms"
+          >
+            {{ t('viewer.dynamicRules.useCurrentSelection', { count: selectedAtoms.length }) }}
+          </el-button>
+        </div>
+        <el-checkbox v-model="draft.outside" size="small">
+          {{ t('viewer.dynamicRules.atomsOutside') }}
+        </el-checkbox>
+      </template>
+
       <!-- 1. Formula -->
-      <template v-if="draft.type === 'formula'">
+      <template v-else-if="draft.type === 'formula'">
         <div class="ddp-field">
           <label>{{ t('viewer.dynamicRules.formulasLabel') }}</label>
           <el-input v-model="draftFormulasText" size="small" placeholder="H2O, CH3OH" />
@@ -227,7 +298,14 @@
 
       <div class="ddp-editor-actions">
         <el-button size="small" @click="cancelEdit">{{ t('viewer.radiusCancel') }}</el-button>
-        <el-button size="small" type="primary" @click="commitDraft">{{ t('viewer.dynamicRules.apply') }}</el-button>
+        <el-button
+          size="small"
+          type="primary"
+          :disabled="draft.type === 'atoms' && draft.atom_indices.length === 0"
+          @click="commitDraft"
+        >
+          {{ t('viewer.dynamicRules.apply') }}
+        </el-button>
       </div>
     </div>
 
@@ -241,20 +319,30 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
-import { Close } from '@element-plus/icons-vue'
+import { Aim, Close } from '@element-plus/icons-vue'
 import { t } from '../i18n'
 import type { CoordOperator, DynamicDisplayRule, DynamicDisplayStyle, DynamicRuleType } from '../types/structure'
+import { createDisplayRuleId, isStaticDisplayRule, normalizeAtomIndices, summarizeAtomSelection } from '../viewer/displayRules'
 
-const props = defineProps<{
-  rules: DynamicDisplayRule[]
-  matchCounts: Record<string, number>
-  availableFormulas: string[]
-  selectedAtoms: number[]
-  hasCell: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    rules: DynamicDisplayRule[]
+    matchCounts: Record<string, number>
+    availableFormulas: string[]
+    selectedAtoms: number[]
+    atomSymbols?: string[]
+    atomIndexBase?: 0 | 1
+    hasCell: boolean
+  }>(),
+  {
+    atomSymbols: () => [],
+    atomIndexBase: 0
+  }
+)
 
 const emit = defineEmits<{
   (event: 'update:rules', rules: DynamicDisplayRule[]): void
+  (event: 'select-atoms', atomIndices: number[]): void
   (event: 'close'): void
 }>()
 
@@ -271,6 +359,7 @@ const editingRuleId = ref<string | null>(null)
 const draft = reactive<{
   type: DynamicRuleType
   style: DynamicDisplayStyle
+  atom_indices: number[]
   anchor_type: 'atoms' | 'elements'
   anchor_atoms: number[]
   radius: number | null
@@ -285,6 +374,7 @@ const draft = reactive<{
 }>({
   type: 'formula',
   style: 'hidden',
+  atom_indices: [],
   anchor_type: 'elements',
   anchor_atoms: [],
   radius: 3.5,
@@ -310,7 +400,22 @@ function finiteNumber(value: number | null | undefined): number | null {
 }
 
 function nextId() {
-  return `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+  return createDisplayRuleId()
+}
+
+function captureSelectedAtoms() {
+  draft.atom_indices = normalizeAtomIndices(props.selectedAtoms)
+}
+
+function isStaticAtomsUnselectable(rule: DynamicDisplayRule): boolean {
+  const atoms = rule.atom_indices ?? []
+  if (!atoms.length) return true
+  return rule.enabled && !rule.outside && rule.style === 'hidden'
+}
+
+function selectRuleAtoms(rule: DynamicDisplayRule) {
+  if (isStaticAtomsUnselectable(rule)) return
+  emit('select-atoms', normalizeAtomIndices(rule.atom_indices ?? []))
 }
 
 function parseCsv(text: string): string[] {
@@ -330,6 +435,7 @@ function startCreate() {
   editingRuleId.value = null
   draft.type = 'formula'
   draft.style = 'hidden'
+  draft.atom_indices = normalizeAtomIndices(props.selectedAtoms)
   draft.anchor_type = props.selectedAtoms.length > 0 ? 'atoms' : 'elements'
   draft.anchor_atoms = [...props.selectedAtoms]
   draft.radius = 3.5
@@ -354,6 +460,7 @@ function startEdit(rule: DynamicDisplayRule) {
   editingRuleId.value = rule.id
   draft.type = rule.type
   draft.style = rule.style
+  draft.atom_indices = normalizeAtomIndices(rule.atom_indices ?? [])
   draft.anchor_type = rule.anchor_type ?? 'elements'
   draft.anchor_atoms = [...(rule.anchor_atoms ?? [])]
   draft.radius = finiteNumber(rule.radius) ?? 3.5
@@ -386,7 +493,12 @@ function commitDraft() {
     type: draft.type,
     style: draft.style
   }
-  if (draft.type === 'formula') {
+  if (draft.type === 'atoms') {
+    const atomIndices = normalizeAtomIndices(draft.atom_indices)
+    if (!atomIndices.length) return
+    newRule.atom_indices = atomIndices
+    newRule.outside = draft.outside
+  } else if (draft.type === 'formula') {
     newRule.formulas = parseCsv(draftFormulasText.value)
   } else if (draft.type === 'shell') {
     newRule.anchor_type = draft.anchor_type
@@ -448,10 +560,12 @@ function moveRule(index: number, delta: -1 | 1) {
 }
 
 function removeRule(id: string) {
+  if (editingRuleId.value === id) cancelEdit()
   emit('update:rules', props.rules.filter(r => r.id !== id))
 }
 
 function clearAll() {
+  cancelEdit()
   emit('update:rules', [])
 }
 
@@ -481,11 +595,19 @@ const OP_SYMBOLS: Record<CoordOperator, string> = {
 
 function ruleSummary(rule: DynamicDisplayRule): string {
   switch (rule.type) {
+    case 'atoms': {
+      const atoms = normalizeAtomIndices(rule.atom_indices ?? [])
+      const summary = summarizeAtomSelection(atoms, props.atomSymbols, props.atomIndexBase)
+      if (rule.outside) {
+        return t('viewer.dynamicRules.summaryAtomsOutside', { count: atoms.length, summary })
+      }
+      return t('viewer.dynamicRules.summaryAtoms', { summary })
+    }
     case 'formula':
       return `${t('viewer.dynamicRules.typeFormula')}: ${(rule.formulas ?? []).join(', ') || '-'}`
     case 'shell': {
       const anchor = rule.anchor_type === 'atoms'
-        ? `#${(rule.anchor_atoms ?? []).slice(0, 3).join(',')}`
+        ? `#${(rule.anchor_atoms ?? []).slice(0, 3).map(idx => idx + props.atomIndexBase).join(',')}`
         : (rule.anchor_elements ?? []).join(',') || '-'
       const dir = rule.outside ? '>' : '≤'
       return `${anchor} ${dir} ${rule.radius ?? 3.5} Å`
@@ -648,7 +770,44 @@ function ruleSummary(rule: DynamicDisplayRule): string {
 .ddp-card-top {
   display: flex;
   align-items: center;
+  gap: 5px;
+}
+
+.ddp-kind-tag {
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ddp-kind-tag.is-static {
+  background: var(--el-fill-color, rgba(148, 163, 184, 0.16));
+  color: var(--el-text-color-regular, #475569);
+  border: 1px solid var(--el-border-color, rgba(148, 163, 184, 0.35));
+}
+
+.ddp-kind-tag.is-dynamic {
+  background: var(--el-color-primary-light-9, rgba(37, 99, 235, 0.1));
+  color: var(--el-color-primary, #2563eb);
+  border: 1px solid var(--el-color-primary-light-7, rgba(37, 99, 235, 0.28));
+}
+
+.ddp-static-atoms-box {
+  display: flex;
+  flex-direction: column;
   gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--el-border-color-lighter, rgba(148, 163, 184, 0.3));
+  background: var(--el-fill-color-lighter, rgba(248, 250, 252, 0.75));
+}
+
+.ddp-static-atoms-text {
+  font-size: 11.5px;
+  color: var(--el-text-color-regular, #374151);
+  line-height: 1.35;
 }
 
 .ddp-card-summary {

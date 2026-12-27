@@ -19,9 +19,10 @@ use strucio_wire::{
 
 use crate::error::{AppError, AppResult};
 use crate::services::structure_service::{
-    encode_cwb1_chunk, encode_cwb1_indices, evaluate_dynamic_display, frame_chunk_count,
-    frequencies_json, metrics, open_reader, preview, query_fragments, read_frame_chunk,
-    read_single_frame, stream_binary_chunk_count, stream_warmup_chunk_count, volume_binary,
+    encode_cwb1_chunk, encode_cwb1_indices, evaluate_dynamic_display,
+    evaluate_dynamic_display_batch, frame_chunk_count, frequencies_json, metrics, open_reader,
+    preview, query_fragments, read_frame_chunk, read_single_frame, stream_binary_chunk_count,
+    stream_warmup_chunk_count, volume_binary, AseDynamicDisplayBatchRequest,
     AseDynamicDisplayRequest, AseFragmentRequest, StreamFrameCursor,
 };
 use crate::state::AppState;
@@ -42,6 +43,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/ase/frames.bin-stream", get(ase_frames_bin_stream))
         .route("/ase/fragments", post(ase_fragments))
         .route("/ase/dynamic-display", post(ase_dynamic_display))
+        .route("/ase/dynamic-display-batch", post(ase_dynamic_display_batch))
 }
 
 #[derive(Debug, Deserialize)]
@@ -894,6 +896,20 @@ async fn ase_dynamic_display(
     let _guard = CancelOnDrop(cancel.clone());
     let resp = tokio::task::spawn_blocking(move || {
         evaluate_dynamic_display(&state.security, &state.settings, &req, Some(&cancel))
+    })
+    .await
+    .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
+    Ok(Json(serde_json::to_value(resp).unwrap_or(json!({}))))
+}
+
+async fn ase_dynamic_display_batch(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AseDynamicDisplayBatchRequest>,
+) -> AppResult<Json<Value>> {
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
+    let resp = tokio::task::spawn_blocking(move || {
+        evaluate_dynamic_display_batch(&state.security, &state.settings, &req, Some(&cancel))
     })
     .await
     .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
