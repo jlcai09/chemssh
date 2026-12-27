@@ -1,8 +1,9 @@
 import { computed, onBeforeUnmount, ref, type Ref } from 'vue'
 
 const WORKSPACE_SPLITTER_SIZE = 12
+const SESSION_SPLITTER_SIZE = 10
 const MIN_LEFT_WIDTH = 260
-const MIN_MAIN_WIDTH = 320
+const MIN_MAIN_WIDTH = 300
 const MIN_SIDE_WIDTH = 300
 const MIN_QUEUE_HEIGHT = 180
 const MIN_LOG_HEIGHT = 120
@@ -24,7 +25,9 @@ function clamp(value: number, min: number, max: number) {
 
 export function useWorkspaceLayout(
   workspaceRef: Ref<HTMLElement | null>,
+  sessionShellRef: Ref<HTMLElement | null>,
   leftPaneRef: Ref<HTMLElement | null>,
+  mainPaneRef: Ref<HTMLElement | null>,
   sidePaneRef: Ref<HTMLElement | null>,
   onResizeEnd: () => void,
   onCloseContextMenu: () => void
@@ -41,16 +44,21 @@ export function useWorkspaceLayout(
   const workspaceStyle = computed<Record<string, string | undefined>>(() => ({
     '--workspace-left': leftPaneWidth.value === null ? undefined : `${leftPaneWidth.value}px`,
     '--workspace-side': sidePaneWidth.value === null ? undefined : `${sidePaneWidth.value}px`,
-    '--workspace-splitter-size': `${WORKSPACE_SPLITTER_SIZE}px`
+    '--workspace-splitter-size': `${WORKSPACE_SPLITTER_SIZE}px`,
+    '--session-splitter-size': `${SESSION_SPLITTER_SIZE}px`
   }))
 
   const sideStyle = computed<Record<string, string | undefined>>(() => ({
     '--workspace-queue': sideQueueHeight.value === null ? undefined : `${sideQueueHeight.value}px`
   }))
 
+  function isElementVisible(element: HTMLElement | null) {
+    if (!element) return false
+    return window.getComputedStyle(element).display !== 'none'
+  }
+
   function isSideVisible() {
-    if (!sidePaneRef.value) return false
-    return window.getComputedStyle(sidePaneRef.value).display !== 'none'
+    return isElementVisible(sidePaneRef.value)
   }
 
   function measuredWidth(element: HTMLElement | null, fallback: number) {
@@ -100,8 +108,12 @@ export function useWorkspaceLayout(
       startSideWidth,
       startQueueHeight: currentQueueHeight()
     }
-    leftPaneWidth.value = startLeftWidth
-    if (isSideVisible()) sidePaneWidth.value = startSideWidth
+    if (target === 'left') {
+      leftPaneWidth.value = startLeftWidth
+    }
+    if (target === 'right' && isSideVisible()) {
+      sidePaneWidth.value = startSideWidth
+    }
     beginResize('col-resize')
   }
 
@@ -134,24 +146,36 @@ export function useWorkspaceLayout(
 
   function resizeColumns(resizeState: ResizeState, clientX: number) {
     if (!workspaceRef.value) return
-    const rect = workspaceRef.value.getBoundingClientRect()
-    const totalWidth = rect.width
-    const sideVisible = isSideVisible()
-    const splitterTotal = sideVisible ? WORKSPACE_SPLITTER_SIZE * 2 : WORKSPACE_SPLITTER_SIZE
     const deltaX = clientX - resizeState.startClientX
 
     if (resizeState.target === 'left') {
-      const reservedSide = sideVisible ? resizeState.startSideWidth : 0
-      const maxLeft = totalWidth - reservedSide - MIN_MAIN_WIDTH - splitterTotal
+      const shellWidth = measuredWidth(sessionShellRef.value, workspaceRef.value.getBoundingClientRect().width)
+      const maxLeft = shellWidth - MIN_MAIN_WIDTH - SESSION_SPLITTER_SIZE
       leftPaneWidth.value = clamp(resizeState.startLeftWidth + deltaX, MIN_LEFT_WIDTH, maxLeft)
       notifyTerminalLayoutChanged()
       return
     }
 
-    if (!sideVisible) return
-    const reservedLeft = resizeState.startLeftWidth
-    const maxSide = totalWidth - reservedLeft - MIN_MAIN_WIDTH - splitterTotal
-    sidePaneWidth.value = clamp(resizeState.startSideWidth - deltaX, MIN_SIDE_WIDTH, maxSide)
+    if (!isSideVisible()) return
+    const workspaceRect = workspaceRef.value.getBoundingClientRect()
+    const style = window.getComputedStyle(workspaceRef.value)
+    const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0)
+    const contentWidth = Math.max(0, workspaceRect.width - padX)
+    const bothSessionPanes = isElementVisible(leftPaneRef.value) && isElementVisible(mainPaneRef.value)
+    const minShellWidth = bothSessionPanes
+      ? MIN_LEFT_WIDTH + MIN_MAIN_WIDTH + SESSION_SPLITTER_SIZE
+      : MIN_MAIN_WIDTH
+    const maxSide = contentWidth - minShellWidth - WORKSPACE_SPLITTER_SIZE
+    const nextSide = clamp(resizeState.startSideWidth - deltaX, MIN_SIDE_WIDTH, maxSide)
+    sidePaneWidth.value = nextSide
+
+    if (bothSessionPanes && leftPaneWidth.value !== null) {
+      const remainingShell = contentWidth - nextSide - WORKSPACE_SPLITTER_SIZE
+      const maxLeft = remainingShell - MIN_MAIN_WIDTH - SESSION_SPLITTER_SIZE
+      if (leftPaneWidth.value > maxLeft) {
+        leftPaneWidth.value = clamp(leftPaneWidth.value, MIN_LEFT_WIDTH, maxLeft)
+      }
+    }
     notifyTerminalLayoutChanged()
   }
 

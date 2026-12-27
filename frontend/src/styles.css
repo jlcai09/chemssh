@@ -356,8 +356,8 @@ p {
   height: 100%;
   display: grid;
   grid-template-columns:
-    var(--workspace-left, minmax(0, 1fr)) var(--workspace-splitter-size, 12px) minmax(0, 1fr) var(--workspace-splitter-size, 12px)
-    var(--workspace-side, minmax(0, 1fr));
+    minmax(0, 2fr) var(--workspace-splitter-size, 12px)
+    var(--workspace-side, minmax(300px, 1fr));
   padding: 16px;
   background: transparent;
   overflow: hidden;
@@ -551,8 +551,7 @@ p {
   }
 }
 
-.workspace-left,
-.workspace-main,
+.workspace-session-shell,
 .jobs-view,
 .settings-view {
   min-width: 0;
@@ -566,6 +565,31 @@ p {
               inset 0 1px 0 var(--glass-border-light);
   position: relative;
   overflow: hidden;
+}
+
+.workspace-session-shell {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.workspace-session-header {
+  min-width: 0;
+  position: relative;
+  z-index: 2;
+}
+
+.workspace-session-body {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: var(--workspace-left, minmax(260px, 1fr)) var(--session-splitter-size, 10px) minmax(0, 1fr);
+  overflow: hidden;
+  position: relative;
+}
+
+.workspace-session-shell.is-view-terminal .workspace-session-body,
+.workspace-session-shell.is-view-files .workspace-session-body {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .workspace-side {
@@ -584,8 +608,7 @@ p {
   content: none;
 }
 
-.workspace-left::before,
-.workspace-main::before {
+.workspace-session-shell::before {
   content: '';
   position: absolute;
   inset: 0;
@@ -597,15 +620,39 @@ p {
 }
 
 .workspace-left {
+  min-width: 0;
+  min-height: 0;
   display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
+  background: transparent;
+  position: relative;
   overflow: hidden;
 }
 
 .workspace-main {
+  min-width: 0;
+  min-height: 0;
   position: relative;
   display: grid;
+  background: transparent;
   overflow: hidden;
+}
+
+.workspace-session-body > .left-splitter {
+  border-radius: 0;
+  background: linear-gradient(
+    to right,
+    transparent calc(50% - 0.5px),
+    rgba(148, 163, 184, 0.34) calc(50% - 0.5px),
+    rgba(148, 163, 184, 0.34) calc(50% + 0.5px),
+    transparent calc(50% + 0.5px)
+  );
+}
+
+.workspace-session-body > .left-splitter:hover,
+.workspace-session-body > .left-splitter:focus-visible,
+.workspace-view.is-resizing .workspace-session-body > .left-splitter {
+  background: rgba(23, 107, 135, 0.1);
 }
 
 .workspace-main > * {
@@ -5834,7 +5881,11 @@ button.context-menu-item {
 
 @media (max-width: 940px) {
   .workspace-view {
-    grid-template-columns: var(--workspace-left, minmax(280px, 38vw)) 8px minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .workspace-session-body {
+    grid-template-columns: var(--workspace-left, minmax(240px, 38vw)) 8px minmax(0, 1fr);
   }
 
   .right-splitter,
@@ -5880,9 +5931,21 @@ button.context-menu-item {
   .workspace-view {
     height: 100%;
     grid-template-columns: 1fr;
-    grid-template-rows: minmax(210px, 42vh) minmax(260px, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     gap: 8px;
     padding: 8px;
+  }
+
+  .workspace-session-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(210px, 42vh) minmax(260px, 1fr);
+    gap: 8px;
+  }
+
+  .workspace-session-shell.is-view-terminal .workspace-session-body,
+  .workspace-session-shell.is-view-files .workspace-session-body {
+    grid-template-rows: minmax(0, 1fr);
+    gap: 0;
   }
 
   .canvas-board-view {
@@ -5987,6 +6050,10 @@ button.context-menu-item {
 
   .workspace-view {
     height: 100%;
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .workspace-session-body {
     grid-template-rows: minmax(210px, 44vh) minmax(260px, 1fr);
   }
 
@@ -6112,173 +6179,195 @@ body:not(.chemssh-theme-glass-blur) .settings-section {
   -webkit-backdrop-filter: none !important;
 }
 
-/* ── Plan A: Workspace Companion File Pane Tabs, Breadcrumb & Link Controls ── */
+/* ── Unified Workspace Session Tabbar, Breadcrumb & Sync Controls ── */
 
-.file-pane-tabbar {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  padding: 6px 8px 0;
-  border-bottom: 1px solid var(--panel-border);
-  background: rgba(248, 250, 252, 0.78);
-  overflow-x: auto;
-  scrollbar-width: none;
+.terminal-panel.has-external-tabbar {
+  border-radius: 0;
 }
 
-.file-pane-tabbar::-webkit-scrollbar {
-  display: none;
+.terminal-empty-session {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: #151b22;
 }
 
-.file-pane-tab {
+.terminal-empty-session-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 150px;
-  height: 28px;
-  padding: 0 9px;
-  border: 1px solid transparent;
-  border-bottom: none;
-  border-radius: 8px 8px 0 0;
-  background: rgba(255, 255, 255, 0.55);
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  user-select: none;
-  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
-}
-
-.file-pane-tab:hover {
-  background: rgba(255, 255, 255, 0.85);
-  color: var(--text-primary);
-}
-
-.file-pane-tab.is-active {
-  background: rgba(255, 255, 255, 0.96);
-  border-color: var(--panel-border);
-  color: var(--text-primary);
+  gap: 6px;
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #d7e1ea;
+  font-size: 13px;
   font-weight: 600;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.terminal-empty-session-btn:hover {
+  background: rgba(23, 107, 135, 0.28);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #ffffff;
+}
+
+.workspace-session-header .terminal-tabs.is-session-tabbar {
+  flex: 0 0 39px;
+  height: 39px;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 7px 10px 0;
+  border-bottom: 1px solid var(--panel-border);
+  background: linear-gradient(180deg, #fbfcfe 0%, #f1f5f9 100%);
+  color: var(--text-primary);
+}
+
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab-strip {
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab {
+  height: 32px;
+  min-width: 96px;
+  max-width: 210px;
+  flex: 0 1 180px;
+  padding: 0 6px 0 10px;
+  border: 1px solid rgba(148, 163, 184, 0.46);
+  border-bottom: none;
+  border-radius: 9px 9px 0 0;
+  background: #f7fafc;
+  color: #546273;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.86);
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab:hover {
+  background: #ffffff;
+  border-color: rgba(100, 116, 139, 0.55);
+  color: var(--text-primary);
+}
+
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab.is-active {
+  background: #ffffff;
+  border-color: rgba(148, 163, 184, 0.55);
+  border-top: 2px solid var(--accent);
+  color: var(--text-primary);
   position: relative;
   bottom: -1px;
   padding-bottom: 1px;
 }
 
-.file-pane-tab.is-companion .file-pane-tab-icon {
-  color: var(--accent);
-}
-
-.file-pane-tab.is-companion.is-unlinked .file-pane-tab-icon {
-  color: var(--color-warning, #c85f37);
-}
-
-.file-pane-tab.is-pinned .file-pane-tab-icon {
-  color: var(--success, #168a45);
-}
-
-.file-pane-tab.is-pinned.is-active {
-  border-top: 2px solid var(--success, #168a45);
-}
-
-.file-pane-tab.is-companion.is-active {
-  border-top: 2px solid var(--accent);
-}
-
-.file-pane-tab.is-companion.is-unlinked.is-active {
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab.is-unlinked.is-active {
   border-top-color: var(--color-warning, #c85f37);
 }
 
-.file-pane-tab.is-drop-target {
-  border-color: var(--accent);
-  background: rgba(23, 107, 135, 0.14);
-  color: var(--accent);
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab.is-connected .terminal-tab-label::before {
+  background: var(--success, #168a45);
 }
 
-.file-pane-tab-icon {
-  flex: 0 0 auto;
-  font-size: 13px;
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab-label::before {
+  background: #94a3b8;
 }
 
-.file-pane-tab-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.file-pane-tab-sync {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 18px;
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--accent);
-  cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
-}
-
-.file-pane-tab-sync:hover {
-  background: rgba(23, 107, 135, 0.12);
-  color: var(--accent-hover, #0f566d);
-}
-
-.file-pane-tab-close {
+.terminal-tab-unlinked-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  margin-left: 2px;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  color: var(--color-warning, #c85f37);
+  font-size: 12px;
 }
 
-.file-pane-tab-close:hover {
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab-close {
+  color: #64748b;
+}
+
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab-close:hover {
   background: rgba(239, 68, 68, 0.12);
   color: var(--danger);
 }
 
-.file-pane-tabbar-actions {
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab-tools {
+  align-items: center;
+  gap: 4px;
+  padding-bottom: 4px;
+  padding-left: 8px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab-new,
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab-settings {
+  width: 26px;
+  height: 26px;
+  border: 1px solid rgba(148, 163, 184, 0.36);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--text-secondary);
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab-large-wrap {
+  display: flex;
+  flex: 0 0 auto;
+  height: 26px;
+  align-items: center;
+  align-self: center;
+}
+
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab-new:hover,
+.workspace-session-header .terminal-tabs.is-session-tabbar .terminal-tab-settings:hover {
+  background: #ffffff;
+  border-color: rgba(23, 107, 135, 0.45);
+  color: var(--accent);
+}
+
+.session-view-switch {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  margin-left: auto;
-  padding-bottom: 3px;
-  flex: 0 0 auto;
+  padding: 2px;
+  margin: 0 2px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 8px;
+  background: rgba(241, 245, 249, 0.85);
 }
 
-.file-pane-tab-action {
+.session-view-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 24px;
-  height: 24px;
+  height: 22px;
   padding: 0;
-  border: 1px solid transparent;
+  border: none;
   border-radius: 6px;
   background: transparent;
-  color: var(--text-secondary);
+  color: #64748b;
   cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  transition: background var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
 }
 
-.file-pane-tab-action:hover {
-  background: rgba(255, 255, 255, 0.85);
-  border-color: var(--panel-border);
+.session-view-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.65);
+}
+
+.session-view-btn.is-active {
+  background: #ffffff;
   color: var(--accent);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+}
+
+.session-view-icon {
+  width: 14px;
+  height: 14px;
+  display: block;
 }
 
 .path-bar {
@@ -6393,14 +6482,59 @@ body:not(.chemssh-theme-glass-blur) .settings-section {
 .path-link-controls {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   flex: 0 0 auto;
+}
+
+.path-link-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.path-link-pill .el-icon {
+  font-size: 12px;
+}
+
+.path-link-pill.is-linked {
+  border-color: rgba(23, 107, 135, 0.42);
+  background: rgba(23, 107, 135, 0.12);
+  color: var(--accent);
+}
+
+.path-link-pill.is-linked:hover {
+  border-color: rgba(23, 107, 135, 0.6);
+  background: rgba(23, 107, 135, 0.18);
+}
+
+.path-link-pill.is-unlinked {
+  border-color: rgba(200, 95, 55, 0.42);
+  background: rgba(200, 95, 55, 0.12);
+  color: var(--color-warning, #c85f37);
+}
+
+.path-link-pill.is-unlinked:hover {
+  border-color: rgba(200, 95, 55, 0.62);
+  background: rgba(200, 95, 55, 0.18);
 }
 
 .path-link-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 26px;
   width: 26px;
   height: 26px;
   padding: 0;
@@ -6418,16 +6552,8 @@ body:not(.chemssh-theme-glass-blur) .settings-section {
   color: var(--accent);
 }
 
-.path-link-button.is-linked {
-  border-color: rgba(23, 107, 135, 0.45);
-  background: rgba(23, 107, 135, 0.12);
+.path-link-button.path-push-terminal {
   color: var(--accent);
-}
-
-.path-link-button.is-unlinked {
-  border-color: rgba(200, 95, 55, 0.4);
-  background: rgba(200, 95, 55, 0.1);
-  color: var(--color-warning, #c85f37);
 }
 
 .terminal-tab.is-file-drop-target {
@@ -6509,13 +6635,11 @@ body:not(.chemssh-theme-glass-blur) .settings-section {
   padding-bottom: 1px;
 }
 
-.preview-tab.is-dragging,
-.file-pane-tab.is-dragging {
+.preview-tab.is-dragging {
   opacity: 0.55;
 }
 
-.preview-tab.is-reorder-target,
-.file-pane-tab.is-reorder-target {
+.preview-tab.is-reorder-target {
   box-shadow: inset 2px 0 0 var(--accent);
   background: rgba(23, 107, 135, 0.1);
 }

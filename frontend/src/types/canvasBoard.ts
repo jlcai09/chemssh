@@ -46,6 +46,8 @@ export interface WorkspaceFileTabPreference {
   title?: string
 }
 
+export type WorkspaceSessionViewMode = 'both' | 'terminal' | 'files'
+
 export type PreviewAutoOpenSource = 'file-manager' | 'active-terminal' | 'terminal'
 
 export interface PreviewAutoOpenPreferences {
@@ -100,6 +102,7 @@ export interface ClientPreferences {
     currentPath?: string
     showHiddenFiles?: boolean
     activeWorkPanelId?: string
+    sessionViewMode?: WorkspaceSessionViewMode
     pinnedFileTabs?: WorkspaceFileTabPreference[]
     activeFileTabId?: string | null
     favoritePaths?: string[]

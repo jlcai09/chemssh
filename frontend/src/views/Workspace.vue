@@ -9,111 +9,16 @@
     @dragleave="handleWorkspaceDragLeave"
     @drop="handleWorkspaceDrop"
   >
-    <section ref="leftPaneRef" class="workspace-left">
-      <div class="file-pane-tabbar" role="tablist" :aria-label="t('filePane.tabsLabel')">
-        <button
-          class="file-pane-tab is-companion"
-          :class="{
-            'is-active': isCompanionActive,
-            'is-unlinked': !activeCompanionPane.linked,
-            'is-drop-target': dragOverFileTabId === COMPANION_TAB_ID
-          }"
-          type="button"
-          role="tab"
-          :aria-selected="isCompanionActive"
-          :title="companionTabTooltip"
-          @click="switchToFileTab(COMPANION_TAB_ID)"
-          @contextmenu.prevent="openFileTabContextMenu(COMPANION_TAB_ID, $event)"
-          @dragover="handleFileTabDragOver(COMPANION_TAB_ID, activeCompanionPane.path, $event)"
-          @dragleave="handleFileTabDragLeave(COMPANION_TAB_ID)"
-          @drop="handleFileTabDrop(COMPANION_TAB_ID, activeCompanionPane.path, $event)"
-        >
-          <el-icon class="file-pane-tab-icon">
-            <Link v-if="activeCompanionPane.linked" />
-            <Unlock v-else />
-          </el-icon>
-          <span class="file-pane-tab-label">{{ companionTabTitle }}</span>
-          <el-tooltip
-            v-if="canPushToTerminal"
-            :content="t('filePane.pushToTerminal')"
-            placement="bottom"
-            popper-class="chemssh-passive-tooltip"
-            :enterable="false"
-            :show-after="500"
-          >
-            <button
-              class="file-pane-tab-sync"
-              type="button"
-              :aria-label="t('filePane.pushToTerminal')"
-              @click.stop="syncActiveTerminalToFilePane"
-            >
-              <el-icon><Right /></el-icon>
-            </button>
-          </el-tooltip>
-        </button>
+    <div
+      ref="sessionShellRef"
+      class="workspace-session-shell"
+      :class="`is-view-${sessionViewMode}`"
+    >
+      <div ref="sessionHeaderRef" class="workspace-session-header" />
 
-        <div
-          v-for="pane in pinnedPanes"
-          :key="pane.id"
-          class="file-pane-tab is-pinned"
-          :class="{
-            'is-active': !isCompanionActive && activeFileTabId === pane.id,
-            'is-drop-target': dragOverFileTabId === pane.id,
-            'is-dragging': draggingFileTabId === pane.id,
-            'is-reorder-target': reorderTargetFileTabId === pane.id
-          }"
-          role="tab"
-          tabindex="0"
-          draggable="true"
-          :aria-selected="!isCompanionActive && activeFileTabId === pane.id"
-          :title="pane.path"
-          @click="switchToFileTab(pane.id)"
-          @auxclick.middle.prevent="handleClosePinnedTab(pane.id)"
-          @contextmenu.prevent="openFileTabContextMenu(pane.id, $event)"
-          @keydown.enter.prevent="switchToFileTab(pane.id)"
-          @keydown.space.prevent="switchToFileTab(pane.id)"
-          @dragstart="handleFileTabDragStart(pane.id, $event)"
-          @dragover="handleFileTabDragOver(pane.id, pane.path, $event)"
-          @dragleave="handleFileTabDragLeave(pane.id)"
-          @drop="handleFileTabDrop(pane.id, pane.path, $event)"
-          @dragend="handleFileTabDragEnd"
-        >
-          <el-icon class="file-pane-tab-icon">
-            <FolderOpened v-if="!isCompanionActive && activeFileTabId === pane.id" />
-            <Folder v-else />
-          </el-icon>
-          <span class="file-pane-tab-label">{{ pinnedTabTitle(pane) }}</span>
-          <button
-            class="file-pane-tab-close"
-            type="button"
-            :aria-label="t('filePane.closeTab')"
-            @click.stop="handleClosePinnedTab(pane.id)"
-          >
-            <el-icon><Close /></el-icon>
-          </button>
-        </div>
-
-        <div class="file-pane-tabbar-actions">
-          <el-tooltip
-            :content="t('filePane.newTab')"
-            placement="bottom"
-            popper-class="chemssh-passive-tooltip"
-            :enterable="false"
-            :show-after="500"
-          >
-            <button
-              class="file-pane-tab-action"
-              type="button"
-              :aria-label="t('filePane.newTab')"
-              @click="createIndependentFileTab"
-            >
-              <el-icon><Plus /></el-icon>
-            </button>
-          </el-tooltip>
-        </div>
-      </div>
-
-      <div class="path-bar" :class="{ 'is-editing': editingPath }">
+      <div class="workspace-session-body">
+        <section v-show="sessionViewMode !== 'terminal'" ref="leftPaneRef" class="workspace-left">
+          <div class="path-bar" :class="{ 'is-editing': editingPath }">
         <el-tooltip
           :content="t('filePane.goHome')"
           placement="bottom"
@@ -190,12 +95,12 @@
                   <span class="favorites-item-name">{{ pathLeafName(fav) || fav }}</span>
                   <span class="favorites-item-path">{{ formatRelativePathHint(fav) }}</span>
                 </button>
-                <el-tooltip :content="t('context.openInNewFileTab')" placement="top" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+                <el-tooltip :content="t('context.openInNewSessionTab')" placement="top" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
                   <button
                     class="favorites-item-action"
                     type="button"
-                    :aria-label="t('context.openInNewFileTab')"
-                    @click.stop="openFavoriteInFileTab(fav)"
+                    :aria-label="t('context.openInNewSessionTab')"
+                    @click.stop="openFavoriteInNewSessionTab(fav)"
                   >
                     <el-icon><FolderAdd /></el-icon>
                   </button>
@@ -265,32 +170,34 @@
           </button>
         </el-tooltip>
 
-        <div class="path-link-controls">
+        <div v-if="hasActiveSession" class="path-link-controls">
           <el-tooltip
-            v-if="isCompanionActive"
-            :content="activeCompanionPane.linked ? t('filePane.linkedTooltip') : t('filePane.unlinkedTooltip')"
+            :content="activePane.linked ? t('filePane.linkedTooltip') : t('filePane.unlinkedTooltip')"
             placement="bottom"
             popper-class="chemssh-passive-tooltip"
             :enterable="false"
             :show-after="500"
           >
             <button
-              class="path-link-button"
-              :class="activeCompanionPane.linked ? 'is-linked' : 'is-unlinked'"
+              class="path-link-pill"
+              :class="activePane.linked ? 'is-linked' : 'is-unlinked'"
               type="button"
-              :aria-pressed="activeCompanionPane.linked"
-              :aria-label="activeCompanionPane.linked ? t('filePane.linkedLabel') : t('filePane.unlinkedLabel')"
-              @click="toggleCompanionLink"
+              :aria-pressed="activePane.linked"
+              :aria-label="activePane.linked ? t('filePane.linkedLabel') : t('filePane.unlinkedLabel')"
+              @click="toggleSessionLink()"
             >
               <el-icon>
-                <Link v-if="activeCompanionPane.linked" />
+                <Link v-if="activePane.linked" />
                 <Unlock v-else />
               </el-icon>
+              <span class="path-link-pill-label">
+                {{ activePane.linked ? t('filePane.linkedLabel') : t('filePane.unlinkedLabel') }}
+              </span>
             </button>
           </el-tooltip>
 
           <el-tooltip
-            v-if="isCompanionActive && !activeCompanionPane.linked && canPullFromTerminal"
+            v-if="!activePane.linked && canPullFromTerminal"
             :content="t('filePane.pullFromTerminal')"
             placement="bottom"
             popper-class="chemssh-passive-tooltip"
@@ -307,6 +214,23 @@
             </button>
           </el-tooltip>
 
+          <el-tooltip
+            v-if="canPushToTerminal"
+            :content="t('filePane.pushToTerminal')"
+            placement="bottom"
+            popper-class="chemssh-passive-tooltip"
+            :enterable="false"
+            :show-after="500"
+          >
+            <button
+              class="path-link-button path-push-terminal"
+              type="button"
+              :aria-label="t('filePane.pushToTerminal')"
+              @click="syncActiveTerminalToFilePane"
+            >
+              <el-icon><Right /></el-icon>
+            </button>
+          </el-tooltip>
         </div>
       </div>
 
@@ -355,6 +279,7 @@
     </section>
 
     <div
+      v-show="sessionViewMode === 'both'"
       class="pane-splitter pane-splitter-vertical left-splitter"
       role="separator"
       :aria-label="t('resize.fileList')"
@@ -363,11 +288,13 @@
       @dblclick="resetColumnLayout"
     />
 
-    <section ref="mainPaneRef" class="workspace-main">
+    <section v-show="sessionViewMode !== 'files'" ref="mainPaneRef" class="workspace-main">
       <TerminalPanel
         ref="terminalPanelRef"
         class="workspace-terminal"
         workspace-mode
+        :tab-header-target="sessionHeaderRef"
+        :session-tab-meta="getSessionTabMeta"
         :initial-cwd="terminalInitialPath"
         :workspace-root="systemInfo?.workspace_root"
         :allow-outside-root="systemInfo?.allow_outside_root"
@@ -376,14 +303,83 @@
         :transfer-upload-handler="handleTerminalTransferUpload"
         :defer-init="!workspacePreferencesReady"
         :initial-bindings="workspaceTerminalBindings"
-        :workspace-follow-path="terminalCompanionFollowPath"
+        :workspace-follow-path="terminalSessionFollowPath"
         @tab-cwd-change="handleTerminalTabCwdChange"
         @tab-command-done="handleTerminalTabCommandDone"
         @active-tab-change="handleActiveTerminalTabChange"
-        @open-file-tab="handleOpenFileTabFromTerminal"
+        @tab-file-drop="handleSessionTabFileDrop"
+        @toggle-tab-link="toggleSessionLink"
         @binding-summary-change="saveWorkspaceTerminalBindings"
-      />
+      >
+        <template #tab-tools-extra>
+          <div class="session-view-switch" role="group" :aria-label="t('session.viewMode')">
+            <el-tooltip
+              :content="t('session.viewBoth')"
+              placement="bottom"
+              popper-class="chemssh-passive-tooltip"
+              :enterable="false"
+              :show-after="500"
+            >
+              <button
+                class="session-view-btn"
+                :class="{ 'is-active': sessionViewMode === 'both' }"
+                type="button"
+                :aria-pressed="sessionViewMode === 'both'"
+                :aria-label="t('session.viewBoth')"
+                @click="setSessionViewMode('both')"
+              >
+                <svg class="session-view-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.35" />
+                  <line x1="6.5" y1="2.5" x2="6.5" y2="13.5" stroke="currentColor" stroke-width="1.35" />
+                </svg>
+              </button>
+            </el-tooltip>
+            <el-tooltip
+              :content="t('session.viewTerminal')"
+              placement="bottom"
+              popper-class="chemssh-passive-tooltip"
+              :enterable="false"
+              :show-after="500"
+            >
+              <button
+                class="session-view-btn"
+                :class="{ 'is-active': sessionViewMode === 'terminal' }"
+                type="button"
+                :aria-pressed="sessionViewMode === 'terminal'"
+                :aria-label="t('session.viewTerminal')"
+                @click="setSessionViewMode('terminal')"
+              >
+                <svg class="session-view-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.35" />
+                  <path d="M4.5 6.2 7 8.1 4.5 10" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                  <line x1="8.2" y1="10" x2="11.5" y2="10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+              </button>
+            </el-tooltip>
+            <el-tooltip
+              :content="t('session.viewFiles')"
+              placement="bottom"
+              popper-class="chemssh-passive-tooltip"
+              :enterable="false"
+              :show-after="500"
+            >
+              <button
+                class="session-view-btn"
+                :class="{ 'is-active': sessionViewMode === 'files' }"
+                type="button"
+                :aria-pressed="sessionViewMode === 'files'"
+                :aria-label="t('session.viewFiles')"
+                @click="setSessionViewMode('files')"
+              >
+                <el-icon><FolderOpened /></el-icon>
+              </button>
+            </el-tooltip>
+          </div>
+        </template>
+      </TerminalPanel>
     </section>
+      </div>
+    </div>
 
     <div
       class="pane-splitter pane-splitter-vertical right-splitter"
@@ -492,7 +488,6 @@
             :workspace-root="systemInfo?.workspace_root"
             @open-workdir="openQueueWorkdir"
             @open-workdir-terminal="openQueueWorkdirTerminal"
-            @open-workdir-file-tab="openQueueWorkdirFileTab"
             @tail-job-log="handleTailJobLog"
           />
           <iframe
@@ -615,10 +610,10 @@
           class="context-menu-item"
           type="button"
           role="menuitem"
-          @click="openContextInNewFileTab"
+          @click="openContextInNewSessionTab"
         >
           <el-icon><FolderAdd /></el-icon>
-          <span>{{ t('context.openInNewFileTab') }}</span>
+          <span>{{ t('context.openInNewSessionTab') }}</span>
           <span />
         </button>
         <button
@@ -758,59 +753,6 @@
           </button>
         </FileContextSubmenu>
       </FileContextMenu>
-
-      <FileContextMenu v-if="fileTabContextMenu.visible && fileTabContextMenu.tabId" :x="fileTabContextMenu.x" :y="fileTabContextMenu.y">
-        <button class="context-menu-item" type="button" role="menuitem" @click="duplicateContextFileTab">
-          <el-icon><CopyDocument /></el-icon>
-          <span>{{ t('tabMenu.duplicate') }}</span>
-          <span />
-        </button>
-        <span class="context-menu-separator" role="separator" />
-        <button
-          class="context-menu-item is-danger"
-          type="button"
-          role="menuitem"
-          :disabled="!canCloseContextFileTab"
-          @click="closeContextFileTab"
-        >
-          <el-icon><Close /></el-icon>
-          <span>{{ t('tabMenu.close') }}</span>
-          <span />
-        </button>
-        <button
-          class="context-menu-item"
-          type="button"
-          role="menuitem"
-          :disabled="!canCloseRightContextFileTabs"
-          @click="closeRightContextFileTabs"
-        >
-          <span />
-          <span>{{ t('tabMenu.closeRight') }}</span>
-          <span />
-        </button>
-        <button
-          class="context-menu-item"
-          type="button"
-          role="menuitem"
-          :disabled="!canCloseOtherContextFileTabs"
-          @click="closeOtherContextFileTabs"
-        >
-          <span />
-          <span>{{ t('tabMenu.closeOthers') }}</span>
-          <span />
-        </button>
-        <button
-          class="context-menu-item is-danger"
-          type="button"
-          role="menuitem"
-          :disabled="pinnedPanes.length === 0"
-          @click="closeAllContextFileTabs"
-        >
-          <span />
-          <span>{{ t('tabMenu.closeAll') }}</span>
-          <span />
-        </button>
-      </FileContextMenu>
     </Teleport>
   </div>
 </template>
@@ -833,7 +775,6 @@ import {
   DocumentCopy,
   EditPen,
   Files,
-  Folder,
   FolderAdd,
   FolderOpened,
   Grid,
@@ -926,7 +867,7 @@ import {
   workspacePathOrRoot
 } from '../api/workspaceScope'
 import type { AsePreviewResponse, StructureSource } from '../types/structure'
-import type { CanvasTerminalTabBinding } from '../types/canvasBoard'
+import type { CanvasTerminalTabBinding, WorkspaceSessionViewMode } from '../types/canvasBoard'
 import type { QueueItem } from '../api/queue'
 import FilePreview, { type PreviewTabItem } from '../components/FilePreview.vue'
 import FileToolbar from '../components/FileToolbar.vue'
@@ -937,7 +878,7 @@ import TerminalPanel from '../components/terminal/TerminalPanel.vue'
 import { t } from '../i18n'
 import {
   buildPathBreadcrumbs,
-  COMPANION_TAB_ID,
+  mergeLegacyPinnedTabsIntoSessions,
   normalizeComparablePath,
   pathLeafName,
   useWorkspaceFilePanes,
@@ -978,20 +919,16 @@ const syncEvents = computed(() => systemStoreSyncEvents.value)
 const defaultDirectory = computed(() => systemInfo.value?.workspace_root ?? '')
 
 const {
-  companionPanes,
-  pinnedPanes,
+  sessionPanes,
   activeTerminalTabId,
-  activeFileTabId,
-  activeCompanionPane,
   activePane,
-  isCompanionActive,
   currentPath,
   listing,
   directoryLoadError,
   directoryHistory,
   selectedItems,
   selectedItem,
-  ensureCompanionPane,
+  ensureSessionPane,
   nextPaneRequestSerial,
   isCurrentPaneRequest,
   syncActiveMirrorsFromPane,
@@ -1000,14 +937,7 @@ const {
   applyPaneListing,
   applyPaneError,
   markPathStale,
-  openPinnedTab,
-  closePinnedTab,
-  closePinnedTabs,
-  reorderPinnedTab,
-  selectFileTab,
-  pruneCompanionPanes,
-  hydratePinnedTabs,
-  exportPinnedTabPreferences
+  pruneSessionPanes
 } = useWorkspaceFilePanes(defaultDirectory)
 
 const pathInput = ref('')
@@ -1092,7 +1022,7 @@ const terminalPanelRef = ref<{
   createTab: (cwd?: string) => Promise<void>
 } | null>(null)
 const terminalTabBindingsSummary = ref<CanvasTerminalTabBinding[]>([])
-const dragOverFileTabId = ref<string | null>(null)
+const sessionViewMode = ref<WorkspaceSessionViewMode>('both')
 const showHiddenFiles = ref(false)
 const workspaceTailLines = ref(20)
 const logCollapsed = ref(false)
@@ -1137,6 +1067,8 @@ type ContextMenuState = {
 }
 
 const workspaceRef = ref<HTMLElement | null>(null)
+const sessionShellRef = ref<HTMLElement | null>(null)
+const sessionHeaderRef = ref<HTMLElement | null>(null)
 const leftPaneRef = ref<HTMLElement | null>(null)
 const mainPaneRef = ref<HTMLElement | null>(null)
 const sidePaneRef = ref<HTMLElement | null>(null)
@@ -1180,17 +1112,7 @@ const activeTerminalSummary = computed(() =>
   null
 )
 const activeTerminalCwd = computed(() => activeTerminalSummary.value?.cwd ?? '')
-const companionTabTitle = computed(() => {
-  const activeTab = activeTerminalSummary.value
-  if (activeTab?.customTitle) return activeTab.customTitle
-  if (activeTab?.title) return activeTab.title
-  return pathLeafName(activeCompanionPane.value.path || currentPath.value) || t('filePane.companionTab')
-})
-const companionTabTooltip = computed(() => {
-  const path = activeCompanionPane.value.path || currentPath.value
-  const stateLabel = activeCompanionPane.value.linked ? t('filePane.linkedLabel') : t('filePane.unlinkedLabel')
-  return path ? `${companionTabTitle.value} (${stateLabel})\n${path}` : `${companionTabTitle.value} (${stateLabel})`
-})
+const hasActiveSession = computed(() => Boolean(activeTerminalTabId.value && sessionPanes.value[activeTerminalTabId.value]))
 const canPullFromTerminal = computed(() => {
   const termCwd = normalizeComparablePath(activeTerminalCwd.value)
   const panePath = normalizeComparablePath(currentPath.value)
@@ -1242,7 +1164,7 @@ const {
   resetSideLayout,
   notifyTerminalLayoutChanged,
   stopResize
-} = useWorkspaceLayout(workspaceRef, leftPaneRef, sidePaneRef, saveWorkspacePreferences, closeContextMenu)
+} = useWorkspaceLayout(workspaceRef, sessionShellRef, leftPaneRef, mainPaneRef, sidePaneRef, saveWorkspacePreferences, closeContextMenu)
 
 const {
   uploadState,
@@ -1261,32 +1183,41 @@ const {
 
 const workspaceTerminalBindings = computed<CanvasTerminalTabBinding[]>(() => {
   void workspacePreferencesVersion.value
-  const tabs = getClientPreferences().terminal?.tabs
-  if (!Array.isArray(tabs)) return []
+  const prefs = getClientPreferences()
+  const tabs = prefs.terminal?.tabs
   const workspaceRoot = systemInfo.value?.workspace_root ?? ''
-  const normalized: CanvasTerminalTabBinding[] = tabs.flatMap(item => {
-    if (!item || typeof item !== 'object') return []
-    const binding = item as Partial<CanvasTerminalTabBinding>
-    if (typeof binding.tabId !== 'string') return []
-    return [{
-      tabId: binding.tabId,
-      title: typeof binding.title === 'string' ? binding.title : '',
-      ...(typeof binding.customTitle === 'string' && binding.customTitle.trim() ? { customTitle: binding.customTitle.trim() } : {}),
-      cwd: typeof binding.cwd === 'string' ? binding.cwd : '',
-      syncMode: binding.syncMode === 'follow' || binding.syncMode === 'bidirectional' ? binding.syncMode : 'off',
-      boundFileManagerId: typeof binding.boundFileManagerId === 'string' ? binding.boundFileManagerId : null,
-      active: binding.active === true,
-      ...(typeof binding.filePanePath === 'string' && binding.filePanePath ? { filePanePath: binding.filePanePath } : {}),
-      ...(typeof binding.filePaneLinked === 'boolean' ? { filePaneLinked: binding.filePaneLinked } : {})
-    }]
-  })
-  return sanitizeTerminalTabs(normalized, workspaceRoot, systemInfo.value?.allow_outside_root) ?? []
+  const allowOutside = systemInfo.value?.allow_outside_root
+  const normalized: CanvasTerminalTabBinding[] = Array.isArray(tabs)
+    ? tabs.flatMap(item => {
+        if (!item || typeof item !== 'object') return []
+        const binding = item as Partial<CanvasTerminalTabBinding>
+        if (typeof binding.tabId !== 'string') return []
+        return [{
+          tabId: binding.tabId,
+          title: typeof binding.title === 'string' ? binding.title : '',
+          ...(typeof binding.customTitle === 'string' && binding.customTitle.trim() ? { customTitle: binding.customTitle.trim() } : {}),
+          cwd: typeof binding.cwd === 'string' ? binding.cwd : '',
+          syncMode: binding.syncMode === 'follow' || binding.syncMode === 'bidirectional' ? binding.syncMode : 'off',
+          boundFileManagerId: typeof binding.boundFileManagerId === 'string' ? binding.boundFileManagerId : null,
+          active: binding.active === true,
+          ...(typeof binding.filePanePath === 'string' && binding.filePanePath ? { filePanePath: binding.filePanePath } : {}),
+          ...(typeof binding.filePaneLinked === 'boolean' ? { filePaneLinked: binding.filePaneLinked } : {})
+        }]
+      })
+    : []
+  const sanitized = sanitizeTerminalTabs(normalized, workspaceRoot, allowOutside) ?? []
+  const legacyPinned = prefs.workspace?.pinnedFileTabs
+  if (!Array.isArray(legacyPinned) || legacyPinned.length === 0) return sanitized
+  const allowedPinned = legacyPinned.filter(
+    item => item && typeof item.path === 'string' && (allowOutside || isPathInsideWorkspace(item.path, workspaceRoot))
+  )
+  return mergeLegacyPinnedTabsIntoSessions(sanitized, allowedPinned, prefs.workspace?.activeFileTabId).tabs
 })
 
 function persistWorkspaceTerminalBindings(summary = terminalTabBindingsSummary.value) {
   if (!workspacePreferencesReady.value || summary.length === 0) return
   const enriched: CanvasTerminalTabBinding[] = summary.map(item => {
-    const pane = companionPanes.value[item.tabId]
+    const pane = sessionPanes.value[item.tabId]
     return {
       ...item,
       ...(pane?.path ? { filePanePath: pane.path } : {}),
@@ -1306,17 +1237,20 @@ function saveWorkspaceTerminalBindings(summary: CanvasTerminalTabBinding[]) {
   const aliveIds = new Set<string>()
   for (const item of summary) {
     aliveIds.add(item.tabId)
-    if (!companionPanes.value[item.tabId]) {
+    if (!sessionPanes.value[item.tabId]) {
       const saved = savedMap.get(item.tabId)
       const initialPanePath = saved?.filePanePath || item.cwd || defaultDirectory.value
       const initialLinked = saved?.filePaneLinked ?? true
-      ensureCompanionPane(item.tabId, initialPanePath, initialLinked)
+      ensureSessionPane(item.tabId, initialPanePath, initialLinked)
     }
   }
-  pruneCompanionPanes(aliveIds)
+  pruneSessionPanes(aliveIds)
   previewAutoOpenTerminals.value = previewAutoOpenTerminalOptions(summary)
   maybeAutoOpenFromTerminalBindings(summary)
   persistWorkspaceTerminalBindings(summary)
+  if ((getClientPreferences().workspace?.pinnedFileTabs?.length ?? 0) > 0) {
+    saveWorkspacePreferences()
+  }
 }
 
 function previewAutoOpenTerminalOptions(bindings: CanvasTerminalTabBinding[]): PreviewAutoOpenTerminalOption[] {
@@ -1421,7 +1355,7 @@ function applyWorkspacePreferences() {
   previewAutoOpenSettings.value = normalizePreviewAutoOpenSettings(getClientPreferences().preview?.autoOpen)
   previewAutoOpenTerminals.value = previewAutoOpenTerminalOptions(workspaceTerminalBindings.value)
   for (const tab of workspaceTerminalBindings.value) {
-    ensureCompanionPane(tab.tabId, tab.filePanePath || tab.cwd, tab.filePaneLinked ?? true)
+    ensureSessionPane(tab.tabId, tab.filePanePath || tab.cwd, tab.filePaneLinked ?? true)
   }
   const activeSavedTerminal = workspaceTerminalBindings.value.find(tab => tab.active) ?? workspaceTerminalBindings.value[0]
   if (activeSavedTerminal && !activeTerminalTabId.value) {
@@ -1434,7 +1368,9 @@ function applyWorkspacePreferences() {
   sideQueueHeight.value = typeof workspace.queueHeight === 'number' ? workspace.queueHeight : null
   showHiddenFiles.value = Boolean(workspace.showHiddenFiles)
   favoritePaths.value = Array.isArray(workspace.favoritePaths) ? [...workspace.favoritePaths] : []
-  hydratePinnedTabs(workspace.pinnedFileTabs, workspace.activeFileTabId)
+  if (workspace.sessionViewMode === 'both' || workspace.sessionViewMode === 'terminal' || workspace.sessionViewMode === 'files') {
+    sessionViewMode.value = workspace.sessionViewMode
+  }
   if (workspace.activeWorkPanelId && workPanels.value.some(panel => panel.id === workspace.activeWorkPanelId)) {
     activeWorkPanelId.value = workspace.activeWorkPanelId
   }
@@ -1455,8 +1391,9 @@ function saveWorkspacePreferences() {
       currentPath: currentPath.value,
       showHiddenFiles: showHiddenFiles.value,
       activeWorkPanelId: activeWorkPanelId.value,
-      pinnedFileTabs: exportPinnedTabPreferences(),
-      activeFileTabId: activeFileTabId.value === COMPANION_TAB_ID ? null : activeFileTabId.value,
+      sessionViewMode: sessionViewMode.value,
+      pinnedFileTabs: [],
+      activeFileTabId: null,
       favoritePaths: [...favoritePaths.value]
     }
   }).catch(() => undefined)
@@ -1742,10 +1679,6 @@ function scrollBreadcrumbToEnd() {
   })
 }
 
-function pinnedTabTitle(pane: FilePaneContext) {
-  return pane.title || pathLeafName(pane.path) || t('filePane.pinnedTab')
-}
-
 function startPathEdit() {
   if (editingPath.value) return
   pathInput.value = currentPath.value
@@ -1797,7 +1730,7 @@ async function loadDirectory(
   if (pane.id === activePane.value.id) directoryRefresh.cancel()
   const previousPath = pane.path
   const serial = nextPaneRequestSerial(pane.id)
-  const syncTerminal = options.syncTerminal !== false && pane.kind === 'companion' && pane.linked && pane.ownerTerminalTabId
+  const syncTerminal = options.syncTerminal !== false && pane.linked && pane.ownerTerminalTabId
   if (syncTerminal) companionNavigationSerials.set(pane.id, serial)
   const isVisible = () => pane.id === activePane.value.id
   if (!options.silent) paneLoadingRequests.value.set(pane.id, serial)
@@ -1864,12 +1797,7 @@ async function openQueueWorkdir(path: string) {
 
 function openQueueWorkdirTerminal(path: string) {
   if (!path) return
-  void terminalPanelRef.value?.createTab(path)
-}
-
-function openQueueWorkdirFileTab(path: string) {
-  if (!path) return
-  handleOpenFileTabFromTerminal(path)
+  void createSessionTab(path)
 }
 
 async function handleTailJobLog(job: QueueItem) {
@@ -1938,8 +1866,34 @@ function removeFavoritePath(path: string) {
   saveWorkspacePreferences()
 }
 
-function openFavoriteInFileTab(path: string) {
-  handleOpenFileTabFromTerminal(path)
+function openFavoriteInNewSessionTab(path: string) {
+  void createSessionTab(path)
+}
+
+async function createSessionTab(path?: string) {
+  const targetPath = path
+    ? workspacePathOrRoot(path, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root)
+    : undefined
+  await terminalPanelRef.value?.createTab(targetPath || undefined)
+}
+
+function setSessionViewMode(mode: WorkspaceSessionViewMode) {
+  if (sessionViewMode.value === mode) return
+  sessionViewMode.value = mode
+  saveWorkspacePreferences()
+  void nextTick(() => {
+    notifyTerminalLayoutChanged()
+    if (mode !== 'terminal') scrollBreadcrumbToEnd()
+  })
+}
+
+function getSessionTabMeta(tabId: string) {
+  const pane = sessionPanes.value[tabId]
+  if (!pane) return null
+  return {
+    unlinked: !pane.linked,
+    filePath: pane.path
+  }
 }
 
 function goHomeDirectory() {
@@ -2035,45 +1989,28 @@ async function activatePaneView(pane: FilePaneContext, expectedPath?: string) {
   }
 }
 
-function switchToFileTab(id: string) {
-  const pane = selectFileTab(id, fileTreeRef.value?.getScrollTop())
-  saveWorkspacePreferences()
-  void activatePaneView(pane)
-}
-
-function createIndependentFileTab() {
-  const targetPath = currentPath.value || defaultDirectory.value
-  captureActivePaneViewState(fileTreeRef.value?.getScrollTop())
-  const pane = openPinnedTab(targetPath, { activate: true, id: `pinned_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}` })
-  saveWorkspacePreferences()
-  void activatePaneView(pane, targetPath)
-}
-
-function handleOpenFileTabFromTerminal(path: string) {
-  const targetPath = workspacePathOrRoot(path, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root)
-  if (!targetPath) return
-  captureActivePaneViewState(fileTreeRef.value?.getScrollTop())
-  const pane = openPinnedTab(targetPath, { activate: true })
-  saveWorkspacePreferences()
-  void activatePaneView(pane, targetPath)
-}
-
-function handleClosePinnedTab(id: string) {
-  const switchedTo = closePinnedTab(id)
-  saveWorkspacePreferences()
-  if (switchedTo) {
-    void activatePaneView(switchedTo)
-  }
-}
-
-function toggleCompanionLink() {
-  const pane = activeCompanionPane.value
+function toggleSessionLink(tabId?: string) {
+  const targetId = tabId || activeTerminalTabId.value
+  const pane = targetId ? sessionPanes.value[targetId] : activePane.value
+  if (!pane) return
   pane.linked = !pane.linked
   persistWorkspaceTerminalBindings()
   if (pane.linked) {
-    const termCwd = activeTerminalCwd.value
+    const termCwd = targetId
+      ? (terminalPanelRef.value?.getTabCwd(targetId) || terminalTabBindingsSummary.value.find(tab => tab.tabId === targetId)?.cwd || '')
+      : activeTerminalCwd.value
     if (termCwd && normalizeComparablePath(termCwd) !== normalizeComparablePath(pane.path)) {
-      void loadDirectory(termCwd, { recordHistory: true, syncTerminal: false, targetPane: pane })
+      if (pane.id === activePane.value.id) {
+        void loadDirectory(termCwd, { recordHistory: true, syncTerminal: false, targetPane: pane })
+      } else {
+        if (pane.path) {
+          pane.history = [pane.path, ...pane.history.filter(item => item !== pane.path)].slice(0, 20)
+        }
+        pane.path = termCwd
+        pane.listing = null
+        pane.stale = true
+        persistWorkspaceTerminalBindings()
+      }
     }
   }
 }
@@ -2091,8 +2028,8 @@ function syncActiveTerminalToFilePane() {
   terminalPanelRef.value?.syncTabCwd(tabId, targetPath)
 }
 
-function terminalCompanionFollowPath(tabId: string) {
-  const pane = companionPanes.value[tabId]
+function terminalSessionFollowPath(tabId: string) {
+  const pane = sessionPanes.value[tabId]
   if (pane) return pane.linked ? pane.path : null
   const saved = workspaceTerminalBindings.value.find(item => item.tabId === tabId)
   return saved?.filePaneLinked !== false ? saved?.filePanePath ?? null : null
@@ -2103,21 +2040,19 @@ function handleActiveTerminalTabChange(tabId: string | null, cwd: string) {
   activeTerminalTabId.value = tabId
   if (!tabId) return
   const saved = workspaceTerminalBindings.value.find(item => item.tabId === tabId)
-  const pane = ensureCompanionPane(
+  const pane = ensureSessionPane(
     tabId,
     saved?.filePanePath || cwd || defaultDirectory.value,
     saved?.filePaneLinked ?? true
   )
-  if (activeFileTabId.value === COMPANION_TAB_ID) {
-    void activatePaneView(pane)
-  }
+  void activatePaneView(pane)
 }
 
 function handleTerminalTabCwdChange(tabId: string, path: string) {
-  const pane = ensureCompanionPane(tabId, path, true)
+  const pane = ensureSessionPane(tabId, path, true)
   if (!pane.linked || companionNavigationSerials.has(pane.id)) return
   if (normalizeComparablePath(pane.path) === normalizeComparablePath(path)) return
-  if (activeFileTabId.value === COMPANION_TAB_ID && activeTerminalTabId.value === tabId) {
+  if (activeTerminalTabId.value === tabId) {
     void loadDirectory(path, { recordHistory: true, syncTerminal: false, targetPane: pane })
     return
   }
@@ -2134,9 +2069,9 @@ function handleTerminalTabCommandDone(tabId: string, path: string) {
   const targetPath = workspacePathOrRoot(path, systemInfo.value?.workspace_root, systemInfo.value?.allow_outside_root)
   if (!targetPath) return
   markPathStale(targetPath)
-  const companion = companionPanes.value[tabId]
-  if (companion && normalizeComparablePath(companion.path) === normalizeComparablePath(targetPath)) {
-    companion.stale = true
+  const sessionPane = sessionPanes.value[tabId]
+  if (sessionPane && normalizeComparablePath(sessionPane.path) === normalizeComparablePath(targetPath)) {
+    sessionPane.stale = true
   }
   if (
     activePane.value.stale &&
@@ -2153,155 +2088,12 @@ function handleTerminalTabCommandDone(tabId: string, path: string) {
   }
 }
 
-const FILE_TAB_DRAG_MIME = 'application/x-chemssh-file-tab'
-const draggingFileTabId = ref<string | null>(null)
-const reorderTargetFileTabId = ref<string | null>(null)
-const fileTabContextMenu = ref<{ visible: boolean; x: number; y: number; tabId: string | null }>({
-  visible: false,
-  x: 0,
-  y: 0,
-  tabId: null
-})
-
-const contextFileTabPinnedIndex = computed(() =>
-  fileTabContextMenu.value.tabId && fileTabContextMenu.value.tabId !== COMPANION_TAB_ID
-    ? pinnedPanes.value.findIndex(pane => pane.id === fileTabContextMenu.value.tabId)
-    : -1
-)
-const canCloseContextFileTab = computed(() => contextFileTabPinnedIndex.value >= 0)
-const canCloseRightContextFileTabs = computed(() => {
-  if (!fileTabContextMenu.value.tabId) return false
-  if (fileTabContextMenu.value.tabId === COMPANION_TAB_ID) return pinnedPanes.value.length > 0
-  return contextFileTabPinnedIndex.value >= 0 && contextFileTabPinnedIndex.value < pinnedPanes.value.length - 1
-})
-const canCloseOtherContextFileTabs = computed(() => {
-  if (!fileTabContextMenu.value.tabId) return false
-  if (fileTabContextMenu.value.tabId === COMPANION_TAB_ID) return pinnedPanes.value.length > 0
-  return pinnedPanes.value.length > 1
-})
-
-function openFileTabContextMenu(tabId: string, event: MouseEvent) {
-  closeContextMenu()
-  fileTabContextMenu.value = { visible: true, x: event.clientX, y: event.clientY, tabId }
-}
-
-function closeFileTabContextMenu() {
-  if (!fileTabContextMenu.value.visible) return
-  fileTabContextMenu.value = { visible: false, x: 0, y: 0, tabId: null }
-}
-
-function duplicateContextFileTab() {
-  const tabId = fileTabContextMenu.value.tabId
-  closeFileTabContextMenu()
-  if (!tabId) return
-  const sourcePath = tabId === COMPANION_TAB_ID
-    ? (activeCompanionPane.value.path || defaultDirectory.value)
-    : (pinnedPanes.value.find(pane => pane.id === tabId)?.path || defaultDirectory.value)
-  if (!sourcePath) return
-  captureActivePaneViewState(fileTreeRef.value?.getScrollTop())
-  const pane = openPinnedTab(sourcePath, {
-    activate: true,
-    id: `pinned_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-    insertAfterId: tabId
-  })
-  saveWorkspacePreferences()
-  void activatePaneView(pane, sourcePath)
-}
-
-function handleClosePinnedTabs(ids: string[]) {
-  const switchedTo = closePinnedTabs(ids)
-  saveWorkspacePreferences()
-  if (switchedTo) {
-    void activatePaneView(switchedTo)
-  }
-}
-
-function closeContextFileTab() {
-  const tabId = fileTabContextMenu.value.tabId
-  closeFileTabContextMenu()
-  if (!tabId || tabId === COMPANION_TAB_ID) return
-  handleClosePinnedTab(tabId)
-}
-
-function closeRightContextFileTabs() {
-  const tabId = fileTabContextMenu.value.tabId
-  closeFileTabContextMenu()
-  if (!tabId) return
-  if (tabId === COMPANION_TAB_ID) {
-    handleClosePinnedTabs(pinnedPanes.value.map(pane => pane.id))
-    return
-  }
-  const index = pinnedPanes.value.findIndex(pane => pane.id === tabId)
-  if (index < 0 || index >= pinnedPanes.value.length - 1) return
-  handleClosePinnedTabs(pinnedPanes.value.slice(index + 1).map(pane => pane.id))
-}
-
-function closeOtherContextFileTabs() {
-  const tabId = fileTabContextMenu.value.tabId
-  closeFileTabContextMenu()
-  if (!tabId) return
-  if (tabId === COMPANION_TAB_ID) {
-    handleClosePinnedTabs(pinnedPanes.value.map(pane => pane.id))
-    return
-  }
-  handleClosePinnedTabs(pinnedPanes.value.filter(pane => pane.id !== tabId).map(pane => pane.id))
-}
-
-function closeAllContextFileTabs() {
-  closeFileTabContextMenu()
-  handleClosePinnedTabs(pinnedPanes.value.map(pane => pane.id))
-}
-
-function handleFileTabDragStart(tabId: string, event: DragEvent) {
-  if (!event.dataTransfer) return
-  draggingFileTabId.value = tabId
-  event.dataTransfer.effectAllowed = 'move'
-  event.dataTransfer.setData(FILE_TAB_DRAG_MIME, tabId)
-}
-
-function handleFileTabDragEnd() {
-  draggingFileTabId.value = null
-  reorderTargetFileTabId.value = null
-}
-
-function handleFileTabDragOver(tabId: string, targetPath: string, event: DragEvent) {
-  const types = Array.from(event.dataTransfer?.types ?? [])
-  if (types.includes(FILE_TAB_DRAG_MIME)) {
-    if (tabId === COMPANION_TAB_ID || tabId === draggingFileTabId.value) return
-    event.preventDefault()
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
-    reorderTargetFileTabId.value = tabId
-    return
-  }
-  if (!targetPath || !hasChemSSHFileDrag(event)) return
-  if (normalizeComparablePath(targetPath) === normalizeComparablePath(currentPath.value)) return
-  event.preventDefault()
-  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
-  dragOverFileTabId.value = tabId
-}
-
-function handleFileTabDragLeave(tabId: string) {
-  if (dragOverFileTabId.value === tabId) dragOverFileTabId.value = null
-  if (reorderTargetFileTabId.value === tabId) reorderTargetFileTabId.value = null
-}
-
-async function handleFileTabDrop(tabId: string, targetPath: string, event: DragEvent) {
-  if (dragOverFileTabId.value === tabId) dragOverFileTabId.value = null
-  if (reorderTargetFileTabId.value === tabId) reorderTargetFileTabId.value = null
-  const sourceTabId = event.dataTransfer?.getData(FILE_TAB_DRAG_MIME)
-  if (sourceTabId) {
-    draggingFileTabId.value = null
-    if (tabId === COMPANION_TAB_ID || sourceTabId === tabId) return
-    event.preventDefault()
-    if (reorderPinnedTab(sourceTabId, tabId)) {
-      saveWorkspacePreferences()
-    }
-    return
-  }
+async function handleSessionTabFileDrop(tabId: string, event: DragEvent) {
+  const targetPane = sessionPanes.value[tabId]
+  const targetPath = targetPane?.path || terminalPanelRef.value?.getTabCwd(tabId) || ''
   const payload = readChemSSHFileDrag(event.dataTransfer)
   if (!payload || payload.items.length === 0 || !targetPath) return
   if (normalizeComparablePath(targetPath) === normalizeComparablePath(currentPath.value)) return
-  event.preventDefault()
   try {
     const prepared = await prepareMoveEntries(payload.items, {
       targetPath,
@@ -3042,14 +2834,11 @@ async function openContextAsFolder() {
   await loadDirectory(item.path, { recordHistory: true })
 }
 
-function openContextInNewFileTab() {
+function openContextInNewSessionTab() {
   const item = contextMenu.value.item
   if (!item || item.type !== 'directory') return
   closeContextMenu()
-  captureActivePaneViewState(fileTreeRef.value?.getScrollTop())
-  const pane = openPinnedTab(item.path, { activate: true })
-  saveWorkspacePreferences()
-  void activatePaneView(pane, item.path)
+  void createSessionTab(item.path)
 }
 
 function sendContextItemToCanvas() {
@@ -3107,7 +2896,6 @@ function normalizeRemotePath(path: string) {
 }
 
 function closeContextMenu(event?: Event) {
-  closeFileTabContextMenu()
   if (!contextMenu.value.visible) return
 
   if (event?.type === 'scroll') {
@@ -3138,6 +2926,7 @@ function handleGlobalKeydown(event: KeyboardEvent) {
     return
   }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'l') {
+    if (sessionViewMode.value === 'terminal') return
     const target = event.target instanceof HTMLElement ? event.target : null
     if (target && (target.closest('.xterm') || target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
       return
@@ -3147,6 +2936,7 @@ function handleGlobalKeydown(event: KeyboardEvent) {
     return
   }
   if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key === '/') {
+    if (sessionViewMode.value === 'terminal') return
     const target = event.target instanceof HTMLElement ? event.target : null
     if (target && (target.closest('.xterm') || target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
       return

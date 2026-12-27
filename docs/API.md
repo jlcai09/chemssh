@@ -682,7 +682,9 @@ Debug 诊断事件类型仅在后端以 `--debug` 启动，或配置 `server.deb
 
 前端封装：`frontend/src/api/structures.ts` 的 `streamStructureFramesBinary()`（优先，原生 `CWS1` 二进制流，返回 `404`/`405` 自动回退）与 `streamStructureFrames()`（SSE 兼容实现），`onChunk` 回调均直接接收 `parseStructureBinaryChunk()` 解码后的二进制块。单帧、JSON 块和二进制块读取函数的末尾参数均支持 `{ signal?: AbortSignal }`。
 
-`MoleculeViewer.vue` 的按需帧缓存单窗口上限为 1.5 GiB，整轨迹预分配单窗口上限仍为 1 GiB，两者共用同一页面的 2 GiB 估算缓存预算。固定拓扑且预算足够时保留 dense store（切帧直接返回零拷贝 `CompactAseFrame` 视图，`tags`/`fixedMask` 仅在收到非空块时惰性分配）并启用流式全量预取；超预算、JSON 或可变拓扑使用有界紧凑 TypedArray LRU 帧池与双向低水位预热，不全量预取。若固定拓扑轨迹在流式或按需读取中途收到 `variable-atoms-v1` 块，前端会自动释放 dense store 并平滑降级到按需 LRU。滑块拖动与能量曲线点击跳帧优先发起 `count=1` 轻请求，停稳 140 ms 后再触发双向块预热；当 `preview.has_global_metrics=true` 时，迷你曲线直接消费 `GET /api/structures/ase/metrics` 的全轨迹 Min-Max 降采样序列，显示当前帧竖线并支持点击最低点一键跳转。
+`MoleculeViewer.vue` 的按需帧缓存单窗口上限为 1.5 GiB，整轨迹预分配单窗口上限仍为 1 GiB，两者共用同一页面的 2 GiB 估算缓存预算。固定拓扑且预算足够时保留 dense store（切帧直接返回零拷贝 `CompactAseFrame` 视图，`tags`/`fixedMask` 仅在收到非空块时惰性分配）并启用流式全量预取；超预算、JSON 或可变拓扑使用有界紧凑 TypedArray LRU 帧池与双向低水位预热，不全量预取。若固定拓扑轨迹在流式或按需读取中途收到 `variable-atoms-v1` 块，前端会自动释放 dense store 并平滑降级到按需 LRU。当 `preview.has_global_metrics=true` 时，迷你曲线直接消费 `GET /api/structures/ase/metrics` 的全轨迹 Min-Max 降采样序列，显示当前帧竖线并支持点击最低点一键跳转。
+
+按需 LRU 和弱网稀疏骨架加载完成后的预热都以当前帧为中心。两侧分别检查连续缓存，少于半块时从缺口各自补一块（默认每侧最多 128 帧），每侧至多一个在途请求。正序从块头、倒序从块尾复用在途请求。若后端只返回升序块的前缀，倒序会按实际帧数向靠近当前帧的一端补读一次。滑块远跳和曲线跳帧优先请求 `count=1`，停稳 140 ms 后预热；正反向单步不等待防抖。
 
 前台跳帧从目标索引发起请求，并使用响应实际 count 判断覆盖；旧请求在切换目标、结构或卸载时取消并通过代次隔离。后台块只有覆盖当前显示帧时才触发当前场景更新。主动关闭流式连接与自然 done/error 都会收束连接，不依赖额外轮询定时器。
 
@@ -754,7 +756,7 @@ Debug 诊断事件类型仅在后端以 `--debug` 启动，或配置 `server.deb
 
 多帧显示规则批量预取接口，接收与单帧接口相同的规则集和 `frame_indices: number[]`（后端自动去重并按首次出现顺序返回，去重后单次最多 64 帧），一次请求内复用文件句柄与 `FragmentGraph` LRU 缓存并支持请求取消，返回 `AseDynamicDisplayBatchResponse`（`{ frames: AseDynamicDisplayResponse[] }`）。
 
-前端封装：`frontend/src/api/structures.ts` 的 `evaluateStructureDynamicDisplayBatch(source, payload, options?)`。`MoleculeViewer.vue` 在启用需要后端拓扑计算的动态规则播放/拖动轨迹时，会按前瞻滑窗后台批量预取后续帧的 `atom_modes` 并缓存（上限 512 帧），命中缓存或本地直算时在 `setFrame(index, atomModes)` 单次提交中完成渲染，同时跳过隐藏/纯球形原子的成键估算并在 `ThreeStructureRenderer.ts` 中复用各元素 `InstancedMesh` 池。
+前端封装：`frontend/src/api/structures.ts` 的 `evaluateStructureDynamicDisplayBatch(source, payload, options?)`。`MoleculeViewer.vue` 在启用需要后端拓扑计算的动态规则播放/拖动轨迹时，会从当前帧向两侧由近及远批量预取缺失的 `atom_modes`（每批最多 16 帧，缓存上限 512 帧），命中缓存或本地直算时在 `setFrame(index, atomModes)` 单次提交中完成渲染，同时跳过隐藏/纯球形原子的成键估算并在 `ThreeStructureRenderer.ts` 中复用各元素 `InstancedMesh` 池。
 
 结构预览器交互约定：
 - 打开或切换结构时，有可用晶胞的首个显示帧默认启用「按原子包裹」。无有效晶胞时关闭包裹。切换有晶胞的轨迹帧时保留手动选择，显示变换不修改原始坐标。
@@ -952,6 +954,17 @@ Debug 诊断事件类型仅在后端以 `--debug` 启动，或配置 `server.deb
 ## 终端
 
 终端后端接口见 `frontend/src/api/terminal.ts` 和 `crates/chemssh-server/src/api/terminal.rs`。前端组件为 `frontend/src/components/terminal/TerminalPanel.vue`。
+
+### 工作台统一会话标签（文件管理器 + 终端）
+
+- 在工作台（`frontend/src/views/Workspace.vue`）中，文件管理器与终端合并在同一会话容器内并共享顶部会话标签栏；右侧预览/队列/插件面板保持独立。
+- 每个会话标签严格对应 **1 个文件管理器上下文 + 1 个终端会话**（1:1），各自维护目录历史、选中项、滚动位置和目录同步开关（`filePaneLinked`，默认 `true`）。
+- 文件路径栏右侧提供显式 `同步 / 独立` 切换按钮：
+  - `同步`（默认）：文件管理器切目录会同步当前会话终端（遵循静默 CD / `cd` 规则），终端 `cd` 也会自动同步文件管理器。
+  - `独立`：两者互不干扰，会话标签显示独立图标；当目录不一致时，路径栏右侧显式出现「文件跟随终端（`←`）」与「终端切至此（`→`）」按钮；重新开启同步时默认将文件管理器对齐到终端当前目录。
+- 会话标签栏右侧提供 3 态布局切换（`文件 + 终端` / `仅终端` / `仅文件`，持久化在 `workspace.sessionViewMode`），切换视图仅控制显隐而不销毁终端会话。
+- 拖拽约定：将文件拖到**终端主体**仍按原协议插入绝对路径文本；拖到其他**会话标签**则将文件移动到该会话当前目录。
+- 历史偏好中的独立文件标签（`workspace.pinnedFileTabs`）会在升级后自动合并为会话标签并清空旧字段；画板模式（`CanvasBoard.vue`）下的 `TerminalPanel`（`workspaceMode=false`）保持原有独立多终端与绑定逻辑不变。
 
 终端会话按浏览器 client id 轻量隔离。前端通过 `frontend/src/api/clientSession.ts` 在 `localStorage` 中保存 `chemssh.clientId.v1`，并在终端 HTTP 请求中发送：
 

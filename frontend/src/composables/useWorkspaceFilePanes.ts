@@ -1,8 +1,7 @@
 import { computed, ref, shallowRef, type Ref } from 'vue'
 import type { DirectoryListing, FileItem } from '../api/files'
-import { newIdToken, type WorkspaceFileTabPreference } from '../types/canvasBoard'
+import type { CanvasTerminalTabBinding, WorkspaceFileTabPreference } from '../types/canvasBoard'
 
-export const COMPANION_TAB_ID = '__companion__'
 const DIRECTORY_HISTORY_LIMIT = 20
 
 export type FilePaneLoadError = {
@@ -13,10 +12,8 @@ export type FilePaneLoadError = {
 
 export type FilePaneContext = {
   id: string
-  kind: 'companion' | 'pinned'
   ownerTerminalTabId: string | null
   path: string
-  title?: string
   linked: boolean
   history: string[]
   listing: DirectoryListing | null
@@ -105,12 +102,75 @@ export function buildPathBreadcrumbs(
   return segments
 }
 
+/**
+ * Migrate legacy independent pinned file tabs into unified session tab bindings
+ * so existing users keep their open folders as 1:1 session tabs after upgrade.
+ */
+export function mergeLegacyPinnedTabsIntoSessions(
+  existingTabs: CanvasTerminalTabBinding[],
+  legacyPinnedTabs: WorkspaceFileTabPreference[] | undefined,
+  legacyActiveFileTabId?: string | null
+): { tabs: CanvasTerminalTabBinding[]; migrated: boolean } {
+  if (!Array.isArray(legacyPinnedTabs) || legacyPinnedTabs.length === 0) {
+    return { tabs: existingTabs, migrated: false }
+  }
+  const result = existingTabs.map(tab => ({ ...tab }))
+  const existingIds = new Set(result.map(tab => tab.tabId))
+  const existingPaths = new Set(
+    result.flatMap(tab => [
+      normalizeComparablePath(tab.cwd),
+      normalizeComparablePath(tab.filePanePath)
+    ]).filter(Boolean)
+  )
+
+  let migrated = false
+  let activatedMigratedId: string | null = null
+  for (const pinned of legacyPinnedTabs) {
+    if (!pinned || typeof pinned.path !== 'string') continue
+    const path = pinned.path.trim()
+    const comparable = normalizeComparablePath(path)
+    if (!comparable || existingPaths.has(comparable)) continue
+
+    let tabId = `session_migrated_${pinned.id}`
+    let suffix = 1
+    while (existingIds.has(tabId)) {
+      suffix += 1
+      tabId = `session_migrated_${pinned.id}_${suffix}`
+    }
+    existingIds.add(tabId)
+    existingPaths.add(comparable)
+    const customTitle = typeof pinned.title === 'string' && pinned.title.trim() ? pinned.title.trim() : undefined
+    const isActiveLegacy = Boolean(legacyActiveFileTabId && pinned.id === legacyActiveFileTabId)
+    if (isActiveLegacy) activatedMigratedId = tabId
+    result.push({
+      tabId,
+      title: customTitle || pathLeafName(path) || path,
+      ...(customTitle ? { customTitle } : {}),
+      cwd: path,
+      syncMode: 'bidirectional',
+      boundFileManagerId: null,
+      active: false,
+      filePanePath: path,
+      filePaneLinked: true
+    })
+    migrated = true
+  }
+
+  if (activatedMigratedId) {
+    for (const tab of result) {
+      tab.active = tab.tabId === activatedMigratedId
+    }
+  } else if (result.length > 0 && !result.some(tab => tab.active)) {
+    result[0].active = true
+  }
+
+  return { tabs: result, migrated }
+}
+
 export function useWorkspaceFilePanes(defaultPath: Ref<string>) {
-  const companionPanes = ref<Record<string, FilePaneContext>>({})
-  const pinnedPanes = ref<FilePaneContext[]>([])
+  const sessionPanes = ref<Record<string, FilePaneContext>>({})
   const activeTerminalTabId = ref<string | null>(null)
-  const activeFileTabId = ref<string>(COMPANION_TAB_ID)
-  const fallbackPane = ref<FilePaneContext>(createPane(COMPANION_TAB_ID, 'companion', null, '', true))
+  const fallbackPane = ref<FilePaneContext>(createPane('__fallback__', null, '', true))
   const paneRequestSerials = new Map<string, number>()
 
   // Active pane mirrored refs for Workspace template & composables.
@@ -123,18 +183,14 @@ export function useWorkspaceFilePanes(defaultPath: Ref<string>) {
 
   function createPane(
     id: string,
-    kind: 'companion' | 'pinned',
     ownerTerminalTabId: string | null,
     path: string,
-    linked: boolean,
-    title?: string
+    linked: boolean
   ): FilePaneContext {
     return {
       id,
-      kind,
       ownerTerminalTabId,
       path,
-      title,
       linked,
       history: [],
       listing: null,
@@ -145,40 +201,27 @@ export function useWorkspaceFilePanes(defaultPath: Ref<string>) {
     }
   }
 
-  function ensureCompanionPane(
+  function ensureSessionPane(
     terminalTabId: string,
     initialPath?: string,
     linked = true
   ): FilePaneContext {
-    const existing = companionPanes.value[terminalTabId]
+    const existing = sessionPanes.value[terminalTabId]
     if (existing) return existing
     const seedPath = initialPath || defaultPath.value || ''
-    const created = createPane(`companion:${terminalTabId}`, 'companion', terminalTabId, seedPath, linked)
-    companionPanes.value[terminalTabId] = created
+    const created = createPane(`session:${terminalTabId}`, terminalTabId, seedPath, linked)
+    sessionPanes.value[terminalTabId] = created
     return created
   }
 
-  const activeCompanionPane = computed<FilePaneContext>(() => {
+  const activePane = computed<FilePaneContext>(() => {
     const tabId = activeTerminalTabId.value
     if (!tabId) return fallbackPane.value
-    return companionPanes.value[tabId] ?? fallbackPane.value
+    return sessionPanes.value[tabId] ?? fallbackPane.value
   })
-
-  const activePane = computed<FilePaneContext>(() => {
-    if (activeFileTabId.value !== COMPANION_TAB_ID) {
-      const pinned = pinnedPanes.value.find(pane => pane.id === activeFileTabId.value)
-      if (pinned) return pinned
-    }
-    return activeCompanionPane.value
-  })
-
-  const isCompanionActive = computed(() => activePane.value.kind === 'companion')
 
   function allPanes(): FilePaneContext[] {
-    return [
-      ...Object.values(companionPanes.value),
-      ...pinnedPanes.value
-    ]
+    return Object.values(sessionPanes.value)
   }
 
   function nextPaneRequestSerial(paneId: string) {
@@ -264,159 +307,40 @@ export function useWorkspaceFilePanes(defaultPath: Ref<string>) {
     }
   }
 
-  function openPinnedTab(
-    path: string,
-    options: { title?: string; activate?: boolean; id?: string; insertAfterId?: string } = {}
-  ) {
-    const normalized = normalizeComparablePath(path)
-    const existing = !options.id
-      ? pinnedPanes.value.find(pane => normalizeComparablePath(pane.path) === normalized)
-      : pinnedPanes.value.find(pane => pane.id === options.id)
-    if (existing) {
-      if (options.activate !== false) {
-        activeFileTabId.value = existing.id
-        syncActiveMirrorsFromPane(existing)
-      }
-      return existing
-    }
-    const id = options.id || `pinned_${newIdToken()}`
-    const pane = createPane(id, 'pinned', null, path || defaultPath.value || '', false, options.title)
-    const next = [...pinnedPanes.value]
-    if (options.insertAfterId === COMPANION_TAB_ID) {
-      next.unshift(pane)
-    } else if (options.insertAfterId) {
-      const insertIndex = next.findIndex(item => item.id === options.insertAfterId)
-      if (insertIndex >= 0) {
-        next.splice(insertIndex + 1, 0, pane)
-      } else {
-        next.push(pane)
-      }
-    } else {
-      next.push(pane)
-    }
-    pinnedPanes.value = next
-    if (options.activate !== false) {
-      activeFileTabId.value = pane.id
-      syncActiveMirrorsFromPane(pane)
-    }
-    return pane
-  }
-
-  function closePinnedTab(id: string) {
-    return closePinnedTabs([id])
-  }
-
-  function closePinnedTabs(ids: string[]) {
-    const removeSet = new Set(ids)
-    if (removeSet.size === 0) return null
-    const previousActiveIndex = pinnedPanes.value.findIndex(pane => pane.id === activeFileTabId.value)
-    const next = pinnedPanes.value.filter(pane => !removeSet.has(pane.id))
-    if (next.length === pinnedPanes.value.length) return null
-    for (const id of removeSet) {
-      paneRequestSerials.delete(id)
-    }
-    pinnedPanes.value = next
-    if (removeSet.has(activeFileTabId.value)) {
-      const replacement = next[previousActiveIndex] ?? next[previousActiveIndex - 1]
-      activeFileTabId.value = replacement ? replacement.id : COMPANION_TAB_ID
-      syncActiveMirrorsFromPane(activePane.value)
-      return activePane.value
-    }
-    return null
-  }
-
-  function reorderPinnedTab(sourceId: string, targetId: string) {
-    if (!sourceId || !targetId || sourceId === targetId) return false
-    const fromIndex = pinnedPanes.value.findIndex(pane => pane.id === sourceId)
-    const toIndex = pinnedPanes.value.findIndex(pane => pane.id === targetId)
-    if (fromIndex < 0 || toIndex < 0) return false
-    const next = [...pinnedPanes.value]
-    const [moved] = next.splice(fromIndex, 1)
-    next.splice(toIndex, 0, moved)
-    pinnedPanes.value = next
-    return true
-  }
-
-  function selectFileTab(id: string, currentScrollTop?: number) {
-    captureActivePaneViewState(currentScrollTop)
-    activeFileTabId.value = id
-    syncActiveMirrorsFromPane(activePane.value)
-    return activePane.value
-  }
-
-  function pruneCompanionPanes(aliveTerminalIds: Set<string>) {
-    const current = companionPanes.value
+  function pruneSessionPanes(aliveTerminalTabIds: Set<string>) {
     let changed = false
     const next: Record<string, FilePaneContext> = {}
-    for (const [tabId, pane] of Object.entries(current)) {
-      if (aliveTerminalIds.has(tabId)) {
+    for (const [tabId, pane] of Object.entries(sessionPanes.value)) {
+      if (aliveTerminalTabIds.has(tabId)) {
         next[tabId] = pane
       } else {
         changed = true
         paneRequestSerials.delete(pane.id)
       }
     }
-    if (changed) {
-      companionPanes.value = next
-    }
-  }
-
-  function hydratePinnedTabs(saved: WorkspaceFileTabPreference[] | undefined, savedActiveTabId?: string | null) {
-    if (Array.isArray(saved)) {
-      pinnedPanes.value = saved.map(item =>
-        createPane(item.id, 'pinned', null, item.path, false, item.title)
-      )
-    }
-    if (savedActiveTabId && pinnedPanes.value.some(pane => pane.id === savedActiveTabId)) {
-      activeFileTabId.value = savedActiveTabId
-    } else {
-      activeFileTabId.value = COMPANION_TAB_ID
-    }
-  }
-
-  function exportPinnedTabPreferences(): WorkspaceFileTabPreference[] {
-    return pinnedPanes.value
-      .filter(pane => Boolean(pane.path))
-      .map(pane => ({
-        id: pane.id,
-        path: pane.path,
-        ...(pane.title ? { title: pane.title } : {})
-      }))
+    if (changed) sessionPanes.value = next
   }
 
   return {
-    companionPanes,
-    pinnedPanes,
+    sessionPanes,
     activeTerminalTabId,
-    activeFileTabId,
-    fallbackPane,
-    activeCompanionPane,
     activePane,
-    isCompanionActive,
+    fallbackPane,
     currentPath,
     listing,
     directoryLoadError,
     directoryHistory,
     selectedItems,
     selectedItem,
-    ensureCompanionPane,
-    allPanes,
+    ensureSessionPane,
     nextPaneRequestSerial,
     isCurrentPaneRequest,
     syncActiveMirrorsFromPane,
     captureActivePaneViewState,
     setActiveSelection,
-    recordPaneHistory,
     applyPaneListing,
     applyPaneError,
     markPathStale,
-    openPinnedTab,
-    closePinnedTab,
-    closePinnedTabs,
-    reorderPinnedTab,
-    selectFileTab,
-    pruneCompanionPanes,
-    hydratePinnedTabs,
-    exportPinnedTabPreferences
+    pruneSessionPanes
   }
 }

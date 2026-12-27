@@ -5,8 +5,11 @@ import { test } from 'node:test'
 const source = readFileSync(new URL('../src/views/Workspace.vue', import.meta.url), 'utf8')
 const styles = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8')
 
-test('active companion file tab exposes push-to-terminal action whenever cwd differs', () => {
-  assert.match(source, /class="file-pane-tab-sync"[\s\S]*?@click\.stop="syncActiveTerminalToFilePane"/)
+test('unified session path bar exposes sync pill plus pull/push actions whenever cwd differs', () => {
+  assert.match(source, /class="path-link-pill"[\s\S]*?@click="toggleSessionLink\(\)"/)
+  assert.match(source, /class="path-link-button path-push-terminal"[\s\S]*?@click="syncActiveTerminalToFilePane"/)
   assert.match(source, /const canPushToTerminal = computed\(\(\) => \{[\s\S]*?normalizeComparablePath\(activeTerminalCwd\.value\) !== panePath/)
-  assert.match(styles, /\.file-pane-tab-sync\s*\{[\s\S]*?flex: 0 0 18px/)
+  assert.match(source, /class="session-view-switch"[\s\S]*?setSessionViewMode\('both'\)[\s\S]*?setSessionViewMode\('terminal'\)[\s\S]*?setSessionViewMode\('files'\)/)
+  assert.match(styles, /\.path-link-pill\s*\{[\s\S]*?white-space: nowrap/)
+  assert.match(styles, /\.workspace-session-header \.terminal-tabs\.is-session-tabbar\s*\{/)
 })

@@ -119,6 +119,7 @@ function viewerHarness(
   runInNewContext(transpile(`${script}\n;(globalThis as any).viewer = {
     resetAseState, resetStructureSwitchState, renderStructure, setFrame, pauseTrajectoryPreload, preloadTrajectoryFrames, streamBinaryTrajectoryFrames, closeActiveEventSource,
     writeChunkToStore, frameCache, jumpToMetricMinFrame, wrapMode, viewerDisplayOptions,
+    dynamicRules, maybePrefetchDynamicDisplay,
     get current() { return currentFrame.value }, get store() { return trajectoryStore },
     get revision() { return cacheRevision.value }, get count() { return cachedFrameCount.value },
     get status() { return cacheStatus.value }, get onDemand() { return isOnDemandTrajectory.value },
@@ -253,6 +254,121 @@ test('on-demand trajectory starting at the last frame prefetches the preceding c
   assert.equal(requests.length, 1)
   assert.equal(harness.viewer.current.frame_index, 4998)
   assert.equal(cacheHelpers.isCompactAseFrame(harness.viewer.current), true)
+  harness.unmount()
+})
+
+test('both neighbors start together and a reverse slider step waits only for the preceding block', async () => {
+  const requests: Array<{ start: number, count: number, signal: AbortSignal }> = []
+  const forward = deferred<AseFrameChunk>()
+  const backward = deferred<AseFrameChunk>()
+  const more = deferred<AseFrameChunk>()
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), {
+    readStructureFrameChunk: (_source: unknown, _path: string, start: number, count: number, _format: unknown, _force: boolean, options: { signal: AbortSignal }) => {
+      requests.push({ start, count, signal: options.signal })
+      if (start === 501) return forward.promise
+      if (start === 372) return backward.promise
+      if (start === 244) return more.promise
+      return Promise.resolve(chunk(start))
+    }
+  }, { ...preview(), topology_stable: false, n_frames: 1000, initial_frame_index: 500, frame: frame(500) })
+  harness.viewer.resetAseState()
+  await flush()
+  assert.deepEqual(requests.map(r => [r.start, r.count]), [[501, 128], [372, 128]])
+  const step = harness.viewer.setFrame(499, { preferSingleFrame: true })
+  await flush()
+  assert.equal(requests.length, 2)
+  assert.ok(requests.every(r => !r.signal.aborted))
+  backward.resolve(indexedChunk(Array.from({ length: 128 }, (_, i) => 372 + i)))
+  await step
+  assert.equal(harness.viewer.current.frame_index, 499)
+  assert.equal(requests[0].signal.aborted, false)
+  for (let i = 498; i >= 372; i--) await harness.viewer.setFrame(i, { preferSingleFrame: true })
+  assert.deepEqual(requests.map(r => r.start), [501, 372, 244])
+  const crossing = harness.viewer.setFrame(371, { preferSingleFrame: true })
+  assert.equal(requests[2].signal.aborted, false)
+  more.resolve(indexedChunk(Array.from({ length: 128 }, (_, i) => 244 + i)))
+  await crossing
+  assert.equal(harness.viewer.current.frame_index, 371)
+  assert.equal(requests.length, 3)
+  harness.unmount()
+  forward.resolve(chunk(501))
+  await flush()
+})
+
+test('a short response at the far end of a backward request is followed by a near-edge read', async () => {
+  const requests: number[][] = []
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), {
+    readStructureFrameJsonChunk: async (_source: unknown, _path: string, start: number, count: number) => {
+      requests.push([start, count])
+      const actual = Math.min(24, count)
+      return { start, count: actual, frames: Array.from({ length: actual }, (_, i) => frame(start + i)) }
+    }
+  }, { ...preview('json'), n_frames: 501, initial_frame_index: 500, frame: frame(500) })
+  harness.viewer.resetAseState()
+  await flush()
+  assert.deepEqual(requests, [[372, 128], [476, 24]])
+  assert.ok(harness.viewer.frameCache.has(499))
+  for (let i = 499; i >= 476; i--) await harness.viewer.setFrame(i, { preferSingleFrame: true })
+  await flush()
+  assert.ok(harness.viewer.frameCache.has(475))
+  assert.ok(requests.every(([, count]) => count > 1))
+  harness.unmount()
+})
+
+test('a completed skeleton warms both sides of the latest playhead even if it moved during streaming', async () => {
+  const mock = binaryStreamMock()
+  const requests: number[][] = []
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), {
+    ...mock,
+    readStructureFrameChunk: async (_source: unknown, _path: string, start: number, count: number) => {
+      requests.push([start, count])
+      return indexedChunk(Array.from({ length: count }, (_, i) => start + i))
+    }
+  }, { ...preview(), n_frames: 1000 }, { preferredTier: () => 'weak', recordSample: () => 'weak' })
+  const pending = startBinaryTest(harness)
+  mock.streams[0].onChunk(indexedChunk([0, 500, 999]))
+  await harness.viewer.setFrame(500)
+  assert.deepEqual(requests, [])
+  mock.streams[0].done()
+  await pending
+  harness.flushTimers()
+  await flush()
+  assert.deepEqual(requests, [[501, 128], [372, 128]])
+  assert.equal(harness.viewer.store.availableFrames[499], 1)
+  assert.equal(harness.viewer.store.availableFrames[501], 1)
+  harness.unmount()
+})
+
+test('single-frame reverse misses in a sparse store warm both sides without waiting for scrub debounce', async () => {
+  const requests: number[][] = []
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), {
+    readStructureFrameChunk: async (_source: unknown, _path: string, start: number, count: number) => {
+      requests.push([start, count])
+      return indexedChunk(Array.from({ length: count }, (_, i) => start + i))
+    }
+  }, { ...preview(), n_frames: 1000, initial_frame_index: 500, frame: frame(500) })
+  harness.viewer.resetAseState({ deferPreload: true })
+  assert.ok(harness.viewer.store)
+  await harness.viewer.setFrame(499, { preferSingleFrame: true })
+  await flush()
+  assert.deepEqual(requests, [[499, 1], [501, 128], [371, 128]])
+  assert.equal(harness.viewer.store.availableFrames[498], 1)
+  assert.equal(harness.pendingTimerCount(), 0)
+  harness.unmount()
+})
+
+test('dynamic rules share the batch equally between nearest missing frames on both sides', async () => {
+  const batches: number[][] = []
+  const harness = viewerHarness(new cacheHelpers.TrajectoryCacheBudget(), {
+    evaluateStructureDynamicDisplayBatch: async (_source: unknown, payload: { frame_indices: number[] }) => {
+      batches.push([...payload.frame_indices])
+      return { frames: [] }
+    }
+  })
+  harness.viewer.dynamicRules.value = [{ enabled: true, type: 'slice', expand_fragments: true }]
+  harness.viewer.maybePrefetchDynamicDisplay(50)
+  await flush()
+  assert.deepEqual(batches[0].sort((a, b) => a - b), [42, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56, 57, 58])
   harness.unmount()
 })
 
@@ -551,11 +667,12 @@ test('weak policy decision or stalled chunk zero uses one sparse skeleton and le
     assert.equal(harness.viewer.count, 4)
     assert.equal(harness.viewer.store.availableFrames[1], 0)
     assert.deepEqual(reads, [])
+    await harness.viewer.setFrame(1, { preferSingleFrame: true })
+    // A one-frame step (unlike a distant scrub) starts warming the next gap immediately.
+    assert.deepEqual(reads, [{ start: 1, count: 1 }, { start: 2, count: 128 }])
+    assert.equal(harness.viewer.current.frame_index, 1)
     await harness.viewer.preloadTrajectoryFrames(harness.viewer.preloadVersion)
     assert.equal(mock.streams.length, method === 'remembered' ? 1 : 2)
-    await harness.viewer.setFrame(1, { preferSingleFrame: true })
-    assert.deepEqual(reads, [{ start: 1, count: 1 }])
-    assert.equal(harness.viewer.current.frame_index, 1)
     harness.unmount()
   }
 })

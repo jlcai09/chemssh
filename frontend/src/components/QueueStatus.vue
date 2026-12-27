@@ -128,9 +128,6 @@
           <button v-if="props.workspaceActions" class="context-menu-item" type="button" role="menuitem" @click="openContextWorkdirTerminal">
             <span>{{ t('queue.openInNewTerminal') }}</span>
           </button>
-          <button v-if="props.workspaceActions" class="context-menu-item" type="button" role="menuitem" @click="openContextWorkdirFileTab">
-            <span>{{ t('queue.openInNewFileTab') }}</span>
-          </button>
           <button v-if="props.workspaceActions" class="context-menu-item" type="button" role="menuitem" @click="tailContextJobLog">
             <span>{{ t('queue.tailJobLog') }}</span>
           </button>
@@ -190,7 +187,6 @@ const props = withDefaults(
 const emit = defineEmits<{
   'open-workdir': [path: string, job: QueueItem]
   'open-workdir-terminal': [path: string, job: QueueItem]
-  'open-workdir-file-tab': [path: string, job: QueueItem]
   'tail-job-log': [job: QueueItem]
 }>()
 
@@ -398,12 +394,6 @@ function openContextWorkdirTerminal() {
   const job = singleContextJob.value
   closeContextMenu()
   if (job?.workdir) emit('open-workdir-terminal', job.workdir, job)
-}
-
-function openContextWorkdirFileTab() {
-  const job = singleContextJob.value
-  closeContextMenu()
-  if (job?.workdir) emit('open-workdir-file-tab', job.workdir, job)
 }
 
 function tailContextJobLog() {

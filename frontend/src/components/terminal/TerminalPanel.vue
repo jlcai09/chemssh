@@ -1,12 +1,19 @@
 <template>
   <Teleport to="body" :disabled="!largeOpen">
-    <div class="terminal-panel" :class="{ 'is-large': largeOpen }" ref="terminalPanelRef">
-      <div class="terminal-tabs" :class="{ 'is-overflowing': tabsOverflowing }">
+    <div class="terminal-panel" :class="{ 'is-large': largeOpen, 'has-external-tabbar': Boolean(props.workspaceMode && !largeOpen && props.tabHeaderTarget) }" ref="terminalPanelRef">
+      <Teleport :to="props.tabHeaderTarget || 'body'" :disabled="largeOpen || !props.tabHeaderTarget">
+      <div
+        class="terminal-tabs"
+        :class="{
+          'is-overflowing': tabsOverflowing,
+          'is-session-tabbar': Boolean(props.workspaceMode && !largeOpen && props.tabHeaderTarget)
+        }"
+      >
       <div
         class="terminal-tab-strip"
         ref="tabsRef"
         role="tablist"
-        :aria-label="t('terminal.title')"
+        :aria-label="props.workspaceMode ? t('session.tabsLabel') : t('terminal.title')"
       >
       <div
         v-for="tab in tabs"
@@ -15,13 +22,14 @@
         :class="{
           'is-active': tab.localId === activeTabId,
           'is-connected': tab.connected,
+          'is-unlinked': props.workspaceMode && isTabUnlinked(tab.localId),
           'is-file-drop-target': dragHoverTabId === tab.localId
         }"
         role="tab"
         tabindex="0"
         draggable="true"
         :aria-selected="tab.localId === activeTabId"
-        :title="[terminalPathStatus(tab), tab.cwd || tab.sessionId, cwdSyncStatus(tab)].filter(Boolean).join('\n')"
+        :title="tabTooltip(tab)"
         @click="activateTab(tab.localId)"
         @auxclick.middle.prevent="closeTab(tab.localId)"
         @contextmenu.prevent="openTabContextMenu(tab, $event)"
@@ -57,6 +65,13 @@
           class="terminal-tab-label"
           @dblclick.stop="props.workspaceMode && startTabRename(tab)"
         >{{ tabTitle(tab) }}</span>
+        <span
+          v-if="props.workspaceMode && isTabUnlinked(tab.localId)"
+          class="terminal-tab-unlinked-badge"
+          :title="t('filePane.unlinkedLabel')"
+        >
+          <el-icon><Unlock /></el-icon>
+        </span>
         <span
           v-if="boundFileManagerLabel(tab)"
           class="terminal-tab-binding-label"
@@ -135,9 +150,16 @@
       </div>
 
       <div class="terminal-tab-tools" role="toolbar" :aria-label="t('terminal.tools')">
-      <button class="terminal-tab-new" type="button" :aria-label="t('terminal.newTab')" :title="t('terminal.newTab')" @click="createTab()">
+      <button
+        class="terminal-tab-new"
+        type="button"
+        :aria-label="props.workspaceMode ? t('session.newSession') : t('terminal.newTab')"
+        :title="props.workspaceMode ? t('session.newSession') : t('terminal.newTab')"
+        @click="createTab()"
+      >
         <el-icon><Plus /></el-icon>
       </button>
+      <slot v-if="!largeOpen" name="tab-tools-extra" />
       <el-dropdown
         trigger="click"
         placement="bottom-end"
@@ -216,13 +238,16 @@
           </div>
         </div>
       </el-popover>
+      <span class="terminal-tab-large-wrap">
+        <el-tooltip :content="largeOpen ? t('terminal.exitLarge') : t('terminal.openLarge')" placement="top" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+          <button class="terminal-tab-settings terminal-tab-large" type="button" :aria-label="largeOpen ? t('terminal.exitLarge') : t('terminal.openLarge')" @click="toggleLargeOpen">
+            <el-icon><FullScreen /></el-icon>
+          </button>
+        </el-tooltip>
+      </span>
       </div>
-      <el-tooltip :content="largeOpen ? t('terminal.exitLarge') : t('terminal.openLarge')" placement="top" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-        <button class="terminal-tab-settings terminal-tab-large" type="button" :aria-label="largeOpen ? t('terminal.exitLarge') : t('terminal.openLarge')" @click="toggleLargeOpen">
-          <el-icon><FullScreen /></el-icon>
-        </button>
-      </el-tooltip>
       </div>
+      </Teleport>
 
       <div class="terminal-shell" @dragover="handleFileDragOver" @drop="handleFileDrop">
         <div
@@ -232,6 +257,12 @@
           class="terminal-host"
           :class="{ 'is-active': tab.localId === activeTabId }"
         />
+        <div v-if="props.workspaceMode && tabs.length === 0" class="terminal-empty-session">
+          <button class="terminal-empty-session-btn" type="button" @click="createTab()">
+            <el-icon><Plus /></el-icon>
+            <span>{{ t('session.newSession') }}</span>
+          </button>
+        </div>
         <div v-if="activeTab?.awaitingVisibleShellOutput" class="terminal-overlay">{{ t('terminal.starting') }}</div>
         <div v-if="directoryJobIds.length > 0" class="terminal-jobs-badge">
           <span class="terminal-jobs-badge-dot" />
@@ -331,7 +362,7 @@
       >
         <button class="context-menu-item" type="button" role="menuitem" @click="duplicateContextTab">
           <el-icon><CopyDocument /></el-icon>
-          <span>{{ t('terminal.duplicateTab') }}</span>
+          <span>{{ props.workspaceMode ? t('session.duplicateTab') : t('terminal.duplicateTab') }}</span>
           <span />
         </button>
         <button class="context-menu-item" type="button" role="menuitem" @click="renameContextTab">
@@ -344,10 +375,13 @@
           class="context-menu-item"
           type="button"
           role="menuitem"
-          @click="openContextTabInFileTab"
+          @click="toggleContextTabLink"
         >
-          <el-icon><FolderOpened /></el-icon>
-          <span>{{ t('terminal.openDirInFileTab') }}</span>
+          <el-icon>
+            <Link v-if="contextTabUnlinked" />
+            <Unlock v-else />
+          </el-icon>
+          <span>{{ contextTabUnlinked ? t('session.relinkDirectory') : t('session.unlinkDirectory') }}</span>
           <span />
         </button>
         <span class="context-menu-separator" role="separator" />
@@ -396,7 +430,7 @@
 
 <script setup lang="ts">
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Ref } from 'vue'
-import { ArrowDown, Brush, Close, CopyDocument, EditPen, FolderOpened, FullScreen, Link, MoreFilled, Plus, Search as SearchIcon, Setting } from '@element-plus/icons-vue'
+import { ArrowDown, Brush, Close, CopyDocument, EditPen, FullScreen, Link, MoreFilled, Plus, Search as SearchIcon, Setting, Unlock } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { BrowserClipboardProvider, ClipboardAddon, type ClipboardSelectionType } from '@xterm/addon-clipboard'
 import { FitAddon } from '@xterm/addon-fit'
@@ -531,6 +565,8 @@ const props = defineProps<{
   deferInit?: boolean
   workspaceMode?: boolean
   workspaceFollowPath?: (tabId: string) => string | null
+  tabHeaderTarget?: HTMLElement | null
+  sessionTabMeta?: (tabId: string) => { unlinked?: boolean; filePath?: string } | null
 }>()
 
 const emit = defineEmits<{
@@ -541,7 +577,8 @@ const emit = defineEmits<{
   'tab-cwd-change': [tabId: string, path: string]
   'tab-command-done': [tabId: string, path: string]
   'active-tab-change': [tabId: string | null, cwd: string]
-  'open-file-tab': [path: string]
+  'tab-file-drop': [tabId: string, event: DragEvent]
+  'toggle-tab-link': [tabId: string]
 }>()
 
 const tabs = ref<TerminalTab[]>([])
@@ -778,9 +815,20 @@ watch(
 )
 
 watch(largeOpen, () => {
+  void nextTick(rebindTabsResizeObserver)
   window.setTimeout(handleLayoutChange, 0)
   window.setTimeout(handleLayoutChange, 120)
 })
+
+watch(
+  () => props.tabHeaderTarget,
+  () => {
+    void nextTick(() => {
+      rebindTabsResizeObserver()
+      measureTabsOverflow()
+    })
+  }
+)
 
 watch(
   () => tabs.value.length,
@@ -1091,6 +1139,47 @@ function handleTabDragStart(tabId: string, event: DragEvent) {
   event.dataTransfer.setData(TERMINAL_TAB_DRAG_MIME, tabId)
 }
 
+function isTabUnlinked(tabId: string) {
+  return Boolean(props.sessionTabMeta?.(tabId)?.unlinked)
+}
+
+function sessionTabFilePath(tabId: string) {
+  return props.sessionTabMeta?.(tabId)?.filePath ?? ''
+}
+
+function tabTooltip(tab: TerminalTab) {
+  const parts: string[] = []
+  const status = terminalPathStatus(tab)
+  if (status) parts.push(status)
+  if (props.workspaceMode) {
+    const filePath = sessionTabFilePath(tab.localId)
+    const unlinked = isTabUnlinked(tab.localId)
+    if (unlinked) {
+      parts.push(`${t('filePane.unlinkedLabel')}`)
+      if (tab.cwd) parts.push(`${t('terminal.title')}: ${tab.cwd}`)
+      if (filePath && normalizeDirectoryPath(filePath) !== normalizeDirectoryPath(tab.cwd)) {
+        parts.push(`${t('session.filesLabel')}: ${filePath}`)
+      }
+    } else if (tab.cwd || tab.sessionId) {
+      parts.push(tab.cwd || tab.sessionId || '')
+    }
+  } else if (tab.cwd || tab.sessionId) {
+    parts.push(tab.cwd || tab.sessionId || '')
+  }
+  const syncStatus = cwdSyncStatus(tab)
+  if (syncStatus && syncStatus !== status) parts.push(syncStatus)
+  return parts.filter(Boolean).join('\n')
+}
+
+function rebindTabsResizeObserver() {
+  tabsResizeObserver?.disconnect()
+  tabsResizeObserver = null
+  if (tabsRef.value && typeof ResizeObserver !== 'undefined') {
+    tabsResizeObserver = new ResizeObserver(measureTabsOverflow)
+    tabsResizeObserver.observe(tabsRef.value)
+  }
+}
+
 function handleTabDragOver(targetTabId: string, event: DragEvent) {
   const types = Array.from(event.dataTransfer?.types ?? [])
   if (types.includes(TERMINAL_TAB_DRAG_MIME)) {
@@ -1099,6 +1188,16 @@ function handleTabDragOver(targetTabId: string, event: DragEvent) {
     return
   }
   if (!hasChemSSHFileDrag(event)) return
+  if (props.workspaceMode) {
+    const targetTab = tabs.value.find(tab => tab.localId === targetTabId)
+    const targetPath = sessionTabFilePath(targetTabId) || targetTab?.cwd || ''
+    const currentPath = props.currentFileManagerPath ?? ''
+    if (!targetPath || normalizeDirectoryPath(targetPath) === normalizeDirectoryPath(currentPath)) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    dragHoverTabId.value = targetTabId
+    return
+  }
   event.preventDefault()
   if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
   if (dragHoverTabId.value !== targetTabId) {
@@ -1134,6 +1233,12 @@ function handleTabDrop(targetTabId: string, event: DragEvent) {
       measureTabsOverflow()
       requestActiveTabFit()
     })
+    return
+  }
+  if (props.workspaceMode) {
+    if (!hasChemSSHFileDrag(event)) return
+    event.preventDefault()
+    emit('tab-file-drop', targetTabId, event)
     return
   }
   const payload = readChemSSHFileDrag(event.dataTransfer)
@@ -2274,11 +2379,14 @@ function renameContextTab() {
   if (tab) startTabRename(tab)
 }
 
-function openContextTabInFileTab() {
+const contextTabUnlinked = computed(() =>
+  tabContextMenu.value.tabId ? isTabUnlinked(tabContextMenu.value.tabId) : false
+)
+
+function toggleContextTabLink() {
   const tabId = tabContextMenu.value.tabId
   closeTabContextMenu()
-  const tab = tabs.value.find(item => item.localId === tabId)
-  if (tab?.cwd) emit('open-file-tab', tab.cwd)
+  if (tabId) emit('toggle-tab-link', tabId)
 }
 
 function closeContextTab() {

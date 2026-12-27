@@ -474,6 +474,17 @@ interface FrameReadResult {
   nextIndex: number
 }
 
+interface WarmTarget {
+  direction: 1 | -1
+  start: number
+  count: number
+}
+
+interface WarmRequest extends WarmTarget {
+  controller: AbortController
+  promise: Promise<void>
+}
+
 const props = withDefaults(
   defineProps<{
     asePreview?: AsePreviewResponse | null
@@ -583,12 +594,8 @@ let storeHasFmaxMetrics = false
 let skeletonPreloadComplete = false
 let finishActiveStream: (() => void) | null = null
 let foregroundRequest: AbortController | null = null
-let backgroundRequest: AbortController | null = null
-let backgroundTargets: Array<{ start: number; count: number }> = []
-let backgroundActiveTarget: { start: number; count: number } | null = null
-let backgroundActivePromise: Promise<void> | null = null
-let backgroundPreview: AsePreviewResponse | null = null
-let backgroundGeneration = -1
+const warmRequests = new Map<WarmTarget['direction'], WarmRequest>()
+let observedChunkLimit = Infinity
 let metricsRequest: AbortController | null = null
 let exportRequest: AbortController | null = null
 let fragmentRequest: AbortController | null = null
@@ -1085,34 +1092,19 @@ function maybePrefetchDynamicDisplay(anchorFrameIndex: number) {
   const requestSig = buildDynamicDisplaySignature(preview, enabledRules, rulesDigest)
   const total = preview.n_frames
 
-  let forwardMissingInLowWater = 0
-  let backwardMissingNear = 0
+  let missingNear = false
   const missing: number[] = []
-  const seen = new Set<number>()
-
-  for (let offset = 1; offset <= dynamicDisplayPrefetchBatchSize && missing.length < dynamicDisplayPrefetchBatchSize; offset += 1) {
-    const idx = anchorFrameIndex + offset
-    if (idx >= total) break
-    const key = `${idx}|${requestSig}`
-    if (!dynamicDisplayCache.has(key)) {
-      seen.add(idx)
+  for (let offset = 1; offset <= dynamicDisplayPrefetchBatchSize; offset += 1) {
+    for (const idx of [anchorFrameIndex - offset, anchorFrameIndex + offset]) {
+      if (idx < 0 || idx >= total || dynamicDisplayCache.has(`${idx}|${requestSig}`)) continue
       missing.push(idx)
-      if (offset <= dynamicDisplayPrefetchLowWater) forwardMissingInLowWater += 1
+      if (offset <= dynamicDisplayPrefetchLowWater) missingNear = true
+      if (missing.length === dynamicDisplayPrefetchBatchSize) break
     }
+    if (missing.length === dynamicDisplayPrefetchBatchSize) break
   }
 
-  for (let offset = 1; offset <= 4 && missing.length < dynamicDisplayPrefetchBatchSize; offset += 1) {
-    const idx = anchorFrameIndex - offset
-    if (idx < 0) break
-    const key = `${idx}|${requestSig}`
-    if (!seen.has(idx) && !dynamicDisplayCache.has(key)) {
-      seen.add(idx)
-      missing.push(idx)
-      if (offset <= 2) backwardMissingNear += 1
-    }
-  }
-
-  if (!missing.length || (forwardMissingInLowWater === 0 && backwardMissingNear === 0)) return
+  if (!missingNear) return
 
   const controller = new AbortController()
   dynamicDisplayPrefetchRequest = controller
@@ -2074,10 +2066,8 @@ function clampMultiplier(value: number | undefined, max: number) {
 
 function effectiveChunkSize(preview: AsePreviewResponse | null | undefined = props.asePreview) {
   const preferred = preview?.preferred_chunk_frames
-  if (preferred && Number.isFinite(preferred) && preferred > 0) {
-    return Math.max(1, Math.min(128, Math.floor(preferred)))
-  }
-  return chunkSize
+  const limit = preferred && Number.isFinite(preferred) && preferred > 0 ? Math.floor(preferred) : chunkSize
+  return Math.max(1, Math.min(chunkSize, limit, observedChunkLimit))
 }
 
 function clearWarmDebounceTimer() {
@@ -2166,14 +2156,10 @@ async function setFrame(index: number, options: { preferSingleFrame?: boolean } 
     return
   }
 
-  if (backgroundCoversFrame(preview, readGeneration, target, preferSingle)) {
-    const pendingBackground = backgroundActivePromise
+  const pendingBackground = pendingWarmRead(target, preferSingle)
+  if (pendingBackground) {
     showFrameLoading(requestVersion)
-    try {
-      await pendingBackground
-    } catch {
-      // Handled below if the frame is still unavailable.
-    }
+    await pendingBackground
     if (!isCurrent()) return
     if (trajectoryStore && isStoreFrameAvailable(trajectoryStore, target)) {
       applyTrajectoryFrame(target, requestVersion)
@@ -2195,7 +2181,9 @@ async function setFrame(index: number, options: { preferSingleFrame?: boolean } 
   foregroundRequest = controller
   const context: FrameReadContext = { preview, generation: readGeneration, signal: controller.signal }
   // A request reaches this point only if its target is missing (including in a partial dense store).
-  const readCount = preferSingle ? 1 : effectiveChunkSize(preview)
+  // Range reads always start at the target and ascend. On a reverse miss, don't
+  // block display on re-reading the frames we just stepped through.
+  const readCount = preferSingle || target < previousIndex ? 1 : effectiveChunkSize(preview)
   showFrameLoading(requestVersion)
   try {
     const result = await readFrameForDisplay(target, context, readCount)
@@ -2207,7 +2195,7 @@ async function setFrame(index: number, options: { preferSingleFrame?: boolean } 
       await renderStructure(true)
     }
     if (isCurrent()) {
-      if (preferSingle) scheduleWarmFramesAround(target, result.nextIndex)
+      if (preferSingle && Math.abs(target - previousIndex) !== 1) scheduleWarmFramesAround(target, result.nextIndex)
       else warmFramesAround(target, result.nextIndex)
     }
   } catch (error) {
@@ -2353,7 +2341,11 @@ async function preloadTrajectoryFrames(version: number) {
   if (!props.active || !preview?.is_trajectory || disposed) return
   loadGlobalMetrics(preview)
   if (trajectoryStore) {
-    if (storeAvailableCount >= trajectoryStore.nFrames || skeletonPreloadComplete) return
+    if (storeAvailableCount >= trajectoryStore.nFrames) return
+    if (skeletonPreloadComplete) {
+      warmFramesAround(currentFrame.value.frame_index)
+      return
+    }
     await streamBinaryTrajectoryFrames(version, preview)
     return
   }
@@ -2500,6 +2492,10 @@ async function streamBinaryTrajectoryFrames(version: number, preview: AsePreview
 
     startConnection(preferred, preferred === 'qdelta16' ? nextMissingFrame() : 0)
   })
+  // A step while the skeleton stream was running couldn't start its own warm reads.
+  if (isCurrent() && skeletonPreloadComplete && !foregroundRequest && canWarmTrajectory(preview)) {
+    scheduleWarmFramesAround(currentFrame.value.frame_index)
+  }
 }
 
 function closeActiveEventSource() {
@@ -2507,36 +2503,20 @@ function closeActiveEventSource() {
 }
 
 function cancelBackgroundRequest() {
-  backgroundRequest?.abort()
-  backgroundRequest = null
-  backgroundTargets = []
-  backgroundActiveTarget = null
-  backgroundActivePromise = null
-  backgroundPreview = null
-  backgroundGeneration = -1
+  for (const request of warmRequests.values()) request.controller.abort()
+  warmRequests.clear()
 }
 
-function backgroundCoversTargets(
-  preview: AsePreviewResponse,
-  targets: Array<{ start: number; count: number }>
-): boolean {
-  if (!backgroundRequest || backgroundPreview !== preview || backgroundGeneration !== generation) return false
-  return targets.every(target =>
-    backgroundTargets.some(active => active.start === target.start && active.count >= target.count)
-  )
+function warmEdge(target: WarmTarget) {
+  return target.direction === 1 ? target.start : target.start + target.count - 1
 }
 
-function backgroundCoversFrame(
-  preview: AsePreviewResponse,
-  expectedGeneration: number,
-  target: number,
-  preferSingle: boolean
-): boolean {
-  if (!backgroundRequest || !backgroundActiveTarget || !backgroundActivePromise) return false
-  if (backgroundPreview !== preview || backgroundGeneration !== expectedGeneration) return false
-  const { start, count } = backgroundActiveTarget
-  if (target < start || target >= start + count) return false
-  return !preferSingle || target - start < Math.min(16, count)
+function pendingWarmRead(index: number, preferSingle: boolean) {
+  for (const request of warmRequests.values()) {
+    if (index < request.start || index >= request.start + request.count) continue
+    if (!preferSingle || Math.abs(index - warmEdge(request)) < 16) return request.promise
+  }
+  return null
 }
 
 function assertReadActive(context: FrameReadContext) {
@@ -2595,7 +2575,13 @@ async function readBinaryChunk(index: number, context: FrameReadContext, count: 
   assertReadActive(context)
   if (chunk.frameIndices?.length === chunk.header.count) {
     if (!chunk.frameIndices.includes(index)) throw new Error('Trajectory chunk misses the requested frame')
-    return { chunk, nextIndex: index + 1 }
+    // Indexed responses can also be contiguous; don't mistake those for a
+    // one-frame server limit, or skip over holes in a genuinely sparse chunk.
+    let nextIndex = index
+    for (const frameIndex of chunk.frameIndices) {
+      if (frameIndex === nextIndex) nextIndex += 1
+    }
+    return { chunk, nextIndex }
   }
   const nextIndex = nextTrajectoryChunkIndex(chunk.header.start, chunk.header.count, preview.n_frames)
   if (index < chunk.header.start || index >= nextIndex) throw new Error('Trajectory chunk misses the requested frame')
@@ -2643,10 +2629,10 @@ async function ensureJsonChunk(index: number, context: FrameReadContext, count: 
   return { frame, nextIndex }
 }
 
-function computeWarmTargets(index: number, nFrames: number, nextIndex: number): Array<{ start: number; count: number }> {
+function computeWarmTargets(index: number, nFrames: number, nextIndex: number): WarmTarget[] {
   const stepSize = effectiveChunkSize()
   const lowWatermark = Math.max(1, Math.floor(stepSize / 2))
-  const targets: Array<{ start: number; count: number }> = []
+  const targets: WarmTarget[] = []
 
   // Forward runway check: count contiguous cached frames immediately after `index`.
   let forwardCursor = Math.max(index + 1, nextIndex)
@@ -2657,7 +2643,7 @@ function computeWarmTargets(index: number, nFrames: number, nextIndex: number): 
   const forwardRunway = forwardCursor - (index + 1)
   if (forwardCursor < nFrames && forwardRunway < lowWatermark) {
     const count = Math.min(stepSize, nFrames - forwardCursor)
-    if (count > 0) targets.push({ start: forwardCursor, count })
+    if (count > 0) targets.push({ direction: 1, start: forwardCursor, count })
   }
 
   // Backward runway check: count contiguous cached frames immediately before `index`.
@@ -2670,59 +2656,52 @@ function computeWarmTargets(index: number, nFrames: number, nextIndex: number): 
   if (backwardCursor >= 0 && backwardRunway < lowWatermark) {
     const start = Math.max(0, backwardCursor - stepSize + 1)
     const count = backwardCursor - start + 1
-    if (count > 0) targets.push({ start, count })
+    if (count > 0) targets.push({ direction: -1, start, count })
   }
 
   return targets
+}
+
+async function readWarmTarget(target: WarmTarget, context: FrameReadContext) {
+  const { start, count, direction } = target
+  const result = await readFrameForDisplay(start, context, count)
+  assertReadActive(context)
+  if (!trajectoryStore && result.frame) cacheFrame(result.frame)
+
+  // A byte-limited response contains the *prefix* of an ascending range. In
+  // reverse that is the far end. Retry once against the gap nearest the playhead.
+  const actual = result.nextIndex - start
+  if (actual >= count || !isFrameCachedForWarm(start)) return
+  // A single frame can also be the transient fallback after both chunk APIs fail.
+  if (actual > 1) observedChunkLimit = Math.min(observedChunkLimit, actual)
+  if (direction === 1 || isFrameCachedForWarm(warmEdge(target))) return
+  const retryCount = Math.min(actual, count - actual)
+  const near = await readFrameForDisplay(start + count - retryCount, context, retryCount)
+  assertReadActive(context)
+  if (!trajectoryStore && near.frame) cacheFrame(near.frame)
 }
 
 function warmFramesAround(index: number, nextIndex = index + 1) {
   const preview = props.asePreview
   if (!canWarmTrajectory(preview) || !preview) return
   const targets = computeWarmTargets(index, preview.n_frames, nextIndex)
-  if (targets.length === 0) return
-  if (backgroundCoversTargets(preview, targets)) return
-  cancelBackgroundRequest()
-  const controller = new AbortController()
-  backgroundRequest = controller
-  backgroundTargets = targets
-  backgroundPreview = preview
-  backgroundGeneration = generation
-  const context: FrameReadContext = { preview, generation, signal: controller.signal }
-  // Bounded bidirectional neighbor prefetch (at most one forward + one backward chunk), never scanning the trajectory.
-  void (async () => {
-    try {
-      for (const target of targets) {
-        assertReadActive(context)
-        const stepPromise = (async () => {
-          const result = await readFrameForDisplay(target.start, context, target.count)
-          assertReadActive(context)
-          if (!trajectoryStore && result.frame) cacheFrame(result.frame)
-        })()
-        backgroundActiveTarget = target
-        backgroundActivePromise = stepPromise
-        try {
-          await stepPromise
-        } finally {
-          if (backgroundActivePromise === stepPromise) {
-            backgroundActiveTarget = null
-            backgroundActivePromise = null
-          }
-        }
-      }
-    } catch {
-      // Cancelled or transient background prefetch failure; foreground reads will retry on demand.
-    } finally {
-      if (backgroundRequest === controller) {
-        backgroundRequest = null
-        backgroundTargets = []
-        backgroundActiveTarget = null
-        backgroundActivePromise = null
-        backgroundPreview = null
-        backgroundGeneration = -1
-      }
-    }
-  })()
+  for (const [direction, request] of warmRequests) {
+    const target = targets.find(item => item.direction === direction)
+    if (target && warmEdge(request) === warmEdge(target)) continue
+    request.controller.abort()
+    warmRequests.delete(direction)
+  }
+  for (const target of targets) {
+    const { direction } = target
+    if (warmRequests.has(direction)) continue
+    const controller = new AbortController()
+    const promise = readWarmTarget(target, { preview, generation, signal: controller.signal })
+      .catch(() => { /* Foreground reads retry unavailable frames on demand. */ })
+      .finally(() => {
+        if (warmRequests.get(direction)?.controller === controller) warmRequests.delete(direction)
+      })
+    warmRequests.set(direction, { ...target, controller, promise })
+  }
 }
 
 function createTrajectoryStore(preview: AsePreviewResponse): TrajectoryStore | null {
@@ -3073,6 +3052,7 @@ function resetAseState(options: { deferPreload?: boolean } = {}) {
   storeHasEnergyMetrics = false
   storeHasFmaxMetrics = false
   skeletonPreloadComplete = false
+  observedChunkLimit = Infinity
   frameCache.reset()
   const frame = props.asePreview?.frame ?? emptyFrame()
   currentFrame.value = frame
