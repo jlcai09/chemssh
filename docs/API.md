@@ -1004,6 +1004,7 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 {
   "cwd": "/workspace/project",
   "shell": null,
+  "startup_command": null,
   "rows": 30,
   "cols": 120,
   "vim_compatibility": true
@@ -1013,7 +1014,8 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 字段说明：
 
 - `cwd`：可选，终端启动目录；省略时使用工作区根目录。后端会通过 `WorkspaceSecurity` 校验路径必须留在工作区内。若目录不存在，自动回落到工作区根目录；若目标路径存在但不是目录，则返回 `400 NOT_A_DIRECTORY`。
-- `shell`：可选，指定 shell；省略时使用后端默认 shell。
+- `shell`：可选，指定 Shell 可执行文件名或路径，不含参数。自动检测时省略，沿用服务器的 `terminal.shell` 和平台默认选择逻辑。手动指定的程序不存在时创建失败。
+- `startup_command`：可选，多行字符串。空白表示不执行，最多 16384 个 UTF-8 字节，控制字符仅允许换行、回车和制表符，非法值返回 `400 INVALID_STARTUP_COMMAND`。仅创建 PTY 时执行一次，重新附加同一会话不会重跑。Unix Bash 和 Fish 在启动脚本末尾执行，Windows PowerShell 在初始化命令末尾执行。其他 Shell（包括 Zsh）通过 PTY 排队输入，可能回显或写入历史，启动脚本若读取标准输入也可能提前消费命令。使用无需交互的命令，不要填写凭据。
 - `rows` / `cols`：可选，初始终端尺寸；`rows` 范围为 `2..200`，`cols` 范围为 `20..500`。
 - `vim_compatibility`：可选，默认 `true`。只影响新建会话是否创建 `vi` / `vim` 兼容 shim，不影响已有终端。
 
@@ -1031,7 +1033,7 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 }
 ```
 
-前端封装：`createTerminalSession(payload)`，类型定义在 `frontend/src/api/terminal.ts`。
+前端封装：`createTerminalSession(payload)`，类型定义在 `frontend/src/api/terminal.ts`。工作台及画布共用终端设置，点击“保存启动设置”后按浏览器来源、客户端 ID 和工作区根目录存入 localStorage，最多输入 4096 个 UTF-16 代码单元。选择自动检测并清空命令后保存可恢复默认。例如选择 `fish`，前置命令填 `uve activate mliphub`。
 
 ### `GET /api/terminal/sessions`
 

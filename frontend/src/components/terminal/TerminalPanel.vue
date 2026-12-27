@@ -186,7 +186,7 @@
           </el-dropdown-menu>
         </template>
       </el-dropdown>
-      <el-popover trigger="click" placement="top-end" :width="280" popper-class="terminal-settings-popper">
+      <el-popover trigger="click" placement="top-end" :width="300" popper-class="terminal-settings-popper" @show="loadStartupDraft">
         <template #reference>
           <button class="terminal-tab-settings" type="button" :aria-label="t('terminal.settings')" :title="t('terminal.settings')">
             <el-icon><Setting /></el-icon>
@@ -194,6 +194,22 @@
         </template>
         <div class="terminal-settings-panel">
           <div class="terminal-settings-title">{{ t('terminal.settings') }}</div>
+          <div class="terminal-settings-submenu" @keydown.stop>
+            <span class="terminal-settings-title">{{ t('terminal.startShell') }}</span>
+            <el-select v-model="shellChoice" :teleported="false" size="small" :aria-label="t('terminal.startShell')">
+              <el-option value="auto" :label="t('terminal.autoShell')" />
+              <el-option v-for="name in shellChoices" :key="name" :value="name" :label="name" />
+              <el-option value="custom" :label="t('terminal.customShell')" />
+            </el-select>
+            <el-input v-if="shellChoice === 'custom'" v-model="customShell" size="small"
+              :placeholder="t('terminal.shellPath')" :aria-label="t('terminal.shellPath')" />
+            <span class="terminal-settings-title">{{ t('terminal.startCommand') }}</span>
+            <el-input v-model="startupCommand" type="textarea" :rows="3" :maxlength="4096"
+              :aria-label="t('terminal.startCommand')" placeholder="uve activate mliphub" />
+            <small>{{ t('terminal.startHint') }}</small>
+            <el-button size="small" type="primary" :disabled="shellChoice === 'custom' && !customShell.trim()"
+              @click="applyStartup">{{ t('terminal.saveStartup') }}</el-button>
+          </div>
           <label class="terminal-settings-toggle">
             <span>{{ t('terminal.vimCompatibility') }}</span>
             <el-switch v-model="vimCompatibilityMode" size="small" />
@@ -452,6 +468,7 @@ import { isBackendOffline } from '../../api/backendHealth'
 import { ensureQueueJobsSnapshot, queueJobsSnapshot, queueSchedulerSnapshot, refreshQueueJobs } from '../../stores/queueJobs'
 import { runQueueAction, type QueueJobAction } from '../../api/queue'
 import type { CanvasFileManagerBindingTarget, CanvasTerminalTabBinding } from '../../types/canvasBoard'
+import { readStartup, saveStartup, shellChoices } from './startup'
 import { useTerminalSettings } from '../../composables/useTerminalSettings'
 import { getAttachFailureAction } from './attachFailure'
 import { buildCdCommand } from '../../utils/shellCommand'
@@ -610,6 +627,28 @@ const {
   storeTerminalFontSize,
   storeVimCompatibilityMode
 } = useTerminalSettings()
+
+const shellChoice = ref('auto')
+const customShell = ref('')
+const startupCommand = ref('')
+
+function loadStartupDraft() {
+  const { shell, startup_command } = readStartup(props.workspaceRoot)
+  shellChoice.value = !shell ? 'auto' : shellChoices.includes(shell) ? shell : 'custom'
+  customShell.value = shellChoice.value === 'custom' ? shell! : ''
+  startupCommand.value = startup_command ?? ''
+}
+
+function applyStartup() {
+  const choice = shellChoice.value
+  const shell = choice === 'auto' ? '' : choice === 'custom' ? customShell.value.trim() : choice
+  try {
+    saveStartup(props.workspaceRoot, shell, startupCommand.value)
+    ElMessage.success(t('message.saved'))
+  } catch {
+    ElMessage.error(t('terminal.startSaveFailed'))
+  }
+}
 
 const largeOpen = ref(false)
 const searchInputRef = ref<{ focus: () => void } | null>(null)
@@ -1342,6 +1381,7 @@ async function startTabSession(tab: TerminalTab) {
     await cleanupDetachedSessions()
     if (tab.disposalGen !== generation) return
     const session = await createTerminalSession({
+      ...readStartup(props.workspaceRoot),
       cwd: usableWorkspacePath(tab.cwd || preferredCwd.value),
       rows: terminal.rows,
       cols: terminal.cols,

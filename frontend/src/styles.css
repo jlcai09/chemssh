@@ -4005,6 +4005,8 @@ button.context-menu-item {
 }
 
 .terminal-settings-panel {
+  max-height: min(75vh, 640px);
+  overflow-y: auto;
   display: grid;
   gap: 8px;
   padding: 10px;

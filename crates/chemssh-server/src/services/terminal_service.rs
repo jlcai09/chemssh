@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use serde_json::{json, Value};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::Settings;
 use crate::error::{AppError, AppResult};
 use crate::security::WorkspaceSecurity;
-use crate::services::launcher_proxy::{load_launcher_proxy, PROXY_ENV_KEYS};
+use crate::services::launcher_proxy::{PROXY_ENV_KEYS, load_launcher_proxy};
 
 pub const CWD_MARKER_PREFIX: &str = "\x1b]633;P;Cwd=";
 pub const LEGACY_CWD_EVENT_PREFIX: &str = "\x1b]777;chemssh-cwd=";
@@ -71,10 +71,19 @@ impl TerminalTransferRequest {
 pub enum TerminalEvent {
     Output(Vec<u8>),
     Cwd(String),
-    CwdSyncResult { request_id: u64, path: Option<String> },
-    CommandDone { seq: u64, path: String },
+    CwdSyncResult {
+        request_id: u64,
+        path: Option<String>,
+    },
+    CommandDone {
+        seq: u64,
+        path: String,
+    },
     TransferRequest(TerminalTransferRequest),
-    Error { code: String, message: String },
+    Error {
+        code: String,
+        message: String,
+    },
     Exit(Option<i32>),
 }
 
@@ -174,6 +183,23 @@ fn shell_basename_lower(shell: &str) -> String {
         .unwrap_or(shell)
         .to_ascii_lowercase();
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
+}
+
+fn normalize_startup_command(command: Option<&str>) -> AppResult<Option<String>> {
+    let Some(command) = command else {
+        return Ok(None);
+    };
+    if command.len() > 16384
+        || command
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(AppError::bad_request(
+            "INVALID_STARTUP_COMMAND",
+            "Invalid terminal startup command",
+        ));
+    }
+    Ok((!command.trim().is_empty()).then(|| command.replace("\r\n", "\n").replace('\r', "\n")))
 }
 
 fn shell_is_bash(shell: &str) -> bool {
@@ -360,7 +386,10 @@ fn build_clean_terminal_env(
 
 fn path_starts_with_prefix(entry: &Path, prefix: &Path) -> bool {
     if cfg!(windows) {
-        let e = entry.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let e = entry
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
         let p = prefix
             .to_string_lossy()
             .replace('/', "\\")
@@ -375,7 +404,9 @@ fn path_starts_with_prefix(entry: &Path, prefix: &Path) -> bool {
     }
 }
 
-fn create_transfer_shim_dir(vim_compatibility: bool) -> Option<(tempfile::TempDir, Option<PathBuf>)> {
+fn create_transfer_shim_dir(
+    vim_compatibility: bool,
+) -> Option<(tempfile::TempDir, Option<PathBuf>)> {
     let dir = tempfile::Builder::new()
         .prefix("chemssh-terminal-shim-")
         .tempdir()
@@ -734,7 +765,11 @@ impl SessionProtocolState {
         (events, send_ctrl_c)
     }
 
-    fn resolve_reported_cwd(&self, raw_path: &str, security: &WorkspaceSecurity) -> Option<PathBuf> {
+    fn resolve_reported_cwd(
+        &self,
+        raw_path: &str,
+        security: &WorkspaceSecurity,
+    ) -> Option<PathBuf> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             return None;
@@ -863,7 +898,10 @@ impl SessionProtocolState {
             .resolve_path(Some(raw_cwd))
             .unwrap_or_else(|_| self.cwd.clone());
 
-        let transfer_id = format!("transfer_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let transfer_id = format!(
+            "transfer_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
         let mut paths = Vec::new();
         let mut error = None;
         if direction == "download" {
@@ -919,8 +957,10 @@ impl SessionProtocolState {
         self.native_zmodem_intercepted = true;
         *send_ctrl_c = true;
         if lowered.contains("rz waiting to receive") {
-            let transfer_id =
-                format!("transfer_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+            let transfer_id = format!(
+                "transfer_{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            );
             let req = TerminalTransferRequest {
                 transfer_id: transfer_id.clone(),
                 direction: "upload".to_string(),
@@ -984,7 +1024,12 @@ fn split_possible_marker_prefix(text: &str) -> (&str, &str) {
         TRANSFER_EVENT_PREFIX,
         LEGACY_CWD_EVENT_PREFIX,
     ];
-    let max_len = prefixes.iter().map(|p| p.len()).max().unwrap_or(0).saturating_sub(1);
+    let max_len = prefixes
+        .iter()
+        .map(|p| p.len())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
     let tail_start = text.len().saturating_sub(max_len);
     // Walk forward from the earliest UTF-8 char boundary >= tail_start.
     let mut start = tail_start;
@@ -1129,7 +1174,7 @@ mod platform {
     use nix::ioctl_write_ptr_bad;
     use nix::libc;
     use nix::pty::openpty;
-    use nix::sys::signal::{kill, Signal};
+    use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
 
     ioctl_write_ptr_bad!(tiocswinsz, libc::TIOCSWINSZ, libc::winsize);
@@ -1351,7 +1396,9 @@ mod platform {
                 Some(m) => format!(": {m}"),
                 None => String::new(),
             };
-            Ok(format!("\r\nchemssh transfer {status} ({transfer_id}){suffix}\r\n"))
+            Ok(format!(
+                "\r\nchemssh transfer {status} ({transfer_id}){suffix}\r\n"
+            ))
         }
 
         pub fn try_attach(&self, tx: mpsc::UnboundedSender<TerminalEvent>) -> bool {
@@ -1456,6 +1503,7 @@ mod platform {
         client_id: &str,
         cwd: &Path,
         shell_override: Option<&str>,
+        startup_command: Option<&str>,
         rows: u16,
         cols: u16,
         vim_compatibility: bool,
@@ -1519,20 +1567,45 @@ mod platform {
         if shell_is_bash(&shell) {
             if let Some(dir) = &shim_dir {
                 let rc_path = dir.path().join("bashrc");
-                let rc_content = build_bash_rcfile_content(
+                let mut rc_content = build_bash_rcfile_content(
                     settings.terminal.load_bash_profile,
                     proxy_env.as_ref(),
                 );
+                if let Some(command) = startup_command {
+                    rc_content.push_str(&format!("\n{command}\n"));
+                }
                 if fs::write(&rc_path, rc_content).is_ok() {
                     cmd.arg("--rcfile").arg(rc_path).arg("-i");
                 } else {
+                    if startup_command.is_some() {
+                        return Err(AppError::internal(
+                            "PTY_INIT_FAILED",
+                            "Cannot write Bash startup file",
+                        ));
+                    }
                     cmd.arg("-l");
                 }
+            } else if startup_command.is_some() {
+                return Err(AppError::internal(
+                    "PTY_INIT_FAILED",
+                    "Cannot prepare Bash startup file",
+                ));
             } else {
                 cmd.arg("-l");
             }
         } else if shell_is_fish(&shell) {
             cmd.arg("-l").arg("--init-command").arg(FISH_PROMPT_HOOK);
+            if let Some(command) = startup_command {
+                // Keep the user's command out of the process argument list.
+                let dir = shim_dir.as_ref().ok_or_else(|| {
+                    AppError::internal("PTY_INIT_FAILED", "Cannot prepare Fish startup file")
+                })?;
+                fs::write(dir.path().join("startup.fish"), command).map_err(|_| {
+                    AppError::internal("PTY_INIT_FAILED", "Cannot write Fish startup file")
+                })?;
+                cmd.arg("--init-command")
+                    .arg(r#"source "$CHEMSSH_TRANSFER_SHIM_DIR/startup.fish""#);
+            }
         } else {
             cmd.arg("-l");
         }
@@ -1665,7 +1738,7 @@ mod platform {
     use super::*;
     use std::sync::Condvar;
 
-    use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+    use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
     struct ReaderDoneGuard(Arc<(Mutex<bool>, Condvar)>);
 
@@ -1750,7 +1823,10 @@ mod platform {
             }
             match reply_rx.recv_timeout(PTY_WRITE_TIMEOUT) {
                 Ok(res) => {
-                    self.writer.lock().unwrap_or_else(|e| e.into_inner()).in_flight = false;
+                    self.writer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .in_flight = false;
                     res.map_err(AppError::from)
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(AppError::new(
@@ -1759,7 +1835,10 @@ mod platform {
                     axum::http::StatusCode::REQUEST_TIMEOUT,
                 )),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    self.writer.lock().unwrap_or_else(|e| e.into_inner()).in_flight = false;
+                    self.writer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .in_flight = false;
                     Err(AppError::bad_request(
                         "TERMINAL_CLOSED",
                         "Terminal session is closed",
@@ -1839,7 +1918,9 @@ mod platform {
                 Some(m) => format!(": {m}"),
                 None => String::new(),
             };
-            Ok(format!("\r\nchemssh transfer {status} ({transfer_id}){suffix}\r\n"))
+            Ok(format!(
+                "\r\nchemssh transfer {status} ({transfer_id}){suffix}\r\n"
+            ))
         }
 
         pub fn try_attach(&self, tx: mpsc::UnboundedSender<TerminalEvent>) -> bool {
@@ -1937,12 +2018,7 @@ mod platform {
                 }
             }
             if !exited {
-                if let Err(err) = self
-                    .child
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .kill()
-                {
+                if let Err(err) = self.child.lock().unwrap_or_else(|e| e.into_inner()).kill() {
                     tracing::warn!("ConPTY child kill failed for session {}: {err}", self.id);
                 }
             }
@@ -2017,6 +2093,7 @@ mod platform {
         client_id: &str,
         cwd: &Path,
         shell_override: Option<&str>,
+        startup_command: Option<&str>,
         rows: u16,
         cols: u16,
         vim_compatibility: bool,
@@ -2050,7 +2127,11 @@ mod platform {
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
-                &build_powershell_startup_command(),
+                &format!(
+                    "{}\n{}",
+                    build_powershell_startup_command(),
+                    startup_command.unwrap_or_default()
+                ),
             ]);
         }
 
@@ -2163,11 +2244,7 @@ mod platform {
                     let mut exit_code = None;
                     let deadline = Instant::now() + Duration::from_millis(500);
                     loop {
-                        let status = s
-                            .child
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .try_wait();
+                        let status = s.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
                         match status {
                             Ok(Some(st)) => {
                                 exit_code = Some(st.exit_code() as i32);
@@ -2221,7 +2298,10 @@ impl TerminalManager {
                 .filter(|(_, s)| !s.is_alive() && s.clients() == 0)
                 .map(|(id, _)| id.clone())
                 .collect();
-            dead_ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
+            dead_ids
+                .into_iter()
+                .filter_map(|id| guard.remove(&id))
+                .collect()
         };
         for s in dead {
             s.close();
@@ -2235,6 +2315,7 @@ impl TerminalManager {
         client_id: &str,
         cwd: &Path,
         shell_override: Option<&str>,
+        startup_command: Option<&str>,
         rows: u16,
         cols: u16,
         vim_compatibility: bool,
@@ -2252,6 +2333,7 @@ impl TerminalManager {
                 format!("Terminal cwd is not a directory: {}", cwd.display()),
             ));
         }
+        let startup_command = normalize_startup_command(startup_command)?;
         self.prune_dead_unattached();
         {
             let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -2276,11 +2358,28 @@ impl TerminalManager {
             client_id,
             cwd,
             shell_override,
+            startup_command.as_deref(),
             rows,
             cols,
             vim_compatibility,
             security,
         )?;
+
+        // Other interactive shells consume queued input after their login scripts.
+        #[cfg(unix)]
+        let native_init = shell_is_bash(&session.shell) || shell_is_fish(&session.shell);
+        #[cfg(windows)]
+        let native_init = {
+            let name = shell_basename_lower(&session.shell);
+            name.contains("powershell") || name.starts_with("pwsh")
+        };
+        if !native_init && let Some(command) = startup_command {
+            let input = format!("{}\r", command.trim_end_matches('\n').replace('\n', "\r"));
+            if let Err(err) = session.write_input(input.as_bytes()) {
+                session.close();
+                return Err(err);
+            }
+        }
 
         self.sessions
             .lock()
@@ -2516,8 +2615,7 @@ pub fn run_transfer_shim(args: &[String]) -> i32 {
         }
     };
     let mut stdout = std::io::stdout();
-    if write!(stdout, "\x1b]777;chemssh-transfer;{encoded}\x07").is_err()
-        || stdout.flush().is_err()
+    if write!(stdout, "\x1b]777;chemssh-transfer;{encoded}\x07").is_err() || stdout.flush().is_err()
     {
         return 1;
     }
@@ -2534,7 +2632,10 @@ pub fn run_transfer_shim(args: &[String]) -> i32 {
                 return 1;
             };
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                let success = val.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+                let success = val
+                    .get("success")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if success {
                     return 0;
                 }
@@ -2564,14 +2665,25 @@ mod tests {
     #[test]
     fn bash_rcfile_loads_login_profile_before_prompt_and_proxy() {
         let mut env = HashMap::new();
-        env.insert("http_proxy".to_string(), "http://127.0.0.1:1080".to_string());
-        env.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:1080".to_string());
-        env.insert("no_proxy".to_string(), "localhost,127.0.0.1,it's".to_string());
+        env.insert(
+            "http_proxy".to_string(),
+            "http://127.0.0.1:1080".to_string(),
+        );
+        env.insert(
+            "HTTP_PROXY".to_string(),
+            "http://127.0.0.1:1080".to_string(),
+        );
+        env.insert(
+            "no_proxy".to_string(),
+            "localhost,127.0.0.1,it's".to_string(),
+        );
         env.insert("UNRELATED_VAR".to_string(), "should-not-appear".to_string());
         env.insert("all_proxy".to_string(), "bad\0val".to_string());
 
         let rc = build_bash_rcfile_content(true, Some(&env));
-        let etc_profile_idx = rc.find("source /etc/profile").expect("sources /etc/profile");
+        let etc_profile_idx = rc
+            .find("source /etc/profile")
+            .expect("sources /etc/profile");
         let login_loop_idx = rc
             .find("\"${HOME}/.bash_profile\" \"${HOME}/.bash_login\" \"${HOME}/.profile\"")
             .expect("checks login profiles in order");
@@ -2605,7 +2717,10 @@ mod tests {
     #[test]
     fn bash_rcfile_without_login_profile_reexports_proxy_after_bashrc() {
         let mut env = HashMap::new();
-        env.insert("http_proxy".to_string(), "http://127.0.0.1:1080".to_string());
+        env.insert(
+            "http_proxy".to_string(),
+            "http://127.0.0.1:1080".to_string(),
+        );
 
         let rc = build_bash_rcfile_content(false, Some(&env));
         assert!(!rc.contains("/etc/profile"));
@@ -2649,12 +2764,20 @@ mod tests {
 
         let marker = format!("\x1b]633;P;Cwd={}\x07", sub.display());
         let split = 7;
-        let (ev1, _) = st.process_output_chunk(format!("hi{}", &marker[..split]).as_bytes(), &security);
+        let (ev1, _) =
+            st.process_output_chunk(format!("hi{}", &marker[..split]).as_bytes(), &security);
         assert!(matches!(ev1.as_slice(), [TerminalEvent::Output(b)] if b == b"hi"));
 
-        let (ev2, _) = st.process_output_chunk(format!("{}bye", &marker[split..]).as_bytes(), &security);
-        assert!(ev2.iter().any(|e| matches!(e, TerminalEvent::Cwd(p) if p == &sub.to_string_lossy())));
-        assert!(ev2.iter().any(|e| matches!(e, TerminalEvent::Output(b) if b == b"bye")));
+        let (ev2, _) =
+            st.process_output_chunk(format!("{}bye", &marker[split..]).as_bytes(), &security);
+        assert!(
+            ev2.iter()
+                .any(|e| matches!(e, TerminalEvent::Cwd(p) if p == &sub.to_string_lossy()))
+        );
+        assert!(
+            ev2.iter()
+                .any(|e| matches!(e, TerminalEvent::Output(b) if b == b"bye"))
+        );
     }
 
     #[test]
@@ -2708,6 +2831,80 @@ mod tests {
     }
 
     #[test]
+    fn startup_command_normalization() {
+        assert_eq!(normalize_startup_command(None).unwrap(), None);
+        assert_eq!(normalize_startup_command(Some(" \r\n")).unwrap(), None);
+        assert_eq!(
+            normalize_startup_command(Some("a\r\nb\rc"))
+                .unwrap()
+                .as_deref(),
+            Some("a\nb\nc")
+        );
+        assert!(normalize_startup_command(Some("a\0b")).is_err());
+        assert!(normalize_startup_command(Some(&"a".repeat(16385))).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_command_runs_in_interactive_shell_once() {
+        for (shell, init) in [
+            ("bash", "export CHEMSSH_TEST_VALUE=ready"),
+            ("fish", "set -gx CHEMSSH_TEST_VALUE ready"),
+            ("sh", "export CHEMSSH_TEST_VALUE=ready"),
+        ] {
+            if std::process::Command::new(shell)
+                .arg("-c")
+                .arg("exit")
+                .output()
+                .is_err()
+            {
+                continue;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path();
+            let mut settings = Settings::default();
+            settings.terminal.enabled = true;
+            let manager = TerminalManager::new(1, 0);
+            let startup = format!("{init}\r\necho once >> '{}'", cwd.join("count").display());
+            let session = manager
+                .create_session(
+                    &settings,
+                    "test",
+                    cwd,
+                    Some(shell),
+                    Some(&startup),
+                    24,
+                    80,
+                    true,
+                    WorkspaceSecurity::new(cwd, false),
+                )
+                .unwrap();
+            let input = format!(
+                "echo $CHEMSSH_TEST_VALUE > '{}'\r",
+                cwd.join("value").display()
+            );
+            session.write_input(input.as_bytes()).unwrap();
+            for _ in 0..150 {
+                if fs::read_to_string(cwd.join("value")).is_ok_and(|s| s == "ready\n") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            session.close();
+            assert_eq!(
+                fs::read_to_string(cwd.join("count")).unwrap_or_default(),
+                "once\n",
+                "{shell}"
+            );
+            assert_eq!(
+                fs::read_to_string(cwd.join("value")).unwrap_or_default(),
+                "ready\n",
+                "{shell}"
+            );
+        }
+    }
+
+    #[test]
     fn default_shell_prefers_explicit_config() {
         assert_eq!(default_shell(Some("  /usr/bin/fish  ")), "/usr/bin/fish");
     }
@@ -2752,7 +2949,9 @@ mod tests {
         let cwd = std::env::temp_dir();
         let security = WorkspaceSecurity::new(&cwd, true);
         let session = manager
-            .create_session(&settings, "win-test", &cwd, None, 24, 80, true, security)
+            .create_session(
+                &settings, "win-test", &cwd, None, None, 24, 80, true, security,
+            )
             .expect("spawn ConPTY session");
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let mgr_id = session.id.clone();

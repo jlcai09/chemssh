@@ -4,6 +4,7 @@ import { clientIdHeaders, getClientId } from './clientSession'
 export interface CreateTerminalSessionPayload {
   cwd?: string | null
   shell?: string | null
+  startup_command?: string
   rows?: number
   cols?: number
   vim_compatibility?: boolean

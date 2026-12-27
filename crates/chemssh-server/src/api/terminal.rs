@@ -49,6 +49,8 @@ struct CreateSessionReq {
     #[serde(default)]
     shell: Option<String>,
     #[serde(default)]
+    startup_command: Option<String>,
+    #[serde(default)]
     rows: Option<i64>,
     #[serde(default)]
     cols: Option<i64>,
@@ -138,6 +140,7 @@ async fn create_session(
             &client_id,
             &cwd,
             shell_override.as_deref(),
+            req.startup_command.as_deref(),
             rows,
             cols,
             vim_compatibility,
