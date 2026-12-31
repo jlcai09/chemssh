@@ -3,8 +3,6 @@ import type { FileItem, PreviewType } from './files'
 const STRUCTURE_FALLBACK_EXTENSIONS = new Set([
   '.xyz',
   '.pdb',
-  '.mol',
-  '.sdf',
   '.cif',
   '.traj',
   '.extxyz',
@@ -15,13 +13,10 @@ const STRUCTURE_FALLBACK_EXTENSIONS = new Set([
   '.arc',
   '.cube',
   '.cub',
-  '.gen',
   '.db',
   '.lammps',
   '.dump',
-  '.gjf',
-  '.com',
-  '.pwi',
+  '.data',
   '.ftraj'
 ])
 const IMAGE_FALLBACK_EXTENSIONS = new Set([

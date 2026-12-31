@@ -22,6 +22,12 @@ use crate::state::AppState;
 pub const TOKEN_COOKIE_NAME: &str = "chemssh_token";
 pub const TOKEN_HEADER_NAME: &str = "x-chemssh-token";
 
+fn bearer_token(header: &str) -> Option<&str> {
+    let (scheme, token) = header.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
 fn unix_ms_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -121,9 +127,7 @@ pub async fn token_auth_middleware(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(bearer_token)
         .map(ToOwned::to_owned);
     let x_token = req
         .headers()
@@ -160,10 +164,9 @@ pub async fn token_auth_middleware(
             let secure = is_https_request(&req);
             let mut resp = next.run(req).await;
             if need_cookie {
-                let samesite = if secure { "Strict" } else { "Lax" };
                 let secure_flag = if secure { "; Secure" } else { "" };
                 let cookie = format!(
-                    "{TOKEN_COOKIE_NAME}={tok}; Path=/api; HttpOnly; SameSite={samesite}{secure_flag}"
+                    "{TOKEN_COOKIE_NAME}={tok}; Path=/api; HttpOnly; SameSite=Strict{secure_flag}"
                 );
                 if let Ok(val) = HeaderValue::from_str(&cookie) {
                     resp.headers_mut().append(SET_COOKIE, val);
@@ -203,8 +206,9 @@ pub struct ActiveRequestGuard {
 
 impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
-        self.manager.active_requests.fetch_sub(1, Ordering::AcqRel);
+        // Publish the completion timestamp before the final active count can reach zero.
         self.manager.touch();
+        self.manager.active_requests.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -264,17 +268,57 @@ impl IdleShutdownManager {
     }
 }
 
+// Retain the allowance across response streaming, but do not alter HTTP size
+// hints or discard trailers. Dropping an abandoned body also releases the guard.
+struct GuardedBody<G> {
+    inner: Body,
+    guard: Option<G>,
+}
+
+impl<G: Unpin> http_body::Body for GuardedBody<G> {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let result = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
+        if matches!(result, std::task::Poll::Ready(None | Some(Err(_)))) {
+            this.guard.take();
+        }
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn guard_response(resp: Response, guard: impl Send + Unpin + 'static) -> Response {
+    use http_body::Body as _;
+    if resp.body().is_end_stream() {
+        return resp;
+    }
+    let (parts, inner) = resp.into_parts();
+    Response::from_parts(parts, Body::new(GuardedBody { inner, guard: Some(guard) }))
+}
+
 pub async fn idle_shutdown_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
-    let _guard = if !is_health_exempt(req.method(), req.uri().path()) {
-        Some(state.idle_shutdown.begin_request())
-    } else {
-        None
-    };
-    next.run(req).await
+    if is_health_exempt(req.method(), req.uri().path()) {
+        return next.run(req).await;
+    }
+    let guard = state.idle_shutdown.begin_request();
+    guard_response(next.run(req).await, guard)
 }
 
 pub async fn structure_concurrency_middleware(
@@ -295,14 +339,18 @@ pub async fn structure_concurrency_middleware(
         None
     };
 
-    let _guard = match permit {
+    let guard = match permit {
         Some(Ok(g)) => Some(g),
         Some(Err(_)) => {
             return AppError::internal("CONCURRENCY_ERROR", "semaphore closed").into_response();
         }
         None => None,
     };
-    next.run(req).await
+    let resp = next.run(req).await;
+    match guard {
+        Some(guard) => guard_response(resp, guard),
+        None => resp,
+    }
 }
 
 const MAX_BROTLI_BYTES: usize = 16 * 1024 * 1024;
@@ -441,4 +489,36 @@ pub async fn brotli_middleware(
     );
     parts.headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
     Response::from_parts(parts, Body::from(compressed))
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn response_guard_survives_headers_and_drops_at_end_or_disconnect() {
+        let idle = Arc::new(IdleShutdownManager::new(60));
+        let pending = Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        let response = guard_response(Response::new(pending), idle.begin_request());
+        assert_eq!(idle.active_requests(), 1);
+        drop(response);
+        assert_eq!(idle.active_requests(), 0);
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let body = Body::from("sample");
+        let guarded = guard_response(Response::new(body), sem.clone().acquire_owned().await.unwrap());
+        assert_eq!(sem.available_permits(), 0);
+        use http_body::Body as _;
+        assert_eq!(guarded.body().size_hint().exact(), Some(6));
+        assert_eq!(axum::body::to_bytes(guarded.into_body(), 6).await.unwrap(), "sample");
+        assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[test]
+    fn bearer_scheme_is_ascii_case_insensitive() {
+        assert_eq!(bearer_token("BEARER abc"), Some("abc"));
+        assert_eq!(bearer_token("bEaReR abc"), Some("abc"));
+        assert_eq!(bearer_token("Basic abc"), None);
+        assert_eq!(bearer_token("Bearer  "), None);
+    }
 }

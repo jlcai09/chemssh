@@ -16,7 +16,7 @@ pub struct AppState {
     pub security: WorkspaceSecurity,
     pub client_cache: ClientCacheService,
     pub plugin_service: PluginService,
-    pub terminal_manager: TerminalManager,
+    pub terminal_manager: Arc<TerminalManager>,
     pub idle_shutdown: Arc<IdleShutdownManager>,
     pub sem_structure_reads: Arc<Semaphore>,
     pub sem_structure_streams: Arc<Semaphore>,
@@ -30,7 +30,7 @@ impl AppState {
             WorkspaceSecurity::new(&settings.workspace.root, settings.workspace.allow_outside_root);
         let client_cache = ClientCacheService::new(&settings);
         let plugin_service = PluginService::new(&settings);
-        let terminal_manager = TerminalManager::new(settings.terminal.max_sessions, effective_port);
+        let terminal_manager = Arc::new(TerminalManager::new(settings.terminal.max_sessions, effective_port));
         let idle_shutdown = Arc::new(IdleShutdownManager::new(settings.server.idle_shutdown_seconds));
         let dist_candidate = get_install_root().join("frontend").join("dist");
         let frontend_dist = dist_candidate

@@ -1,8 +1,13 @@
+import { ElMessageBox } from 'element-plus'
 import { uploadFile } from '../api/files'
+import { filesToUploadEntries, prepareUploadEntries } from '../api/uploadEntries'
+import { confirmOversizedUpload } from '../api/uploadSizeCheck'
+import { useSystemStore } from '../stores/system'
 import { requestBlob } from '../api/http'
 import { t } from '../i18n'
 
 export function useTerminalTransfer() {
+  const systemStore = useSystemStore()
   async function chooseTransferFiles(): Promise<File[]> {
     return new Promise(resolve => {
       const input = document.createElement('input')
@@ -109,8 +114,27 @@ export function useTerminalTransfer() {
         if (uploadHandler) {
           await uploadHandler(message.cwd, files)
         } else {
-          for (const file of files) {
-            await uploadFile(message.cwd, file)
+          const prepared = await prepareUploadEntries(filesToUploadEntries(files), {
+            targetPath: message.cwd,
+            promptConflict: async name => {
+              try {
+                await ElMessageBox.confirm(t('upload.conflictMessage', { name }), t('upload.conflictTitle'), {
+                  type: 'warning',
+                  confirmButtonText: t('upload.overwrite'),
+                  cancelButtonText: t('common.cancel')
+                })
+                return { action: 'overwrite', applyAll: false }
+              } catch {
+                return { action: 'cancel', applyAll: false }
+              }
+            }
+          })
+          if (prepared.collisionPath) throw new Error(t('message.uploadPathCollision', { path: prepared.collisionPath }))
+          if (prepared.cancelled) throw new Error(t('terminal.transferCancelled'))
+          if (prepared.invalidCount) throw new Error(t('message.uploadInvalidPath', { count: prepared.invalidCount }))
+          if (!await confirmOversizedUpload(systemStore.systemInfo, prepared.entries)) throw new Error(t('terminal.transferCancelled'))
+          for (const entry of prepared.entries) {
+            await uploadFile(message.cwd, entry.file, { relativePath: entry.relativePath, overwrite: entry.overwrite })
           }
         }
         sendResult({

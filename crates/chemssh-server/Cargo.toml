@@ -19,6 +19,10 @@ clap.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 http.workspace = true
+http-body = "1"
+hmac = "0.13"
+sha2 = "0.11"
+getrandom = "0.3"
 image.workspace = true
 lzma-rust2.workspace = true
 mime.workspace = true
@@ -48,3 +52,4 @@ nix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 portable-pty.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }

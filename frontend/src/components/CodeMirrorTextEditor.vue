@@ -10,7 +10,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { basicSetup } from 'codemirror'
-import { Compartment, EditorSelection, EditorState, Prec, type Extension } from '@codemirror/state'
+import { Compartment, EditorSelection, EditorState, Prec, type Extension, Transaction } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import { indentUnit, StreamLanguage } from '@codemirror/language'
 import { indentWithTab } from '@codemirror/commands'
@@ -174,7 +174,8 @@ function setEditorValue(value: string) {
   )
   view.dispatch({
     changes: { from: 0, to: current.length, insert: normalized },
-    selection: nextSelection
+    selection: nextSelection,
+    annotations: Transaction.addToHistory.of(false)
   })
   syncing = false
 }

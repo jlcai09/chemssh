@@ -58,7 +58,19 @@ export async function loadClientPreferencesState() {
 
 export function setClientPreferencesState(next: Partial<ClientPreferences> | null | undefined) {
   const patch = (next ?? { version: 1 }) as unknown as Record<string, unknown>
-  preferences.value = normalizeScopedPreferences(deepMerge(preferences.value as unknown as Record<string, unknown>, patch))
+  const merged = deepMerge(preferences.value as unknown as Record<string, unknown>, patch)
+  const terminalPatch = patch.terminal
+  if (isPlainObject(terminalPatch) && 'startup' in terminalPatch) {
+    // startup is a profile-keyed map: replace it as a whole instead of deep-merging,
+    // otherwise deleting one Launcher profile's entry would keep it alive.
+    const startup = terminalPatch.startup
+    const terminal = merged.terminal
+    if (isPlainObject(terminal)) {
+      if (startup === undefined) delete terminal.startup
+      else if (isPlainObject(startup)) terminal.startup = { ...startup }
+    }
+  }
+  preferences.value = normalizeScopedPreferences(merged)
   writeLocalPreferences(preferences.value)
 }
 

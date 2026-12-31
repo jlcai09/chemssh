@@ -8,12 +8,14 @@ const FAILED_SNAPSHOT_RETRY_DELAY_MS = 5_000
 export const queueJobsSnapshot = shallowRef<QueueItem[]>([])
 export const queueSchedulerSnapshot = shallowRef('')
 let snapshotSavedAt = 0
+let snapshotGeneration = 0
 let retryAfter = 0
 let inflight: Promise<void> | null = null
 
 export function publishQueueJobs(items: QueueItem[], scheduler = '') {
   queueJobsSnapshot.value = items
   queueSchedulerSnapshot.value = scheduler
+  snapshotGeneration++
   snapshotSavedAt = Date.now()
   retryAfter = 0
 }
@@ -26,8 +28,11 @@ export async function ensureQueueJobsSnapshot(maxAgeMs = DEFAULT_SNAPSHOT_MAX_AG
 
 function fetchQueueJobsSnapshot() {
   if (inflight) return inflight
+  const generation = snapshotGeneration
   inflight = listQueue({ currentUserOnly: true })
-    .then(response => publishQueueJobs(response.items, response.scheduler))
+    .then(response => {
+      if (snapshotGeneration === generation) publishQueueJobs(response.items, response.scheduler)
+    })
     .catch(() => {
       retryAfter = Date.now() + FAILED_SNAPSHOT_RETRY_DELAY_MS
     })

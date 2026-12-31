@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -10,18 +11,42 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::error::{AppError, AppResult};
 use crate::security::WorkspaceSecurity;
 use crate::services::client_cache::validate_client_id;
-use crate::services::terminal_service::{TerminalEvent, TerminalSession, MAX_JS_SAFE_INT};
+use crate::services::terminal_service::{
+    MAX_JS_SAFE_INT, TERMINAL_EVENT_CAPACITY, TerminalAttachError, TerminalEvent, TerminalSession,
+};
 use crate::state::AppState;
 
 pub const TERMINAL_READY_PROTOCOL: &str = "chemssh-terminal-ready";
 const WS_CLOSE_POLICY_VIOLATION: u16 = 1008;
 const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const WS_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+
+struct TerminalWebSocketSink {
+    inner: futures_util::stream::SplitSink<WebSocket, Message>,
+    failed: bool,
+}
+
+impl TerminalWebSocketSink {
+    async fn send(&mut self, message: Message) -> Result<(), ()> {
+        if self.failed {
+            return Err(());
+        }
+        if matches!(tokio::time::timeout(WS_SEND_TIMEOUT, self.inner.send(message)).await, Ok(Ok(()))) {
+            Ok(())
+        } else {
+            self.failed = true;
+            Err(())
+        }
+    }
+}
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -32,14 +57,10 @@ pub fn router() -> Router<Arc<AppState>> {
 
 #[derive(Debug, Deserialize)]
 struct ClientQuery {
-    #[serde(default = "default_client_id")]
+    #[serde(default)]
     client_id: String,
     #[serde(default)]
     binary: Option<String>,
-}
-
-fn default_client_id() -> String {
-    "default".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,6 +71,8 @@ struct CreateSessionReq {
     shell: Option<String>,
     #[serde(default)]
     startup_command: Option<String>,
+    #[serde(default)]
+    apply_to_tmux: bool,
     #[serde(default)]
     rows: Option<i64>,
     #[serde(default)]
@@ -73,10 +96,7 @@ fn resolve_client_id(headers: &HeaderMap, query_val: &str) -> String {
     {
         return h.to_string();
     }
-    if !query_val.trim().is_empty() {
-        return query_val.trim().to_string();
-    }
-    "default".to_string()
+    query_val.trim().to_string()
 }
 
 fn resolve_terminal_cwd(security: &WorkspaceSecurity, raw_cwd: Option<&str>) -> AppResult<PathBuf> {
@@ -98,7 +118,13 @@ fn resolve_terminal_cwd(security: &WorkspaceSecurity, raw_cwd: Option<&str>) -> 
     Ok(cwd)
 }
 
-fn validate_terminal_size(value: Option<i64>, default: u16, min: i64, max: i64, field: &str) -> AppResult<u16> {
+fn validate_terminal_size(
+    value: Option<i64>,
+    default: u16,
+    min: i64,
+    max: i64,
+    field: &str,
+) -> AppResult<u16> {
     let Some(v) = value else {
         return Ok(default.clamp(min as u16, max as u16));
     };
@@ -127,12 +153,27 @@ async fn create_session(
         ));
     }
     let cwd = resolve_terminal_cwd(&state.security, req.cwd.as_deref())?;
-    let rows = validate_terminal_size(req.rows, state.settings.terminal.default_rows, 2, 200, "rows")?;
-    let cols = validate_terminal_size(req.cols, state.settings.terminal.default_cols, 20, 500, "cols")?;
+    let rows = validate_terminal_size(
+        req.rows,
+        state.settings.terminal.default_rows,
+        2,
+        200,
+        "rows",
+    )?;
+    let cols = validate_terminal_size(
+        req.cols,
+        state.settings.terminal.default_cols,
+        20,
+        500,
+        "cols",
+    )?;
     let shell_override = req.shell.clone();
     let vim_compatibility = req.vim_compatibility;
     let security = state.security.clone();
     let st = state.clone();
+    // Start sweeping before creation, even if the POST is dropped before
+    // its blocking task can deliver the session ID to the browser.
+    state.terminal_manager.ensure_reaper();
 
     let session = tokio::task::spawn_blocking(move || {
         st.terminal_manager.create_session(
@@ -141,6 +182,7 @@ async fn create_session(
             &cwd,
             shell_override.as_deref(),
             req.startup_command.as_deref(),
+            req.apply_to_tmux,
             rows,
             cols,
             vim_compatibility,
@@ -150,6 +192,7 @@ async fn create_session(
     .await
     .map_err(|e| AppError::internal("PTY_THREAD_ERROR", e.to_string()))??;
 
+    session.hold_until_exit(state.idle_shutdown.begin_request());
     Ok(Json(session.to_response()))
 }
 
@@ -199,13 +242,12 @@ async fn ws_handler(
     if ready_proto {
         upgrade = upgrade.protocols([TERMINAL_READY_PROTOCOL]);
     }
-    Ok(upgrade.on_upgrade(move |socket| {
-        handle_ws(socket, state, session_id, client_id, binary_mode)
-    }))
+    Ok(upgrade
+        .on_upgrade(move |socket| handle_ws(socket, state, session_id, client_id, binary_mode)))
 }
 
 async fn send_ws_error_and_close(
-    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ws_tx: &mut TerminalWebSocketSink,
     code: &str,
     message: &str,
     close_code: u16,
@@ -227,7 +269,6 @@ async fn send_ws_error_and_close(
             reason: message.into(),
         })))
         .await;
-    let _ = ws_tx.close().await;
 }
 
 fn error_payload(err: &AppError, request_id: Option<u64>) -> Value {
@@ -247,6 +288,16 @@ async fn write_terminal_input(session: Arc<TerminalSession>, data: Vec<u8>) -> A
         .map_err(|e| AppError::internal("TERMINAL_MESSAGE_FAILED", e.to_string()))?
 }
 
+struct TerminalAttachment(Arc<TerminalSession>);
+
+impl Drop for TerminalAttachment {
+    fn drop(&mut self) {
+        // A transport failure starts a recovery lease, unlike an explicit
+        // DELETE which terminates the PTY immediately.
+        self.0.detach();
+    }
+}
+
 async fn handle_ws(
     socket: WebSocket,
     state: Arc<AppState>,
@@ -254,10 +305,16 @@ async fn handle_ws(
     client_id: String,
     binary_mode: bool,
 ) {
-    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (sink, mut ws_rx) = socket.split();
+    let mut ws_tx = TerminalWebSocketSink { inner: sink, failed: false };
     if let Err(err) = validate_client_id(&client_id) {
-        send_ws_error_and_close(&mut ws_tx, &err.code, &err.message, WS_CLOSE_POLICY_VIOLATION)
-            .await;
+        send_ws_error_and_close(
+            &mut ws_tx,
+            &err.code,
+            &err.message,
+            WS_CLOSE_POLICY_VIOLATION,
+        )
+        .await;
         return;
     }
     if !state.settings.terminal.enabled {
@@ -285,33 +342,52 @@ async fn handle_ws(
         }
     };
 
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TerminalEvent>();
-    if !session.try_attach(ev_tx) {
-        send_ws_error_and_close(
-            &mut ws_tx,
-            "TERMINAL_SESSION_ATTACHED",
-            "Terminal session is already attached by another client",
-            WS_CLOSE_TRY_AGAIN_LATER,
-        )
-        .await;
+    let (ev_tx, mut ev_rx) = mpsc::channel::<TerminalEvent>(TERMINAL_EVENT_CAPACITY);
+    if let Err(reason) = session.try_attach(ev_tx) {
+        let (code, message, close) = match reason {
+            TerminalAttachError::Unavailable => (
+                "TERMINAL_SESSION_NOT_FOUND",
+                "Terminal session not found or its reconnect window has expired",
+                WS_CLOSE_POLICY_VIOLATION,
+            ),
+            TerminalAttachError::Attached => (
+                "TERMINAL_SESSION_ATTACHED",
+                "Terminal session is already attached by another client",
+                WS_CLOSE_TRY_AGAIN_LATER,
+            ),
+        };
+        send_ws_error_and_close(&mut ws_tx, code, message, close).await;
         return;
     }
 
+    let _attachment = TerminalAttachment(session.clone());
+    let _active_terminal = state.idle_shutdown.begin_request();
     if ws_tx
         .send(Message::Text(json!({ "type": "ready" }).to_string().into()))
         .await
         .is_err()
     {
-        if session.detach() == 0 {
-            let sid = session.id.clone();
-            let st = state.clone();
-            let _ = tokio::task::spawn_blocking(move || st.terminal_manager.remove(&sid)).await;
-        }
         return;
     }
 
+    let mut last_received = tokio::time::Instant::now();
+    let mut heartbeat = tokio::time::interval_at(
+        last_received + WS_HEARTBEAT_INTERVAL,
+        WS_HEARTBEAT_INTERVAL,
+    );
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                // WebSocket clients answer ping independently of the browser
+                // tab's JS timers. Detect a dead TCP peer even for a quiet PTY.
+                if last_received.elapsed() >= WS_HEARTBEAT_TIMEOUT
+                    || ws_tx.send(Message::Ping(axum::body::Bytes::new())).await.is_err()
+                {
+                    break;
+                }
+            }
             ev_opt = ev_rx.recv() => {
                 let Some(ev) = ev_opt else {
                     break;
@@ -394,6 +470,9 @@ async fn handle_ws(
                 }
             }
             incoming = ws_rx.next() => {
+                if matches!(&incoming, Some(Ok(_))) {
+                    last_received = tokio::time::Instant::now();
+                }
                 match incoming {
                     Some(Ok(Message::Binary(data))) => {
                         if let Err(err) = write_terminal_input(session.clone(), data.to_vec()).await {
@@ -432,25 +511,23 @@ async fn handle_ws(
                                 .await;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}
                 }
             }
         }
+        if ws_tx.failed {
+            break;
+        }
     }
 
-    if session.detach() == 0 {
-        let sid = session.id.clone();
-        let st = state.clone();
-        let _ = tokio::task::spawn_blocking(move || st.terminal_manager.remove(&sid)).await;
-    }
 }
 
 async fn handle_client_message(
     state: &Arc<AppState>,
     session: &Arc<TerminalSession>,
     obj: &serde_json::Map<String, Value>,
-    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ws_tx: &mut TerminalWebSocketSink,
 ) -> Result<(), (AppError, Option<u64>)> {
     let msg_type = obj.get("type").and_then(|v| v.as_str());
     let request_id: Option<u64>;
@@ -481,7 +558,12 @@ async fn handle_client_message(
             let s = session.clone();
             tokio::task::spawn_blocking(move || s.resize(rows, cols))
                 .await
-                .map_err(|e| (AppError::internal("TERMINAL_MESSAGE_FAILED", e.to_string()), None))?
+                .map_err(|e| {
+                    (
+                        AppError::internal("TERMINAL_MESSAGE_FAILED", e.to_string()),
+                        None,
+                    )
+                })?
                 .map_err(|e| (e, None))?;
         }
         Some(t @ ("queue_cwd" | "sync_cwd")) => {
@@ -557,10 +639,7 @@ async fn handle_client_message(
                 .filter(|&n| n >= 1 && n <= MAX_JS_SAFE_INT)
             else {
                 return Err((
-                    AppError::bad_request(
-                        "INVALID_REQUEST_ID",
-                        "Invalid terminal cwd request id",
-                    ),
+                    AppError::bad_request("INVALID_REQUEST_ID", "Invalid terminal cwd request id"),
                     None,
                 ));
             };
@@ -620,7 +699,12 @@ async fn handle_client_message(
                 s.format_transfer_result(&transfer_id, success, message.as_deref())
             })
             .await
-            .map_err(|e| (AppError::internal("TERMINAL_MESSAGE_FAILED", e.to_string()), None))?
+            .map_err(|e| {
+                (
+                    AppError::internal("TERMINAL_MESSAGE_FAILED", e.to_string()),
+                    None,
+                )
+            })?
             .map_err(|e| (e, None))?;
             let _ = ws_tx
                 .send(Message::Text(

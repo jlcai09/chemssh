@@ -145,7 +145,7 @@ Releases are built and published by GitHub Actions (`.github/workflows/release.y
 - Push a version tag matching `Cargo.toml` (for example `v0.4.0`) to build all platforms, verify checksums, and publish the GitHub Release.
 - Or run **Release (Multi-Platform)** manually via `workflow_dispatch` with `dry_run: true` to build archives and inspect `latest.json` without publishing.
 
-Linux release binaries are built as fully static `musl` executables (`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`) inside `rust:alpine` containers to avoid glibc version requirements on older Linux systems. macOS builds target `aarch64-apple-darwin` and `x86_64-apple-darwin`. Windows server builds target `x86_64-pc-windows-msvc` (ConPTY via `portable-pty`). Release assets contain pre-built `frontend/dist/`, the `.tar.gz`/`.zip` archives per target, and `latest.json` (no separate `.sha256` files).
+Linux release binaries are built as fully static `musl` executables (`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`) inside `rust:alpine` containers to avoid glibc version requirements on older Linux systems. macOS builds target `aarch64-apple-darwin` (Apple Silicon). Windows server builds target `x86_64-pc-windows-msvc` (ConPTY via `portable-pty`). Release assets contain pre-built `frontend/dist/`, the `.tar.gz`/`.zip` archives per target, and `latest.json` (no separate `.sha256` files).
 
 See [docs/RELEASE.md](docs/RELEASE.md) for detailed release procedures.
 

@@ -1,3 +1,4 @@
+import { withLauncherAuthScope } from './apiBase'
 import { API_BASE, ApiError, applyAuthQuery, authHeaders, fetchWithAuthRetry } from './http'
 import { isPathAllowedInWorkspace, isPathInsideWorkspace } from './workspaceScope'
 import type { SystemInfo } from './system'
@@ -78,7 +79,7 @@ export function launcherFileIconUrl(
   url.searchParams.set('is_dir', item.type === 'directory' ? '1' : '0')
   url.searchParams.set('size', String(size))
   applyAuthQuery(url.searchParams)
-  return url.toString()
+  return withLauncherAuthScope(url)
 }
 
 export function canLauncherOpenItem(
@@ -189,5 +190,16 @@ async function bridgeRequest<T>(endpoint: string, options: RequestInit = {}): Pr
 function bridgeUrl(endpoint: string) {
   if (/^https?:\/\//i.test(endpoint)) return endpoint
   const path = endpoint.startsWith('/') ? endpoint : `/${endpoint}`
+  // The launcher itself serves these endpoints at the proxy origin root;
+  // include the explicit profile for old and new launcher versions alike.
+  if (typeof window !== 'undefined' && path.startsWith('/api/chemssh-bridge/')) {
+    const page = new URL(window.location.href)
+    const profileId = page.searchParams.get('profile_id')
+    if (profileId) {
+      const url = new URL(path, page)
+      url.searchParams.set('profile_id', profileId)
+      return url.toString()
+    }
+  }
   return `${API_BASE}${path}`
 }

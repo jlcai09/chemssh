@@ -77,6 +77,12 @@ export interface ThemePreferences {
   glassBlur: boolean
 }
 
+export interface TerminalStartupPreference {
+  shell?: string
+  startupCommand?: string
+  applyToTmux?: boolean
+}
+
 export interface ClientPreferences {
   version: 1
   terminal?: {
@@ -84,6 +90,9 @@ export interface ClientPreferences {
     autoCopySelection?: boolean
     refreshFileManagerAfterCommand?: boolean
     silentCdMode?: boolean
+    // Keyed by Launcher profile id (or "direct" outside the Launcher) so
+    // profiles sharing one server/workspace keep independent startup settings.
+    startup?: Record<string, TerminalStartupPreference>
     tabs?: CanvasTerminalTabBinding[]
   }
   logs?: {

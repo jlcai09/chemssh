@@ -513,12 +513,16 @@ const directoryRefresh = createDirectoryRefresh(
   }
 )
 
+let directoryRequest = 0
+
 async function loadDirectory(path?: string, options: { recordHistory?: boolean; refresh?: boolean } = {}) {
   directoryRefresh.cancel()
+  const serial = ++directoryRequest
   const previousPath = currentPath.value
   loading.value = true
   try {
     const response = await listFiles(path || undefined, { refresh: options.refresh })
+    if (serial !== directoryRequest) return
     listing.value = response
     directoryLoadError.value = null
     currentPath.value = response.path
@@ -528,6 +532,7 @@ async function loadDirectory(path?: string, options: { recordHistory?: boolean; 
     selectedItem.value = null
     emit('path-change', response.path)
   } catch (error) {
+    if (serial !== directoryRequest) return
     const message = apiErrorMessage(error, 'message.directoryLoadFailed')
     ElMessage.error(message)
     listing.value = null
@@ -540,7 +545,7 @@ async function loadDirectory(path?: string, options: { recordHistory?: boolean; 
     }
     if (path?.trim()) pathInput.value = path
   } finally {
-    loading.value = false
+    if (serial === directoryRequest) loading.value = false
   }
 }
 
@@ -698,7 +703,7 @@ async function compressSelection(format: ArchiveFormat) {
   if (paths.length === 0 || !target) return
   try {
     const response = await compressPaths(paths, target, format)
-    await loadDirectory(target, { refresh: true })
+    if (!loading.value && currentPath.value === target) await loadDirectory(target, { refresh: true })
     emit('directories-change', [target])
     ElMessage.success(t('message.compressed', { name: response.path?.split(/[\\/]/).pop() ?? format }))
   } catch (error) {
@@ -713,7 +718,7 @@ async function extractSelection() {
   if (!item || !target) return
   try {
     await extractArchive(item.path, target)
-    await loadDirectory(target, { refresh: true })
+    if (!loading.value && currentPath.value === target) await loadDirectory(target, { refresh: true })
     emit('directories-change', [target])
     ElMessage.success(t('message.extracted'))
   } catch (error) {
@@ -810,7 +815,7 @@ async function promptCreateFile() {
     return
   }
   try {
-    await writeFile(joinDisplayPath(currentPath.value, name), '')
+    await writeFile(joinDisplayPath(currentPath.value, name), '', { createNew: true })
     await loadDirectory(currentPath.value, { refresh: true })
     ElMessage.success(t('message.fileCreated'))
   } catch (error) {
@@ -845,10 +850,17 @@ async function handleUpload(files: File[]) {
 
 async function handleUploadEntries(entries: UploadEntry[], targetPath = currentPath.value) {
   if (entries.length === 0) return
-  const preparedResult = await prepareUploadEntries(entries, {
-    targetPath,
-    promptConflict: promptUploadConflict
-  })
+  let preparedResult
+  try {
+    preparedResult = await prepareUploadEntries(entries, { targetPath, promptConflict: promptUploadConflict })
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : t('message.uploadFailed'))
+    return
+  }
+  if (preparedResult.collisionPath) {
+    ElMessage.error(t('message.uploadPathCollision', { path: preparedResult.collisionPath }))
+    return
+  }
   if (preparedResult.invalidCount > 0) ElMessage.error(t('message.uploadInvalidPath', { count: preparedResult.invalidCount }))
   if (preparedResult.renamedCount > 0) ElMessage.info(t('message.uploadPathRenamed', { count: preparedResult.renamedCount }))
   const prepared = preparedResult.entries
@@ -862,7 +874,7 @@ async function handleUploadEntries(entries: UploadEntry[], targetPath = currentP
   let firstError: unknown = null
   for (const entry of prepared) {
     try {
-      await uploadFile(targetPath, entry.file, { relativePath: entry.relativePath })
+      await uploadFile(targetPath, entry.file, { relativePath: entry.relativePath, overwrite: entry.overwrite })
       uploaded += 1
     } catch (error) {
       firstError ??= error
@@ -1118,9 +1130,7 @@ function handleDrop(event: DragEvent) {
   event.preventDefault()
   dragUploadDepth.value = 0
   externalDropTargetPath.value = null
-  void collectDropUploadEntries(event).then(entries => {
-    if (entries.length > 0) void handleUploadEntries(entries)
-  })
+  void handleDropUpload(event, currentPath.value)
 }
 
 // Dropping on a directory row uploads into that folder instead of the listing
@@ -1129,8 +1139,18 @@ async function handleExternalUploadDrop(target: FileItem, event: DragEvent) {
   dragUploadDepth.value = 0
   currentDirectoryDragDepth.value = 0
   externalDropTargetPath.value = null
-  const entries = await collectDropUploadEntries(event)
-  if (entries.length > 0) await handleUploadEntries(entries, target.path)
+  await handleDropUpload(event, target.path)
+}
+
+async function handleDropUpload(event: DragEvent, targetPath: string) {
+  let entries: UploadEntry[]
+  try {
+    entries = await collectDropUploadEntries(event)
+  } catch (error) {
+    ElMessage.error(t('message.uploadReadFailed', { path: error instanceof Error ? error.message : '' }))
+    return
+  }
+  if (entries.length > 0) await handleUploadEntries(entries, targetPath)
 }
 
 function handleCurrentDirectoryActionDragOver(action: 'move' | 'copy', event: DragEvent) {
@@ -1172,7 +1192,7 @@ function handleCurrentDirectoryActionDrop(action: 'move' | 'copy', event: DragEv
 }
 
 function fileDragPayloadForEvent(event: DragEvent) {
-  return readChemSSHFileDrag(event.dataTransfer) ?? getActiveChemSSHFileDragPayload()
+  return readChemSSHFileDrag(event.dataTransfer, { allowActiveFallback: event.type === 'dragover' || event.type === 'dragenter' })
 }
 
 function isDirectoryRowDropTarget(event: DragEvent) {
@@ -1227,6 +1247,7 @@ function isPathInside(path: string, parent: string) {
 }
 
 onBeforeUnmount(() => {
+  directoryRequest++
   directoryRefresh.cancel()
   if (uploadConflictDialog.value.resolve) chooseUploadConflict('cancel')
   window.removeEventListener('click', closeContextMenu)

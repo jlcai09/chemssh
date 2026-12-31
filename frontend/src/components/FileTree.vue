@@ -275,7 +275,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRef, watch } fro
 import { CaretBottom, CaretTop, Document, Folder, Link, Loading, View, WarningFilled } from '@element-plus/icons-vue'
 import {
   clearActiveChemSSHFileDragPayload,
-  getActiveChemSSHFileDragPayload,
   hasChemSSHFileDrag,
   readChemSSHFileDrag,
   writeChemSSHFileDrag,
@@ -999,6 +998,7 @@ function handleMoveDropItem(item: FileItem | undefined | null, event: DragEvent)
     emit('upload-drop', item, event)
     return
   }
+  if (hasChemSSHFileDrag(event)) event.preventDefault()
   const payload = fileDragPayloadForEvent(event)
   moveDropTargetPath.value = null
   if (!payload || !isValidMoveTarget(item, payload)) return
@@ -1010,7 +1010,7 @@ function handleMoveDropItem(item: FileItem | undefined | null, event: DragEvent)
 }
 
 function fileDragPayloadForEvent(event: DragEvent) {
-  return readChemSSHFileDrag(event.dataTransfer) ?? getActiveChemSSHFileDragPayload()
+  return readChemSSHFileDrag(event.dataTransfer, { allowActiveFallback: event.type === 'dragover' || event.type === 'dragenter' })
 }
 
 function isValidMoveTarget(target: FileItem, payload: ChemSSHFileDragPayload) {

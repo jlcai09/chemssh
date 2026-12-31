@@ -25,7 +25,6 @@ version = "0.4.0"
 | `x86_64-unknown-linux-musl` | `ubuntu-22.04` + `rust:alpine` | 全静态 musl（`+crt-static`） | 零 glibc 依赖，兼容 CentOS 7（glibc 2.17）等老系统 |
 | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` + `rust:alpine` | 全静态 musl（`+crt-static`） | 零 glibc 依赖 |
 | `aarch64-apple-darwin` | `macos-latest` | 系统动态链接（`MACOSX_DEPLOYMENT_TARGET=11.0`） | Apple Silicon |
-| `x86_64-apple-darwin` | `macos-latest` | 系统动态链接（`MACOSX_DEPLOYMENT_TARGET=11.0`） | Intel macOS |
 | `x86_64-pc-windows-msvc` | `windows-latest` | MSVC（ConPTY via `portable-pty`） | Windows 服务端（`chemssh.exe`） |
 
 - Linux 构建步骤会使用 `readelf` 强制校验二进制不含 `INTERP` 段和 `(NEEDED)` 动态依赖，并执行 `--version` 冒烟测试。
@@ -44,8 +43,6 @@ chemssh-<version>-aarch64-unknown-linux-musl.tar.gz
 chemssh-<version>-aarch64-unknown-linux-musl.zip
 chemssh-<version>-aarch64-apple-darwin.tar.gz
 chemssh-<version>-aarch64-apple-darwin.zip
-chemssh-<version>-x86_64-apple-darwin.tar.gz
-chemssh-<version>-x86_64-apple-darwin.zip
 chemssh-<version>-x86_64-pc-windows-msvc.tar.gz
 chemssh-<version>-x86_64-pc-windows-msvc.zip
 latest.json

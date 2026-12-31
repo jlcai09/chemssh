@@ -24,3 +24,10 @@ test('mixed selection still follows the first non-image file', () => {
   assert.equal(items.find(isTailCandidate)?.name, 'run.log')
   assert.equal(isTailCandidate({ type: 'file', name: 'OUTCAR', preview_type: 'structure' }), true)
 })
+
+test('manual LAMMPS data paths use structure mode while unsupported inputs use text', () => {
+  assert.equal(isStructurePreviewPath('/calc/system.data'), true)
+  for (const ext of ['mol', 'sdf', 'gen', 'gjf', 'com', 'pwi']) {
+    assert.equal(isStructurePreviewPath(`/calc/geometry.${ext}`), false)
+  }
+})

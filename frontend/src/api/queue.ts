@@ -53,9 +53,10 @@ export interface QueueVaspStatsResponse {
   items: QueueVaspStat[]
 }
 
-export function listQueueVaspStats(workdirs: string[]) {
+export function listQueueVaspStats(workdirs: string[], signal?: AbortSignal) {
   return request<QueueVaspStatsResponse>('/api/queue/vasp-stats', {
     method: 'POST',
+    signal,
     body: JSON.stringify({ workdirs })
   })
 }

@@ -1,22 +1,39 @@
 import type { FileItem } from './files'
 import { downloadSelectionUrl } from './http'
+import { API_BASE, getLauncherAuthScope, launcherApiPrefix } from './apiBase'
+import { getCurrentWorkspaceScope } from './workspaceScope'
 
 export const CHEMSSH_FILE_DRAG_MIME = 'application/x-chemssh-files'
 export const CHEMSSH_FILE_PATHS_MIME = 'application/x-chemssh-file-paths'
 
 export interface ChemSSHFileDragPayload {
   source: 'chemssh:file-manager'
-  version: 1
+  version: 2
+  scope: string
   paths: string[]
   items: Pick<FileItem, 'name' | 'path' | 'type' | 'size' | 'mtime' | 'extension' | 'preview_type' | 'format'>[]
 }
 
 let activeChemSSHFileDragPayload: ChemSSHFileDragPayload | null = null
+const unknownWorkspaceScope = Math.random().toString(36)
+
+function currentFileDragScope() {
+  const page = new URL(window.location.href)
+  const workspace = getCurrentWorkspaceScope()
+  return JSON.stringify([
+    page.origin,
+    new URL(API_BASE || '/', page).href,
+    page.searchParams.get('profile_id') ?? '',
+    getLauncherAuthScope(),
+    workspace.workspaceRoot ? workspace.label : unknownWorkspaceScope
+  ])
+}
 
 export function createChemSSHFileDragPayload(items: FileItem[]): ChemSSHFileDragPayload {
   return {
     source: 'chemssh:file-manager',
-    version: 1,
+    version: 2,
+    scope: currentFileDragScope(),
     paths: items.map(item => item.path),
     items: items.map(item => ({
       name: item.name,
@@ -37,7 +54,16 @@ export function formatFileDragTerminalInput(paths: string[]) {
 
 export function getFileDragDownloadUrl(paths: string[], options: { forceArchive?: boolean } = {}) {
   const relative = downloadSelectionUrl(paths, options)
-  return new URL(relative, window.location.href).href
+  const page = new URL(window.location.href)
+  const target = new URL(relative, page)
+  const profileId = page.searchParams.get('profile_id')
+  if (target.origin === page.origin && profileId) {
+    const prefix = launcherApiPrefix(page)
+    if (prefix && target.pathname.startsWith('/api/')) target.pathname = prefix + target.pathname
+    // A drop into another app does not necessarily send the ChemSSH Referer.
+    target.searchParams.set('profile_id', profileId)
+  }
+  return target.href
 }
 
 export function sanitizeDownloadName(name: string) {
@@ -69,39 +95,27 @@ export function writeChemSSHFileDrag(dataTransfer: DataTransfer, items: FileItem
 }
 
 export function getActiveChemSSHFileDragPayload() {
-  return activeChemSSHFileDragPayload
+  return activeChemSSHFileDragPayload?.scope === currentFileDragScope()
+    ? activeChemSSHFileDragPayload
+    : null
 }
 
 export function clearActiveChemSSHFileDragPayload() {
   activeChemSSHFileDragPayload = null
 }
 
-export function readChemSSHFileDrag(dataTransfer: DataTransfer | null): ChemSSHFileDragPayload | null {
+export function readChemSSHFileDrag(
+  dataTransfer: DataTransfer | null,
+  options: { allowActiveFallback?: boolean } = {}
+): ChemSSHFileDragPayload | null {
   if (!dataTransfer) return null
-
-  const payload = readJson(dataTransfer.getData(CHEMSSH_FILE_DRAG_MIME))
-  if (isChemSSHFileDragPayload(payload)) return payload
-
-  const paths = readJson(dataTransfer.getData(CHEMSSH_FILE_PATHS_MIME))
-  if (Array.isArray(paths) && paths.every(path => typeof path === 'string')) {
-    return {
-      source: 'chemssh:file-manager',
-      version: 1,
-      paths,
-      items: paths.map(path => ({
-        name: pathBaseName(path),
-        path,
-        type: 'file',
-        size: null,
-        mtime: '',
-        extension: '',
-        preview_type: 'file',
-        format: null
-      }))
-    }
-  }
-
-  return null
+  const encoded = dataTransfer.getData(CHEMSSH_FILE_DRAG_MIME)
+  // During dragover the browser may not yet expose the payload. Only the
+  // same-document, scoped payload can serve as a fallback in that case.
+  if (!encoded && options.allowActiveFallback) return getActiveChemSSHFileDragPayload()
+  const payload = readJson(encoded)
+  if (!isChemSSHFileDragPayload(payload) || payload.scope !== currentFileDragScope()) return null
+  return payload
 }
 
 export function hasChemSSHFileDrag(event: DragEvent) {
@@ -121,13 +135,15 @@ function isChemSSHFileDragPayload(value: unknown): value is ChemSSHFileDragPaylo
   if (!value || typeof value !== 'object') return false
   const payload = value as Partial<ChemSSHFileDragPayload>
   return payload.source === 'chemssh:file-manager'
-    && payload.version === 1
+    && payload.version === 2
+    && typeof payload.scope === 'string'
     && Array.isArray(payload.paths)
-    && payload.paths.every(path => typeof path === 'string')
-}
-
-function pathBaseName(path: string) {
-  const normalized = path.trim().replace(/[\\/]+$/, '')
-  if (!normalized) return path
-  return normalized.split(/[\\/]/).filter(Boolean).pop() ?? normalized
+    && Array.isArray(payload.items)
+    && payload.paths.length === payload.items.length
+    && payload.paths.every((path, index) => {
+      const item = payload.items?.[index]
+      return typeof path === 'string' && item?.path === path
+        && (item.type === 'file' || item.type === 'directory')
+        && typeof item.name === 'string'
+    })
 }

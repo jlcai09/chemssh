@@ -120,7 +120,7 @@ CLI 参数：
 - `--reuse-existing auto`：默认值，复用同工作区的已有 ChemSSH 服务。
 - `--reuse-existing never`：不复用已有服务；端口已占用时直接失败。
 - `--reuse-existing any-chemssh`：复用该端口上的任意 ChemSSH 服务，即使工作区不同。
-- `--check-port`：只检测目标端口并退出，不启动服务。端口空闲或可复用时退出码为 `0`；端口被不可复用服务占用时退出码为 `1`。
+- `--check-port`：只检测目标端口并退出，不启动服务。标准输出为一行 JSON，包含 `status`（`available`、`reusable`、`occupied` 或 `error`）、`in_use`、`reusable`、规范化的请求工作区 `workspace_root`，以及可选的 `existing_workspace_root` 和 `detail`。端口空闲或可复用时退出码为 `0`；端口不可复用或检测失败时为 `1`。参数或配置无效时可能只在标准错误输出报错。探测结果不是端口预留，复用前仍应核验服务身份与工作区。
 
 ## 文件管理
 
@@ -184,9 +184,13 @@ CLI 参数：
 ```json
 {
   "path": "/workspace/project/input.inp",
-  "content": "..."
+  "content": "...",
+  "create_new": false,
+  "encoding": "utf-8"
 }
 ```
+
+`create_new` 默认为 `false`；新建文件时应传 `true`，目标已存在则返回 `PATH_EXISTS`（409），绝不覆盖。文本默认按 `utf-8` 保存；若预览返回 `latin-1`，编辑器可原样传入 `encoding: "latin-1"`，遇到不可编码字符返回 `INVALID_FILE_ENCODING` 并保留原文件。完整写入暂存文件后才原子发布。 若现有文件拥有多个硬链接，返回 HTTP 409 / `HARD_LINKED_FILE`，须另存为新文件。
 
 预览面板的文本编辑器使用 Monaco：进入编辑模式后工具栏保存按钮与 `Ctrl/Cmd+S` 走同一个保存事件（`FilePreview` 的 `save`），快捷键在 Monaco 内部注册并拦截，不会触发浏览器“保存网页”；未进入编辑模式或内容未修改时快捷键不执行保存。
 
@@ -221,8 +225,11 @@ CLI 参数：
 - `path`: 目标目录。
 - `file`: 上传文件。
 - `relative_path`: 可选，上传到目标目录下的相对路径。用于文件夹上传，例如 `case/A/input.inp`。后端会逐段校验路径并自动创建父目录，路径仍必须留在工作区内。
+- `overwrite`: 可选，字符串 `true` 或 `false`，默认 `false`。目标已存在（包括上传期间才出现）时，不覆盖并返回 HTTP 409 / `PATH_EXISTS`。仅在明确确认覆盖一个目标文件时发送 `true`；一次请求不允许批量授权覆盖。多硬链接文件不支持原地替换，返回 `HARD_LINKED_FILE`，请使用新路径。
 
-前端封装：`uploadFile(path, file, { relativePath, onProgress })`。文件夹上传由 `Workspace.vue` 在上传前检查当前目录顶层重名项，并按用户选择逐文件调用该接口：
+至少提供一个文件；指定 `relative_path` 时仅允许一个文件。多个文件的目标不能重名（包括大小写冲突）或互为父子路径。所有文件先完整写入目标所在文件系统的临时文件再发布，不直接截断旧目标。
+
+前端封装：`uploadFile(path, file, { relativePath, overwrite, onProgress })`。文件夹上传由 `Workspace.vue` 在上传前检查当前目录顶层重名项，并按用户选择逐文件调用该接口：
 
 - 上传前会先规范化 `relative_path`：路径段中的空白字符自动替换为 `_`，然后按后端规则预检每个路径段是否只含字母、数字、点、下划线和短横线。不合规项目会在开始传输前跳过并提示，不等待后端上传失败。
 - 前端通过 `GET /api/system/info` 获取 `max_upload_size_mb`，并在上传前预检；超出限制时弹出确认对话框，用户选择继续则上传并沿用后端 413 兜底；用户选择取消则跳过该批。
@@ -312,6 +319,8 @@ CLI 参数：
 ```
 
 批量移动按确切目标路径执行，同名链接按链接本身处理。操作失败时按逆序恢复已移动项目和被替换的目标。若文件系统错误或并发改动妨碍恢复，返回 `MOVE_ROLLBACK_FAILED`（500），并在有备份时给出保留备份的目录。源和目标重叠的批次会在执行前返回 `MOVE_PATH_OVERLAP`（409）。其它常见错误码包括 `PATH_NOT_FOUND`、`DIRECTORY_NOT_FOUND`、`PATH_EXISTS`、`MOVE_INTO_SELF`、`MOVE_TYPE_CONFLICT` 和 `MOVE_FAILED`。失败响应使用统一的 `{ "error": { "code": "...", "message": "..." } }` 格式。
+
+跨文件系统移动遇到符号链接、特殊文件或跨入其他文件系统的子目录时拒绝执行，避免在提交移动时丢失源内容。
 
 ### `POST /api/files/copy`
 
@@ -1005,6 +1014,7 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
   "cwd": "/workspace/project",
   "shell": null,
   "startup_command": null,
+  "apply_to_tmux": false,
   "rows": 30,
   "cols": 120,
   "vim_compatibility": true
@@ -1016,6 +1026,7 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 - `cwd`：可选，终端启动目录；省略时使用工作区根目录。后端会通过 `WorkspaceSecurity` 校验路径必须留在工作区内。若目录不存在，自动回落到工作区根目录；若目标路径存在但不是目录，则返回 `400 NOT_A_DIRECTORY`。
 - `shell`：可选，指定 Shell 可执行文件名或路径，不含参数。自动检测时省略，沿用服务器的 `terminal.shell` 和平台默认选择逻辑。手动指定的程序不存在时创建失败。
 - `startup_command`：可选，多行字符串。空白表示不执行，最多 16384 个 UTF-8 字节，控制字符仅允许换行、回车和制表符，非法值返回 `400 INVALID_STARTUP_COMMAND`。仅创建 PTY 时执行一次，重新附加同一会话不会重跑。Unix Bash 和 Fish 在启动脚本末尾执行，Windows PowerShell 在初始化命令末尾执行。其他 Shell（包括 Zsh）通过 PTY 排队输入，可能回显或写入历史，启动脚本若读取标准输入也可能提前消费命令。使用无需交互的命令，不要填写凭据。
+- `apply_to_tmux`：可选，默认 `false`。Unix 下为新 ChemSSH 终端安装局部 tmux 启动辅助程序；普通 `tmux` / `tmux new-session [-s 名称]` 创建的会话及其新窗口、分屏继承启动 Shell 和前置命令（Fish、Bash、Zsh、POSIX sh）。已存在的会话、显式窗格命令及其他 tmux 子命令按原行为处理，不修改全局 tmux 配置。需要 tmux 3.2 或更新版本。Windows 不启用。设置仅对新 ChemSSH 终端生效。
 - `rows` / `cols`：可选，初始终端尺寸；`rows` 范围为 `2..200`，`cols` 范围为 `20..500`。
 - `vim_compatibility`：可选，默认 `true`。只影响新建会话是否创建 `vi` / `vim` 兼容 shim，不影响已有终端。
 
@@ -1033,7 +1044,9 @@ WebSocket 连接使用 query 参数。启用 token 鉴权时还必须带 `token`
 }
 ```
 
-前端封装：`createTerminalSession(payload)`，类型定义在 `frontend/src/api/terminal.ts`。工作台及画布共用终端设置，点击“保存启动设置”后按浏览器来源、客户端 ID 和工作区根目录存入 localStorage，最多输入 4096 个 UTF-16 代码单元。选择自动检测并清空命令后保存可恢复默认。例如选择 `fish`，前置命令填 `uve activate mliphub`。
+前端封装：`createTerminalSession(payload)`，类型定义在 `frontend/src/api/terminal.ts`。工作台及画布共用终端设置，点击“保存启动设置”后写入 client preferences 的 `terminal.startup`，随客户端偏好保存到服务器缓存，由客户端 ID 与工作区作用域隔离；`terminal.startup` 以 Launcher `profile_id`（去除首尾空白；非 Launcher 或缺少时用 `direct`）为键，每个 Launcher 连接各自保存启动设置，以免误执行其他连接设置中的命令。旧版 localStorage 键仅作为读取回退，保存成功后移除。
+
+前置命令最多输入 4096 个 UTF-16 代码单元。选择自动检测并清空命令后保存可恢复默认。例如选择 `fish`，前置命令填 `uve activate mliphub`。
 
 ### `GET /api/terminal/sessions`
 

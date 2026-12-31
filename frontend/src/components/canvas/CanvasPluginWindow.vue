@@ -14,7 +14,7 @@
           @click="openPanel(item.plugin.id, item.panel.id)"
         >
           <strong>{{ item.panel.title || item.plugin.name }}</strong>
-          <span>{{ item.plugin.name }}</span>
+          <span>{{ item.plugin.backend_available === false ? t('plugin.backendUnavailable') : item.plugin.name }}</span>
         </button>
       </div>
       <el-empty v-if="!loading && panelOptions.length === 0" :description="t('panel.empty')" />
@@ -72,8 +72,13 @@ const panelOptions = computed(() => {
 onMounted(() => {
   window.addEventListener('message', handlePluginMessage)
   void loadPlugins().then(() => {
-    if (props.pluginId && props.panelId && !activeAssetUrl.value) {
-      void openPanel(props.pluginId, props.panelId)
+    if (props.pluginId && props.panelId) {
+      if (plugins.value.find(plugin => plugin.id === props.pluginId)?.backend_available === false) {
+        cleanupRegisteredProviders()
+        activeAssetUrl.value = ''
+      } else if (!activeAssetUrl.value) {
+        void openPanel(props.pluginId, props.panelId)
+      }
     }
   })
 })
@@ -109,7 +114,15 @@ async function openPanel(pluginId: string, panelId: string) {
   try {
     const manifest = plugins.value.find(plugin => plugin.id === pluginId)
     const panel = manifest?.panels.find(item => item.id === panelId)
+    if (manifest?.backend_available === false) {
+      ElMessage.warning(t('plugin.backendUnavailable'))
+      return
+    }
     const activation = await activatePlugin(pluginId)
+    if (activation.backend_available === false) {
+      ElMessage.warning(t('plugin.backendUnavailable'))
+      return
+    }
     const activatedPanel = activation.panels.find(item => item.id === panelId) ?? panel
     cleanupRegisteredProviders()
     activePluginId.value = pluginId
@@ -159,6 +172,8 @@ function handlePluginMessage(event: MessageEvent) {
     : null
   if (data?.version !== 1) return
   if (data.type === 'chemssh:file-manager:register-preview-provider' && data.provider) {
+    const manifest = plugins.value.find(plugin => plugin.id === activePluginId.value)
+    if (!manifest || manifest.backend_available === false) return
     const provider = validatePluginPreviewProvider(data.provider, activePluginId.value, activeApiBase.value)
     if (!provider) return
     if (!registeredProviderIds.value.includes(provider.id)) {

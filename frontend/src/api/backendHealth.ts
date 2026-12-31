@@ -1,6 +1,6 @@
-import { computed, ref } from 'vue'
+import { computed, readonly, ref } from 'vue'
 
-const API_BASE = import.meta.env.VITE_API_BASE ?? ''
+import { API_BASE, withLauncherAuthScope } from './apiBase'
 const HEALTH_PATH = `${API_BASE}/api/system/health`
 
 const ONLINE_POLL_INTERVAL_MS = 15_000
@@ -13,6 +13,8 @@ export type BackendHealthStatus = 'online' | 'offline'
 export const backendStatus = ref<BackendHealthStatus>('online')
 export const isBackendOffline = computed(() => backendStatus.value === 'offline')
 export const checkingBackendHealth = ref(false)
+const recoveryEpoch = ref(0)
+export const backendRecoveryEpoch = readonly(recoveryEpoch)
 
 type ProbeOptions = { timeoutMs: number; confirmOnFailure: boolean }
 
@@ -48,9 +50,21 @@ export function markBackendOnline() {
   const wasOffline = backendStatus.value === 'offline'
   backendStatus.value = 'online'
   if (wasOffline) {
+    recoveryEpoch.value += 1
     scheduleNextPoll()
     onRecoveredCallback?.()
   }
+}
+
+/** A verified Launcher forwarding notification can arrive before the periodic
+ * monitor notices any outage. Wake paused terminals only after a real health
+ * response, without counting the same offline→online transition twice. If
+ * both checks fail, the ordinary monitor records an outage so a later healthy
+ * poll still wakes paused terminals, even after the hint was acknowledged. */
+export async function confirmLauncherRecovery() {
+  const before = recoveryEpoch.value
+  const alive = await probeBackendHealth({ confirmOnFailure: true })
+  if (alive && recoveryEpoch.value === before) recoveryEpoch.value += 1
 }
 
 export function reportBackendUnreachable() {
@@ -65,7 +79,7 @@ async function pingHealthOnce(timeoutMs: number): Promise<boolean> {
   const controller = new AbortController()
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const response = await fetch(HEALTH_PATH, {
+    const response = await fetch(withLauncherAuthScope(HEALTH_PATH), {
       method: 'GET',
       cache: 'no-store',
       credentials: 'include',

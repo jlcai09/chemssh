@@ -226,6 +226,9 @@ const contextMenu = ref<QueueContextMenuState>({
 })
 let timer: number | undefined
 let vaspGeneration = 0
+let queueRequest = 0
+let disposed = false
+let vaspAbort: AbortController | undefined
 
 const refreshSecondsModel = computed({
   get: () => refreshSeconds.value,
@@ -270,17 +273,23 @@ const filteredJobs = computed(() => {
 })
 
 async function refresh(options: { background?: boolean } = {}) {
+  if (disposed || (options.background && loading.value)) return
+  const request = ++queueRequest
+  const currentUserOnly = currentUserFilterEnabled.value
+  const isCurrent = () => !disposed && request === queueRequest && currentUserOnly === currentUserFilterEnabled.value
   loading.value = true
   try {
-    response.value = await listQueue({ currentUserOnly: currentUserFilterEnabled.value })
-    publishQueueJobs(response.value.items, response.value.scheduler)
+    const data = await listQueue({ currentUserOnly })
+    if (!isCurrent()) return
+    response.value = data
+    if (currentUserOnly) publishQueueJobs(data.items, data.scheduler)
     syncSelectionWithVisibleJobs()
     if (queueMode.value === 'vasp') void loadVaspStats()
   } catch (error) {
-    if (options.background && isBackendOfflineError(error)) return
+    if (!isCurrent() || (options.background && isBackendOfflineError(error))) return
     ElMessage.error(apiErrorMessage(error, 'queue.refreshFailed'))
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -298,8 +307,18 @@ function readStoredQueueMode(): QueueMode {
   return getClientPreferences().queue?.mode === 'vasp' ? 'vasp' : 'default'
 }
 
+function cancelVaspStats() {
+  vaspGeneration++
+  vaspAbort?.abort()
+  vaspAbort = undefined
+}
+
 async function loadVaspStats() {
-  const generation = ++vaspGeneration
+  if (disposed) return
+  cancelVaspStats()
+  const generation = vaspGeneration
+  const controller = new AbortController()
+  vaspAbort = controller
   const filteredIds = new Set(filteredJobs.value.map(job => job.job_id))
   const prioritized = [
     ...filteredJobs.value,
@@ -318,7 +337,7 @@ async function loadVaspStats() {
     if (generation !== vaspGeneration) return
     const batch = workdirs.slice(index, index + VASP_BATCH_SIZE)
     try {
-      const result = await listQueueVaspStats(batch)
+      const result = await listQueueVaspStats(batch, controller.signal)
       if (generation !== vaspGeneration) return
       const next = { ...vaspStats.value }
       for (const item of result.items) next[item.workdir] = item
@@ -490,6 +509,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  queueRequest++
+  cancelVaspStats()
   if (timer) window.clearInterval(timer)
   window.removeEventListener('click', closeContextMenu)
   window.removeEventListener('keydown', handleGlobalKeydown)
@@ -504,13 +526,15 @@ watch(refreshSeconds, value => {
 watch(queueMode, value => {
   void saveClientPreferencesPatch({ queue: { mode: value } })
   if (value === 'vasp') void loadVaspStats()
-  else vaspGeneration += 1
+  else cancelVaspStats()
 })
 watch(search, value => {
   void saveClientPreferencesPatch({ queue: { search: value } })
 })
 watch(currentUserFilterEnabled, () => {
+  response.value = null
+  cancelVaspStats()
   void refresh()
-})
+}, { flush: 'sync' })
 watch(() => filteredJobs.value.map(job => job.job_id).join('\u0000'), syncSelectionWithVisibleJobs)
 </script>

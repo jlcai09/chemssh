@@ -5,6 +5,7 @@ use strucio_core::{AseTrajReader, OutcarReader};
 
 use crate::error::AppError;
 use crate::security::WorkspaceSecurity;
+use crate::services::structure_service::read_vasp_constraint_sources;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueVaspStat {
@@ -64,15 +65,19 @@ fn collect_one(security: &WorkspaceSecurity, workdir: &str) -> QueueVaspStat {
     let mut fmax_source: Option<&'static str> = None;
     let mut errors = Vec::new();
 
-    if outcar_path.is_file() {
+    if let Some(raw) = outcar_path.to_str()
+        && let Ok(outcar_path) = security.resolve_path(Some(raw))
+        && outcar_path.is_file()
+    {
         match OutcarReader::open(&outcar_path) {
             Ok(reader) => {
                 let n = reader.len();
                 if n > 0 {
                     steps = Some(n);
                     steps_source = Some("outcar");
-                    if let Ok(frame) = reader.read_frame(n - 1) {
-                        if let Some(v) = frame.fmax(true) {
+                    if let Ok(mut frame) = reader.read_frame(n - 1) {
+                        read_vasp_constraint_sources(security, &outcar_path).apply(&mut frame);
+                        if let Some(v) = frame.fmax(true).filter(|v| v.is_finite()) {
                             fmax = Some(v);
                             fmax_source = Some("outcar");
                         }
@@ -83,7 +88,11 @@ fn collect_one(security: &WorkspaceSecurity, workdir: &str) -> QueueVaspStat {
         }
     }
 
-    if (steps.is_none() || fmax.is_none()) && traj_path.is_file() {
+    if (steps.is_none() || fmax.is_none())
+        && let Some(raw) = traj_path.to_str()
+        && let Ok(traj_path) = security.resolve_path(Some(raw))
+        && traj_path.is_file()
+    {
         match AseTrajReader::open(&traj_path, None) {
             Ok(reader) => {
                 let n = reader.len();

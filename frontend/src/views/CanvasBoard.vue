@@ -107,11 +107,12 @@
             </g>
           </svg>
           <CanvasWindow
-            v-for="windowState in activeBoard?.windows ?? []"
-            :key="windowState.id"
+            v-for="{ owner, windowState } in renderedWindows"
+            v-show="owner.id === activeBoard?.id"
+            :key="`${owner.id}:${windowState.id}`"
             :window="windowState"
-            :active="windowState.id === activeWindowId"
-            :zoom="activeBoard?.viewport.zoom ?? 1"
+            :active="owner.id === activeBoard?.id && windowState.id === activeWindowId"
+            :zoom="owner.viewport.zoom ?? 1"
             :kind-label="windowKindLabel(windowState)"
             :binding-label="windowBindingLabel(windowState)"
             :binding-color="windowBindingColor(windowState)"
@@ -185,20 +186,24 @@
               :layout-version="terminalLayoutVersion"
               :workspace-root="systemInfo?.workspace_root"
               :allow-outside-root="systemInfo?.allow_outside_root"
-              :file-managers="fileManagerTargets"
+              :file-managers="fileManagerTargetsFor(owner)"
+              :panel-visible="owner.id === activeBoard?.id"
+              :recovery-panel-id="JSON.stringify(['canvas', owner.id, windowState.id])"
               :initial-bindings="terminalBindingSummary(windowState)"
-              @bound-cwd-change="(managerId, path) => updateBoundFileManagerPath(managerId, path)"
-              @refresh-file-manager="(managerId, path) => refreshFileManagerFromTerminal(managerId, path)"
-              @binding-summary-change="summary => updateTerminalBindingSummary(windowState.id, summary)"
+              @bound-cwd-change="(managerId, path) => updateFileManagerPath(managerId, path, owner.id)"
+              @refresh-file-manager="(managerId, path) => refreshFileManagerFromTerminal(managerId, path, owner.id)"
+              @binding-summary-change="summary => updateTerminalBindingSummary(windowState.id, summary, owner.id)"
             />
             <CanvasPreviewWindow
               v-else-if="windowState.type === 'preview'"
+              :ref="instance => bindPreviewWindow(owner.id, windowState.id, instance)"
               :path="previewPath(windowState)"
               :preview-type="previewType(windowState)"
               :format="previewFormat(windowState)"
               :initial-editing-path="previewEditingPaths[windowState.id]"
+              :panel-visible="owner.id === activeBoard?.id"
               :preview-providers="previewProviders"
-              @path-change="(path, metadata) => updatePreviewPath(windowState.id, path, metadata)"
+              @path-change="(path, metadata) => updatePreviewPath(windowState.id, path, metadata, owner.id)"
             />
             <CanvasPluginWindow
               v-else-if="windowState.type === 'plugin'"
@@ -328,6 +333,26 @@ const activeBoard = computed(() => {
   return boardState.value.boards.find(board => board.id === boardState.value.activeBoardId) ?? boardState.value.boards[0] ?? null
 })
 
+const visitedBoards = new Set<string>()
+watch(() => activeBoard.value?.id, id => { if (id) visitedBoards.add(id) }, { immediate: true, flush: 'sync' })
+const renderedWindows = computed(() => boardState.value.boards.flatMap(owner =>
+  owner.windows
+    .filter(windowState => owner.id === activeBoard.value?.id ||
+      (visitedBoards.has(owner.id) && (windowState.type === 'terminal' || windowState.type === 'preview')))
+    .map(windowState => ({ owner, windowState }))
+))
+
+type CanvasPreviewHandle = { confirmDiscard: () => Promise<boolean> }
+const previewWindows = new Map<string, CanvasPreviewHandle>()
+function bindPreviewWindow(boardId: string, windowId: string, instance: unknown) {
+  const key = `${boardId}:${windowId}`
+  if (instance) previewWindows.set(key, instance as CanvasPreviewHandle)
+  else previewWindows.delete(key)
+}
+function confirmPreviewDiscard(boardId: string, windowId: string) {
+  return previewWindows.get(`${boardId}:${windowId}`)?.confirmDiscard() ?? Promise.resolve(true)
+}
+
 const { resetView, zoomBy, handleWheel, startPan } = useCanvasViewport(
   surfaceRef,
   activeBoard,
@@ -350,8 +375,10 @@ const saveStatusLabel = computed(() => {
   return t('canvas.saved')
 })
 
-const fileManagerTargets = computed<CanvasFileManagerBindingTarget[]>(() => {
-  return (activeBoard.value?.windows ?? [])
+const fileManagerTargets = computed(() => fileManagerTargetsFor(activeBoard.value))
+
+function fileManagerTargetsFor(board: CanvasBoard | null): CanvasFileManagerBindingTarget[] {
+  return (board?.windows ?? [])
     .filter(windowState => windowState.type === 'file-manager')
     .map((windowState, index) => ({
       id: windowState.id,
@@ -359,7 +386,7 @@ const fileManagerTargets = computed<CanvasFileManagerBindingTarget[]>(() => {
       path: fileManagerPath(windowState),
       color: fileManagerColor(windowState, index)
     }))
-})
+}
 
 type BindingLink = {
   id: string
@@ -634,6 +661,10 @@ async function deleteActiveBoard() {
   } catch {
     return
   }
+  for (const windowState of board.windows) {
+    if (windowState.type === 'preview' && !await confirmPreviewDiscard(board.id, windowState.id)) return
+  }
+  visitedBoards.delete(board.id)
   boardState.value.boards = boardState.value.boards.filter(item => item.id !== board.id)
   boardState.value.activeBoardId = boardState.value.boards[0]?.id ?? null
   activeWindowId.value = null
@@ -738,9 +769,9 @@ function resizeWindow(windowId: string, width: number, height: number) {
   terminalLayoutVersion.value += 1
 }
 
-function closeWindow(windowId: string) {
+async function closeWindow(windowId: string) {
   const board = activeBoard.value
-  if (!board) return
+  if (!board || !await confirmPreviewDiscard(board.id, windowId)) return
   delete previewEditingPaths.value[windowId]
   board.windows = board.windows.filter(item => item.id !== windowId)
   if (activeWindowId.value === windowId) activeWindowId.value = null
@@ -763,25 +794,26 @@ function updateTailPath(windowId: string, path: string) {
   })
 }
 
-function updateFileManagerPath(windowId: string, path: string) {
-  const current = activeBoard.value?.windows.find(item => item.id === windowId)
+function updateFileManagerPath(windowId: string, path: string, boardId = activeBoard.value?.id) {
+  const current = boardState.value.boards.find(board => board.id === boardId)?.windows.find(item => item.id === windowId)
   const nextTitle = fileManagerDirectoryName(path) || t('canvas.window.fileManager')
   if (current && current.payload?.path === path && current.title === nextTitle) return
   updateWindow(windowId, windowState => {
     windowState.payload = { ...(windowState.payload ?? {}), path }
     windowState.title = nextTitle
-  })
+  }, boardId)
 }
 
 function fileManagerRefreshToken(windowId: string) {
   return fileManagerRefreshTokens.value[windowId] ?? 0
 }
 
-function refreshFileManagersForDirectories(paths: string[]) {
+function refreshFileManagersForDirectories(paths: string[], boardId = activeBoard.value?.id) {
   const changed = new Set(paths.map(normalizePath).filter(Boolean))
   if (changed.size === 0) return
   const next = { ...fileManagerRefreshTokens.value }
-  for (const windowState of activeBoard.value?.windows ?? []) {
+  const board = boardState.value.boards.find(item => item.id === boardId)
+  for (const windowState of board?.windows ?? []) {
     if (windowState.type !== 'file-manager') continue
     if (!changed.has(normalizePath(fileManagerPath(windowState)))) continue
     next[windowState.id] = (next[windowState.id] ?? 0) + 1
@@ -789,12 +821,12 @@ function refreshFileManagersForDirectories(paths: string[]) {
   fileManagerRefreshTokens.value = next
 }
 
-function refreshFileManagerFromTerminal(managerId: string | null, path: string) {
+function refreshFileManagerFromTerminal(managerId: string | null, path: string, boardId: string) {
   if (!managerId) {
-    refreshFileManagersForDirectories([path])
+    refreshFileManagersForDirectories([path], boardId)
     return
   }
-  updateFileManagerPath(managerId, path)
+  updateFileManagerPath(managerId, path, boardId)
   fileManagerRefreshTokens.value = {
     ...fileManagerRefreshTokens.value,
     [managerId]: (fileManagerRefreshTokens.value[managerId] ?? 0) + 1
@@ -829,7 +861,7 @@ function handleLauncherSyncEvents(events: LauncherBridgeSyncEvent[]) {
   // Note: success/error messages are handled by App.vue
 }
 
-function updatePreviewPath(windowId: string, path: string, metadata?: { previewType?: PreviewType | null; format?: string | null }) {
+function updatePreviewPath(windowId: string, path: string, metadata?: { previewType?: PreviewType | null; format?: string | null }, boardId = activeBoard.value?.id) {
   updateWindow(windowId, windowState => {
     const previousPath = typeof windowState.payload?.path === 'string' ? windowState.payload.path : ''
     windowState.payload = {
@@ -839,7 +871,7 @@ function updatePreviewPath(windowId: string, path: string, metadata?: { previewT
       format: metadata ? (metadata.format ?? null) : (previousPath === path ? windowState.payload?.format : null)
     }
     windowState.title = path ? path.split(/[\\/]/).pop() || t('canvas.window.preview') : t('canvas.window.preview')
-  })
+  }, boardId)
 }
 
 function previewPath(windowState: CanvasWindowState) {
@@ -1017,17 +1049,13 @@ function tailBindingHint(windowState: CanvasWindowState) {
   return manager.path || t('canvas.binding.noPath')
 }
 
-function updateBoundFileManagerPath(managerId: string, path: string) {
-  updateFileManagerPath(managerId, path)
-}
-
-function updateTerminalBindingSummary(windowId: string, summary: CanvasTerminalTabBinding[]) {
+function updateTerminalBindingSummary(windowId: string, summary: CanvasTerminalTabBinding[], boardId: string) {
   updateWindow(windowId, windowState => {
     windowState.payload = {
       ...(windowState.payload ?? {}),
       tabBindings: summary
     }
-  })
+  }, boardId)
 }
 
 function terminalBindingSummary(windowState: CanvasWindowState): CanvasTerminalTabBinding[] {
@@ -1165,8 +1193,8 @@ function tailLines(windowState: CanvasWindowState) {
   return defaultTailLines.value
 }
 
-function updateWindow(windowId: string, updater: (windowState: CanvasWindowState) => void) {
-  const board = activeBoard.value
+function updateWindow(windowId: string, updater: (windowState: CanvasWindowState) => void, boardId = activeBoard.value?.id) {
+  const board = boardState.value.boards.find(item => item.id === boardId)
   const windowState = board?.windows.find(item => item.id === windowId)
   if (!board || !windowState) return
   updater(windowState)

@@ -16,7 +16,7 @@ use axum::middleware as axum_mw;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::Settings;
@@ -43,8 +43,13 @@ pub fn build_app(settings: Settings, effective_port: u16) -> (Router, Arc<AppSta
     let cors = if allowed_origins.is_empty() {
         CorsLayer::new()
     } else {
+        let allow_origin = if allowed_origins.contains(&HeaderValue::from_static("*")) {
+            AllowOrigin::mirror_request()
+        } else {
+            AllowOrigin::list(allowed_origins)
+        };
         CorsLayer::new()
-            .allow_origin(allowed_origins)
+            .allow_origin(allow_origin)
             .allow_credentials(true)
             .allow_methods([
                 Method::GET,
@@ -65,7 +70,7 @@ pub fn build_app(settings: Settings, effective_port: u16) -> (Router, Arc<AppSta
 
     let api_router = Router::new()
         .nest("/system", api::system::router())
-        .nest("/files", api::files::router())
+        .nest("/files", api::files::router(max_upload_bytes.saturating_add(1024 * 1024)))
         .nest("/structures", api::structures::router())
         .nest("/queue", api::queue::router())
         .nest("/jobs", api::jobs::router())

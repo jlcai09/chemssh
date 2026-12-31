@@ -24,6 +24,10 @@ impl Drop for TestServer {
 }
 
 async fn spawn_server(token: &str) -> TestServer {
+    spawn_server_with(token, |_| {}).await
+}
+
+async fn spawn_server_with(token: &str, configure: impl FnOnce(&mut Settings)) -> TestServer {
     let root = TempDir::new().unwrap();
     let cache = TempDir::new().unwrap();
     let mut settings = Settings::default();
@@ -34,6 +38,7 @@ async fn spawn_server(token: &str) -> TestServer {
     settings.client_cache.directory = Some(cache.path().to_path_buf());
     settings.compression.brotli.enabled = false;
     settings.server.idle_shutdown_seconds = 0;
+    configure(&mut settings);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -147,7 +152,7 @@ async fn health_auth_and_files_roundtrip() {
     .await;
     assert_eq!(status, 200);
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["project_version"], "0.4.1");
+    assert_eq!(v["project_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["strucio_version"], "0.1.1");
 
     // Write / read / list / tail / rename / delete
@@ -489,7 +494,13 @@ Comment 2
     assert_eq!(meta["format"], json!("cube"));
     assert_eq!(meta["periodic"], json!(false));
     assert_eq!(meta["shape"], json!([2, 2, 2]));
-    assert_eq!(meta["axes"], json!([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]));
+    assert_eq!(meta["axes"], json!([[0.0, 0.5], [0.0, 0.5], [0.0, 0.5]]));
+    // The fixture has one Bohr voxel spacing. Reconstruct the last sample in Å.
+    for axis in 0..3 {
+        let spacing = meta["axes"][axis][1].as_f64().unwrap()
+            * meta["cell"][axis][axis].as_f64().unwrap();
+        assert!((spacing - 0.529177).abs() < 1e-5);
+    }
     assert_eq!(meta["symbols"], json!(["H"]));
     assert_eq!(body.len() - 4 - meta_len, 8 * 4);
 
@@ -661,10 +672,9 @@ C 0 0 0 0.0 0.0 0.3
     .await;
     assert_eq!(status, 200);
     let fallback: Value = serde_json::from_slice(&body).unwrap();
-    let expected_root = std::fs::canonicalize(srv.root.path())
-        .unwrap()
+    let expected_root = chemssh_server::config::resolve_lexical_or_real(srv.root.path())
         .to_string_lossy()
-        .to_string();
+        .into_owned();
     assert_eq!(fallback["cwd"].as_str(), Some(expected_root.as_str()));
     let fallback_sid = fallback["session_id"].as_str().unwrap();
     let (status, _, _) = raw_http(
@@ -1761,4 +1771,80 @@ async fn dynamic_display_batch_and_slice_coordination_options() {
     )
     .await;
     assert_eq!(bad_status, 400, "body: {}", String::from_utf8_lossy(&bad_body));
+}
+
+#[tokio::test]
+async fn wildcard_cors_and_case_insensitive_bearer_and_required_terminal_client() {
+    let srv = spawn_server_with("test-token", |settings| {
+        settings.server.cors_origins = vec!["*".into()];
+    }).await;
+    let (status, headers, _) = raw_http(
+        srv.addr, "GET", "/api/system/identity",
+        &[("Authorization", "BEARER test-token"), ("Origin", "https://client.example")], &[],
+    ).await;
+    assert_eq!(status, 200);
+    assert!(headers.to_ascii_lowercase().contains("access-control-allow-origin: https://client.example"));
+
+    let (status, _, body) = raw_http(
+        srv.addr, "POST", "/api/terminal/sessions",
+        &[("Authorization", "Bearer test-token"), ("Content-Type", "application/json")], b"{}",
+    ).await;
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, 400);
+    assert_eq!(error["error"]["code"], "INVALID_CLIENT_ID");
+}
+
+#[tokio::test]
+async fn xdatcar_uses_compatible_poscar_constraints_and_invalidates_cached_reader() {
+    let srv = spawn_server("test-token").await;
+    let lattice = "sample\n1.0\n2 0 0\n0 2 0\n0 0 2\nH O\n1 1\n";
+    fs::write(srv.root.path().join("XDATCAR"), format!(
+        "{lattice}Direct configuration=     1\n0 0 0\n0.5 0.5 0.5\nDirect configuration=     2\n0.1 0 0\n0.6 0.5 0.5\n"
+    )).unwrap();
+    let poscar = srv.root.path().join("POSCAR");
+    fs::write(&poscar, format!("{lattice}Selective dynamics\nDirect\n0 0 0 F F F\n0.5 0.5 0.5 T T T\n")).unwrap();
+
+    let frame = |addr| async move {
+        let (status, _, body) = raw_http(
+            addr, "GET", "/api/structures/ase/frame?path=XDATCAR&frame_index=0",
+            &[("Authorization", "Bearer test-token")], &[],
+        ).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    assert_eq!(frame(srv.addr).await["fixed_indices"], json!([0]));
+    fs::write(&poscar, format!("{lattice}Selective dynamics\nDirect\n0 0 0 T T T\n0.50 0.5 0.5 F F F\n")).unwrap();
+    assert_eq!(frame(srv.addr).await["fixed_indices"], json!([1]));
+}
+
+#[tokio::test]
+async fn variable_frame_stream_splits_on_chunk_budget_without_skipping_frames() {
+    let srv = spawn_server_with("test-token", |settings| {
+        settings.viewer.ase.max_chunk_size_mb = 1;
+    }).await;
+    let mut fixture = String::new();
+    for atoms in [1, 12_000, 12_000, 1, 1] {
+        fixture.push_str(&format!("{atoms}\nunit test\n"));
+        for atom in 0..atoms {
+            fixture.push_str(&format!("H {atom} 0 0\n"));
+        }
+    }
+    fs::write(srv.root.path().join("variable.xyz"), fixture).unwrap();
+
+    let (status, _, body) = raw_http(
+        srv.addr, "GET", "/api/structures/ase/frames.bin-stream?path=variable.xyz&chunk=5",
+        &[("Authorization", "Bearer test-token")], &[],
+    ).await;
+    assert_eq!(status, 200);
+    let (spans, done) = parse_cws1_chunk_spans(&body);
+    assert_eq!(spans, vec![(0, 2), (2, 3)]);
+    assert_eq!(done, Some(5));
+
+    let (status, _, body) = raw_http(
+        srv.addr, "GET", "/api/structures/ase/frames.bin?path=variable.xyz&count=0",
+        &[("Authorization", "Bearer test-token")], &[],
+    ).await;
+    assert_eq!(status, 400);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "INVALID_FRAME_RANGE");
 }

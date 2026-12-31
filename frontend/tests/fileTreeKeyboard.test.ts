@@ -34,7 +34,7 @@ function harness() {
     blankDragActive: { value: false }, blankDragPathSet: { value: new Set() },
     exportDragActive: { value: false },
     updateBlankDragSelection: () => { selectionUpdates += 1 },
-    finishFileDrag() {}, resetPressState() {}, handleBlankDragMove() {},
+    finishFileDrag() {}, resetPressState() {}, handleBlankDragMove() {}, hideHoverPopover() {},
     emit: (name: string) => { if (name === 'delete') deleteCount += 1 }
   }
   const program = ts.transpileModule([

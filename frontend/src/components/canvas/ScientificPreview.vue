@@ -11,7 +11,7 @@
         <span>{{ grid.min.toPrecision(4) }} … {{ grid.max.toPrecision(4) }} {{ units }}</span>
       </template>
       <span v-if="tracked.externalChanged" class="warning">{{ t('preview.updated') }}</span>
-      <el-button size="small" :disabled="loading" @click="load">{{ t('preview.reload') }}</el-button>
+      <el-button size="small" :disabled="loading" @click="load()">{{ t('preview.reload') }}</el-button>
     </header>
     <p v-if="error" class="warning">{{ error }}</p>
     <div v-if="frequencies && modes.length" ref="modeList" class="modes" @wheel.stop>
@@ -60,7 +60,7 @@ import { loadChemSSHViewer } from '../../viewer/loadViewer'
 import { initialLevel, modeDisplacement, volumeCorners } from '../../viewer/scientificData'
 import type { SurfaceMesh } from '../../viewer/isosurface'
 
-const props = defineProps<{ path: string; kind: 'frequencies' | 'volume' }>()
+const props = defineProps<{ path: string; kind: 'frequencies' | 'volume'; initialVolume?: VolumePreview }>()
 const tracked = reactive<TrackedPreview>({ path: props.path, fileVersion: null, externalChanged: false })
 const loading = ref(false)
 const error = ref('')
@@ -99,7 +99,7 @@ let force = false
 
 usePreviewMonitor(() => frequencies.value || volume.value ? [tracked] : [])
 
-async function load() {
+async function load(initialVolume?: VolumePreview) {
   if (loading.value) return
   loading.value = true
   error.value = ''
@@ -108,7 +108,7 @@ async function load() {
     ? readVolumePreview(props.path, force, { signal })
     : readFrequencyPreview(props.path, force, { signal })
   try {
-    const data = await read().catch(async failure => {
+    const data = initialVolume ?? await read().catch(async failure => {
       if (force || !isLargePreviewError(failure, 'STRUCTURE_FILE_TOO_LARGE')) throw failure
       if (!await confirmLargePreview(failure, 'structure') || signal.aborted) return null
       force = true
@@ -224,7 +224,7 @@ function scheduleMesh() {
 
 watch([level, positive, negative], scheduleMesh)
 watch(opacity, value => viewer?.setSurfaceOpacity(value))
-onMounted(load)
+onMounted(() => load(props.initialVolume))
 onBeforeUnmount(() => {
   controller.abort()
   stopMesh()

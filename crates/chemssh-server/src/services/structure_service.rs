@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use strucio_core::{
     detect_format, is_nonzero_cell, symbol_for_number, AnyReader, CancelToken, FormatKind, Frame,
-    FrameBatchF32, Volume,
+    Constraint, FrameBatchF32, Volume,
 };
 use strucio_wire::{Cwb1Meta, PositionCodec, encode_cwb1_variable};
 
@@ -23,21 +24,21 @@ use crate::security::WorkspaceSecurity;
 use crate::services::flashtraj::FlashTrajReader;
 
 pub enum StructureReader {
-    Strucio(AnyReader),
+    Strucio(AnyReader, Option<VaspConstraintSources>),
     FlashTraj(FlashTrajReader),
 }
 
 impl StructureReader {
     pub fn format(&self) -> FormatKind {
         match self {
-            Self::Strucio(r) => r.format(),
+            Self::Strucio(r, _) => r.format(),
             Self::FlashTraj(r) => r.format(),
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
-            Self::Strucio(r) => r.len(),
+            Self::Strucio(r, _) => r.len(),
             Self::FlashTraj(r) => r.len(),
         }
     }
@@ -48,28 +49,34 @@ impl StructureReader {
 
     pub fn report(&self) -> Option<&strucio_core::ScanReport> {
         match self {
-            Self::Strucio(r) => r.report(),
+            Self::Strucio(r, _) => r.report(),
             Self::FlashTraj(r) => r.report(),
         }
     }
 
     pub fn volume(&self) -> Option<&Volume> {
         match self {
-            Self::Strucio(r) => r.volume(),
+            Self::Strucio(r, _) => r.volume(),
             Self::FlashTraj(_) => None,
         }
     }
 
     pub fn read_batch_f32(&self, indices: &[usize]) -> AppResult<Option<FrameBatchF32>> {
         match self {
-            Self::Strucio(r) => Ok(r.read_batch_f32(indices)?),
+            Self::Strucio(r, _) => Ok(r.read_batch_f32(indices)?),
             Self::FlashTraj(r) => Ok(Some(r.read_batch_f32(indices)?)),
         }
     }
 
     pub fn read_frame(&self, idx: usize) -> AppResult<Frame> {
         match self {
-            Self::Strucio(r) => Ok(r.read_frame(idx)?),
+            Self::Strucio(r, sources) => {
+                let mut frame = r.read_frame(idx)?;
+                if let Some(sources) = sources {
+                    sources.apply(&mut frame);
+                }
+                Ok(frame)
+            },
             Self::FlashTraj(r) => r.read_frame(idx),
         }
     }
@@ -78,15 +85,15 @@ impl StructureReader {
     /// frames, avoiding an extra frame decode before chunk sizing.
     pub fn n_atoms_hint(&self) -> Option<usize> {
         match self {
-            Self::Strucio(_) => None,
+            Self::Strucio(..) => None,
             Self::FlashTraj(r) => Some(r.n_atoms()),
         }
     }
 
     pub fn read_frame_for_preview(&self, idx: usize) -> AppResult<(Frame, Option<f64>)> {
         match self {
-            Self::Strucio(r) => {
-                let frame = r.read_frame(idx)?;
+            Self::Strucio(..) => {
+                let frame = self.read_frame(idx)?;
                 let fmax = frame.fmax(true).filter(|v| v.is_finite());
                 Ok((frame, fmax))
             }
@@ -96,21 +103,39 @@ impl StructureReader {
 
     pub fn energies(&self) -> AppResult<Vec<Option<f64>>> {
         match self {
-            Self::Strucio(r) => Ok(r.energies()?),
+            Self::Strucio(r, _) => Ok(r.energies()?),
             Self::FlashTraj(r) => Ok(r.energies()),
         }
     }
 
     pub fn fmax_all(&self, compute_missing: bool, cancel: Option<&CancelToken>) -> AppResult<Vec<Option<f64>>> {
         match self {
-            Self::Strucio(r) => Ok(r.fmax_all(compute_missing, cancel)?),
+            Self::Strucio(_, Some(_)) => {
+                let mut out = Vec::with_capacity(self.len());
+                for index in 0..self.len() {
+                    if cancel.is_some_and(CancelToken::is_cancelled) {
+                        return Err(request_cancelled_error());
+                    }
+                    out.push(self.read_frame(index)?.fmax(compute_missing));
+                }
+                Ok(out)
+            }
+            Self::Strucio(r, None) => Ok(r.fmax_all(compute_missing, cancel)?),
             Self::FlashTraj(r) => Ok(r.fmax_all_with_cancel(cancel)),
+        }
+    }
+
+    fn vasp_constraint_warning(&self, frame: &Frame) -> Option<&'static str> {
+        match self {
+            Self::Strucio(_, Some(sources)) if frame.constraints.is_empty() =>
+                sources.missing_warning(frame),
+            _ => None,
         }
     }
 
     pub fn preferred_chunk_frames(&self, default_chunk: usize) -> Option<usize> {
         match self {
-            Self::Strucio(_) => None,
+            Self::Strucio(..) => None,
             Self::FlashTraj(r) => {
                 let upper = r.chunk_frames.min(default_chunk).max(1);
                 let min_div = upper.min(8);
@@ -123,6 +148,69 @@ impl StructureReader {
             }
         }
     }
+}
+
+#[derive(Debug, Default)]
+pub struct VaspConstraintSources {
+    candidates: Vec<(Vec<i32>, Vec<Constraint>)>,
+    found_sidecar: bool,
+}
+
+impl VaspConstraintSources {
+    fn compatible(&self, frame: &Frame) -> Option<&[Constraint]> {
+        self.candidates.iter().find_map(|(species, constraints)| {
+            (species == &frame.numbers).then_some(constraints.as_slice())
+        })
+    }
+
+    pub(crate) fn apply(&self, frame: &mut Frame) {
+        if frame.constraints.is_empty() {
+            if let Some(constraints) = self.compatible(frame) {
+                frame.constraints = constraints.to_vec();
+            }
+        }
+    }
+
+    fn missing_warning(&self, frame: &Frame) -> Option<&'static str> {
+        if self.compatible(frame).is_some() {
+            None
+        } else if self.found_sidecar {
+            Some("vasp_outcar_constraints_unreadable: No readable CONTCAR/POSCAR has matching atomic order; Fmax includes all atoms.")
+        } else {
+            Some("vasp_outcar_constraints_missing: CONTCAR/POSCAR not found; Fmax includes all atoms.")
+        }
+    }
+}
+
+const VASP_CONSTRAINT_FILES: [&str; 2] = ["CONTCAR", "POSCAR"];
+
+pub(crate) fn read_vasp_constraint_sources(
+    security: &WorkspaceSecurity,
+    path: &Path,
+) -> VaspConstraintSources {
+    const MAX_VASP_SIDECAR_BYTES: u64 = 64 * 1024 * 1024;
+    let mut sources = VaspConstraintSources::default();
+    let Some(parent) = path.parent() else { return sources; };
+    for name in VASP_CONSTRAINT_FILES {
+        let candidate = parent.join(name);
+        sources.found_sidecar |= fs::symlink_metadata(&candidate).is_ok();
+        let Some(raw) = candidate.to_str() else { continue; };
+        let Ok(resolved) = security.resolve_path(Some(raw)) else { continue; };
+        let Ok(meta) = fs::metadata(&resolved) else { continue; };
+        if !meta.is_file() || meta.len() > MAX_VASP_SIDECAR_BYTES {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let Ok(file) = fs::File::open(resolved) else { continue; };
+        if file.take(MAX_VASP_SIDECAR_BYTES + 1).read_to_end(&mut bytes).is_err()
+            || bytes.len() as u64 > MAX_VASP_SIDECAR_BYTES {
+            continue;
+        }
+        if let Ok(frame) = strucio_core::formats::poscar::parse_bytes(&bytes) {
+            sources.candidates.push((frame.numbers, frame.constraints));
+        }
+    }
+    sources
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -533,6 +621,9 @@ pub fn frame_chunk_count(
     json_transport: bool,
 ) -> AppResult<usize> {
     let cfg = &settings.viewer.ase;
+    if requested == 0 {
+        return Err(AppError::bad_request("INVALID_FRAME_RANGE", "Chunk count must be greater than 0"));
+    }
     let effective_atoms = match n_atoms {
         Some(n) => {
             if n > cfg.max_atoms {
@@ -839,6 +930,7 @@ fn ftraj_sidecars_digest(dir: &Path) -> u64 {
 }
 
 fn make_reader_cache_key(
+    security: &WorkspaceSecurity,
     path: &Path,
     format: Option<FormatKind>,
     is_ftraj: bool,
@@ -857,12 +949,26 @@ fn make_reader_cache_key(
         })
     } else {
         let (size, mtime_ns) = file_sig(path)?;
+        let mut sidecars = DefaultHasher::new();
+        if matches!(format, Some(FormatKind::Outcar | FormatKind::Xdatcar)) {
+            for name in VASP_CONSTRAINT_FILES {
+                let sibling = path.with_file_name(name);
+                let permitted = sibling.to_str().and_then(|raw| security.resolve_path(Some(raw)).ok());
+                permitted.hash(&mut sidecars);
+                permitted.as_deref().and_then(file_sig).hash(&mut sidecars);
+            }
+        }
+        if format == Some(FormatKind::AseDb) {
+            let mut name = path.as_os_str().to_owned();
+            name.push("-wal");
+            file_sig(Path::new(&name)).hash(&mut sidecars);
+        }
         Some(ReaderCacheKey {
             path: path.to_path_buf(),
             format,
             size,
             mtime_ns,
-            extra: (0, 0, 0),
+            extra: (sidecars.finish(), 0, 0),
         })
     }
 }
@@ -917,6 +1023,7 @@ fn open_reader_with_key(
         let cache_chunks = settings.viewer.ase.flashtraj_cache_chunks;
         let cache_max_mb = settings.viewer.ase.flashtraj_cache_max_mb;
         let key = make_reader_cache_key(
+            security,
             &path,
             Some(FormatKind::FlashTraj),
             true,
@@ -928,7 +1035,7 @@ fn open_reader_with_key(
             && let Some(cached) = guard.get(k)
         {
             check_frame_limit(&cached, settings)?;
-            return Ok((path, cached, force, key));
+            return Ok((path, cached, false, key));
         }
         let reader = Arc::new(StructureReader::FlashTraj(FlashTrajReader::open(
             &path,
@@ -942,7 +1049,7 @@ fn open_reader_with_key(
         {
             guard.insert(k.clone(), Arc::clone(&reader));
         }
-        return Ok((path, reader, force, key));
+        return Ok((path, reader, false, key));
     }
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(AppError::bad_request(
@@ -967,27 +1074,32 @@ fn open_reader_with_key(
         };
         return Err(AppError::bad_request("FTRAJ_INVALID", msg));
     }
-    let _overridden = check_size_limit(&path, settings, force)?;
     let hint = parse_format_hint(format_hint).or_else(|| {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         detect_structure_kind(name).and_then(|k| parse_format_hint(Some(k)))
     });
     let detected = hint.or_else(|| detect_format(&path));
+    let overridden = if matches!(detected, Some(FormatKind::AseTraj | FormatKind::AseDb)) {
+        false
+    } else {
+        check_size_limit(&path, settings, force)?
+    };
     // Skip caching volumetric grids (cube/CHGCAR) so huge voxel buffers are not pinned in RAM.
     let cacheable = !matches!(detected, Some(FormatKind::Cube | FormatKind::Chgcar));
     let key = cacheable
-        .then(|| make_reader_cache_key(&path, detected, false, 0, 0))
+        .then(|| make_reader_cache_key(security, &path, detected, false, 0, 0))
         .flatten();
     if let Some(ref k) = key
         && let Ok(mut guard) = reader_cache().lock()
         && let Some(cached) = guard.get(k)
     {
         check_frame_limit(&cached, settings)?;
-        return Ok((path, cached, force, key));
+        return Ok((path, cached, overridden, key));
     }
-    let reader = Arc::new(StructureReader::Strucio(AnyReader::open(
-        &path, detected, cancel,
-    )?));
+    let inner = AnyReader::open(&path, detected, cancel)?;
+    let vasp_constraints = matches!(inner.format(), FormatKind::Outcar | FormatKind::Xdatcar)
+        .then(|| read_vasp_constraint_sources(security, &path));
+    let reader = Arc::new(StructureReader::Strucio(inner, vasp_constraints));
     check_frame_limit(&reader, settings)?;
     let returned_key = if cacheable
         && !matches!(reader.format(), FormatKind::Cube | FormatKind::Chgcar)
@@ -1001,7 +1113,7 @@ fn open_reader_with_key(
     } else {
         None
     };
-    Ok((path, reader, force, returned_key))
+    Ok((path, reader, overridden, returned_key))
 }
 
 pub fn preview(
@@ -1026,7 +1138,7 @@ pub fn preview(
     let n_atoms = first.n_atoms();
     check_atoms_limit(n_atoms, settings)?;
     let fmt = format_display_name(reader.format()).to_string();
-    let (file_incomplete, scan_completed, warnings) = match reader.report() {
+    let (file_incomplete, scan_completed, mut warnings) = match reader.report() {
         Some(rep) => (
             rep.file_incomplete,
             rep.scan_completed,
@@ -1049,26 +1161,14 @@ pub fn preview(
     };
     let digits = settings.viewer.ase.json_round_digits;
     let mut frame_dto = frame_to_dto(&first, initial_idx, true, digits);
-    if frame_dto.fmax.is_none() {
-        frame_dto.fmax = preview_fmax.filter(|v| v.is_finite());
+    frame_dto.fmax = preview_fmax;
+    if let Some(warning) = reader.vasp_constraint_warning(&first) {
+        warnings.push(warning.to_owned());
     }
-    let topology_stable = if n_frames <= 1 || reader.format() == FormatKind::FlashTraj {
-        true
-    } else {
-        let same_topo = |other: &Frame| {
-            other.numbers == first.numbers && other.pbc == first.pbc
-        };
-        let check_0 = reader.read_frame(0).map(|f| same_topo(&f)).unwrap_or(false);
-        let check_mid = if n_frames > 2 && check_0 {
-            reader
-                .read_frame(n_frames / 2)
-                .map(|f| same_topo(&f))
-                .unwrap_or(false)
-        } else {
-            check_0
-        };
-        check_0 && check_mid
-    };
+    // A few sampled frames are not proof that an indexed trajectory is uniform.
+    // Binary chunk encoders still verify each chunk and use their compact fast path
+    // when they can establish uniformity.
+    let topology_stable = n_frames <= 1 || matches!(reader.format(), FormatKind::FlashTraj);
     let has_global_metrics = n_frames > 1
         && matches!(
             reader.format(),
@@ -1095,40 +1195,45 @@ pub fn preview(
     })
 }
 
-fn build_metric_series(values: &[Option<f64>], step: usize) -> Option<AseMetricsPointSeries> {
-    let mut indices = Vec::new();
-    let mut vals = Vec::new();
-    let mut min_frame = None;
-    let mut min_value = f64::INFINITY;
-    let mut max_frame = None;
-    let mut max_value = f64::NEG_INFINITY;
-    for (i, opt) in values.iter().enumerate() {
-        let Some(v) = opt.filter(|x| x.is_finite()) else {
-            continue;
-        };
-        if v < min_value {
-            min_value = v;
-            min_frame = Some(i);
+fn build_metric_series(values: &[Option<f64>], cap: usize) -> Option<AseMetricsPointSeries> {
+    let finite = values.iter().enumerate().filter_map(|(index, value)| {
+        value.filter(|v| v.is_finite()).map(|v| (index, v))
+    });
+    let first = finite.clone().next()?;
+    let last = finite.clone().next_back().expect("at least one finite value");
+    let min = finite.clone().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let max = finite.clone().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let points = if finite.clone().count() <= cap {
+        finite.collect::<Vec<_>>()
+    } else {
+        // Reserve four slots for the endpoints and global extrema, and retain
+        // two observations per bucket to preserve local spikes and valleys.
+        let buckets = (cap.saturating_sub(4) / 2).max(1);
+        let step = values.len().div_ceil(buckets).max(1);
+        let mut samples = vec![first, last, min, max];
+        for (bucket, chunk) in values.chunks(step).enumerate() {
+            let finite_bucket = chunk.iter().enumerate().filter_map(|(index, value)| {
+                value.filter(|v| v.is_finite()).map(|v| (bucket * step + index, v))
+            });
+            if let Some(low) = finite_bucket.clone().min_by(|a, b| a.1.total_cmp(&b.1)) {
+                samples.push(low);
+            }
+            if let Some(high) = finite_bucket.max_by(|a, b| a.1.total_cmp(&b.1)) {
+                samples.push(high);
+            }
         }
-        if v > max_value {
-            max_value = v;
-            max_frame = Some(i);
-        }
-        if i % step == 0 || i + 1 == values.len() {
-            indices.push(i);
-            vals.push(v);
-        }
-    }
-    if indices.is_empty() {
-        return None;
-    }
+        samples.sort_unstable_by_key(|&(i, _)| i);
+        samples.dedup_by_key(|(i, _)| *i);
+        samples
+    };
+    let (indices, values) = points.into_iter().unzip();
     Some(AseMetricsPointSeries {
         indices,
-        values: vals,
-        min_frame,
-        min_value: min_frame.map(|_| min_value),
-        max_frame,
-        max_value: max_frame.map(|_| max_value),
+        values,
+        min_frame: Some(min.0),
+        min_value: Some(min.1),
+        max_frame: Some(max.0),
+        max_value: Some(max.1),
     })
 }
 
@@ -1145,12 +1250,16 @@ pub fn metrics(
         open_reader(security, settings, raw_path, format_hint, force, cancel)?;
     let n_frames = reader.len();
     let cap = max_points.clamp(16, 4096);
-    let step = (n_frames / cap).max(1);
-    let sampled = step > 1;
+
     let energies = reader.energies()?;
     let fmax_vals = reader.fmax_all(true, cancel)?;
-    let energy = build_metric_series(&energies, step);
-    let fmax = build_metric_series(&fmax_vals, step);
+    let energy = build_metric_series(&energies, cap);
+    let fmax = build_metric_series(&fmax_vals, cap);
+    let sampled = [(&energy, &energies), (&fmax, &fmax_vals)].iter().any(|(series, values)| {
+        series.as_ref().is_some_and(|series| {
+            series.indices.len() < values.iter().filter(|value| value.is_some_and(f64::is_finite)).count()
+        })
+    });
     let available = energy.is_some() || fmax.is_some();
     Ok(AseMetricsResponse {
         path: path.to_string_lossy().to_string(),
@@ -1177,14 +1286,11 @@ pub fn read_single_frame(
     if frame_index >= reader.len() {
         return Err(frame_out_of_range_error(frame_index, reader.len()));
     }
-    let frame = reader.read_frame(frame_index)?;
+    let (frame, fmax) = reader.read_frame_for_preview(frame_index)?;
     check_atoms_limit(frame.n_atoms(), settings)?;
-    Ok(frame_to_dto(
-        &frame,
-        frame_index,
-        true,
-        settings.viewer.ase.json_round_digits,
-    ))
+    let mut dto = frame_to_dto(&frame, frame_index, true, settings.viewer.ase.json_round_digits);
+    dto.fmax = fmax;
+    Ok(dto)
 }
 
 pub fn read_frame_chunk(
@@ -1218,15 +1324,24 @@ pub fn read_frame_chunk(
     let digits = settings.viewer.ase.json_round_digits;
     let mut frames = Vec::new();
     let mut idx = start;
+    let max_bytes = chunk_budget_bytes(settings);
+    let mut estimated_bytes = 0usize;
     while idx < total && frames.len() < limit {
         if let Some(tok) = cancel
             && tok.is_cancelled()
         {
             return Err(request_cancelled_error());
         }
-        let frame = reader.read_frame(idx)?;
+        let (frame, fmax) = reader.read_frame_for_preview(idx)?;
         check_atoms_limit(frame.n_atoms(), settings)?;
-        frames.push(frame_to_dto(&frame, idx, true, digits));
+        let next_bytes = estimated_bytes.saturating_add(estimated_frame_bytes(frame.n_atoms(), 256));
+        if !frames.is_empty() && next_bytes > max_bytes {
+            break;
+        }
+        estimated_bytes = next_bytes;
+        let mut dto = frame_to_dto(&frame, idx, true, digits);
+        dto.fmax = fmax;
+        frames.push(dto);
         idx = idx.saturating_add(step);
     }
     if frames.is_empty() {
@@ -1334,13 +1449,38 @@ fn checked_frame_indices(indices: &[usize]) -> AppResult<Vec<i32>> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub struct BinaryChunkBudget {
+    max_atoms: usize,
+    max_bytes: usize,
+}
+
+fn chunk_budget_bytes(settings: &Settings) -> usize {
+    settings.viewer.ase.max_chunk_size_mb.saturating_mul(1024 * 1024)
+}
+
+fn estimated_frame_bytes(atoms: usize, bytes_per_atom: usize) -> usize {
+    atoms.saturating_mul(bytes_per_atom).saturating_add(256)
+}
+
+impl From<&Settings> for BinaryChunkBudget {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            max_atoms: settings.viewer.ase.max_atoms,
+            max_bytes: chunk_budget_bytes(settings),
+        }
+    }
+}
+
+/// Encode the prefix that fits a chunk. Callers streaming a range must pass
+/// the unconsumed suffix back on the next iteration.
 pub fn encode_cwb1_indices(
     reader: &StructureReader,
     path: &Path,
     indices: &[usize],
     include_frame_indices: bool,
     codec: PositionCodec,
-    max_atoms: usize,
+    budget: BinaryChunkBudget,
     cancel: Option<&CancelToken>,
 ) -> AppResult<(Vec<u8>, usize)> {
     let total = reader.len();
@@ -1353,63 +1493,85 @@ pub fn encode_cwb1_indices(
     if first_idx >= total {
         return Err(frame_out_of_range_error(first_idx, total));
     }
-    if let Some(tok) = cancel
-        && tok.is_cancelled()
-    {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(request_cancelled_error());
     }
 
-    let frame_indices: Vec<i32> = if include_frame_indices {
-        checked_frame_indices(indices)?
-    } else {
-        Vec::new()
+    let mut first_frame = None;
+    let first_atoms = match reader.n_atoms_hint() {
+        Some(atoms) => atoms,
+        None => {
+            let frame = reader.read_frame(first_idx)?;
+            let atoms = frame.n_atoms();
+            first_frame = Some(frame);
+            atoms
+        }
     };
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    let path_str = path.to_string_lossy().to_string();
+    if first_atoms > budget.max_atoms {
+        return Err(max_atoms_error(first_atoms, budget.max_atoms));
+    }
+
+    // Fast batches use uniform topology. Check the first frame of this chunk
+    // before allocating: its count may differ from the first frame of the stream.
+    let packed_frame_bytes = estimated_frame_bytes(first_atoms, 24);
+    let fast_cap = (budget.max_bytes / packed_frame_bytes).max(1);
+    let indices = &indices[..indices.len().min(fast_cap)];
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let path_str = path.to_string_lossy();
     let fmt = format_display_name(reader.format());
+
+    if let Some(batch) = reader.read_batch_f32(indices)? {
+        let frame_indices = include_frame_indices.then(|| checked_frame_indices(indices)).transpose()?;
+        let meta = Cwb1Meta {
+            start: first_idx,
+            n_frames_total: total,
+            path: &path_str,
+            name,
+            format: fmt,
+            frame_indices: frame_indices.as_deref(),
+        };
+        return Ok((encode_cwb1_adaptive(&batch, &meta, codec)?, indices.len()));
+    }
+
+    // Fallback frames may vary in atom count. Estimate both the retained
+    // decoded coordinates and packed payload, keeping at least a single frame.
+    let mut frames = Vec::with_capacity(indices.len());
+    let mut estimated_bytes = 0usize;
+    for &frame_idx in indices {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(request_cancelled_error());
+        }
+        let frame = if frame_idx == first_idx {
+            match first_frame.take() {
+                Some(frame) => frame,
+                None => reader.read_frame(frame_idx)?,
+            }
+        } else {
+            reader.read_frame(frame_idx)?
+        };
+        let atoms = frame.n_atoms();
+        if atoms > budget.max_atoms {
+            return Err(max_atoms_error(atoms, budget.max_atoms));
+        }
+        let next_bytes = estimated_bytes.saturating_add(estimated_frame_bytes(atoms, 64));
+        if !frames.is_empty() && next_bytes > budget.max_bytes {
+            break;
+        }
+        estimated_bytes = next_bytes;
+        frames.push(frame);
+    }
+    let first = &frames[0];
+    let uniform_topology = frames.iter().skip(1).all(|f| f.numbers == first.numbers && f.pbc == first.pbc);
+    let frame_indices = include_frame_indices
+        .then(|| checked_frame_indices(&indices[..frames.len()])).transpose()?;
     let meta = Cwb1Meta {
         start: first_idx,
         n_frames_total: total,
         path: &path_str,
-        name: &name,
+        name,
         format: fmt,
-        frame_indices: if include_frame_indices {
-            Some(&frame_indices)
-        } else {
-            None
-        },
+        frame_indices: frame_indices.as_deref(),
     };
-
-    if let Some(batch) = reader.read_batch_f32(indices)? {
-        if batch.n_atoms > max_atoms {
-            return Err(max_atoms_error(batch.n_atoms, max_atoms));
-        }
-        let encoded = encode_cwb1_adaptive(&batch, &meta, codec)?;
-        return Ok((encoded, indices.len()));
-    }
-
-    let mut frames = Vec::with_capacity(indices.len());
-    for &frame_idx in indices {
-        if let Some(tok) = cancel
-            && tok.is_cancelled()
-        {
-            return Err(request_cancelled_error());
-        }
-        let frame = reader.read_frame(frame_idx)?;
-        if frame.n_atoms() > max_atoms {
-            return Err(max_atoms_error(frame.n_atoms(), max_atoms));
-        }
-        frames.push(frame);
-    }
-    let first = &frames[0];
-    let uniform_topology = frames
-        .iter()
-        .skip(1)
-        .all(|f| f.numbers == first.numbers && f.pbc == first.pbc);
     let encoded = if uniform_topology {
         let batch = FrameBatchF32::from_frames(&frames)?;
         encode_cwb1_adaptive(&batch, &meta, codec)?
@@ -1426,7 +1588,7 @@ pub fn encode_cwb1_chunk(
     count: usize,
     stride: usize,
     codec: PositionCodec,
-    max_atoms: usize,
+    budget: BinaryChunkBudget,
     cancel: Option<&CancelToken>,
 ) -> AppResult<(Vec<u8>, usize)> {
     if count == 0 {
@@ -1445,7 +1607,7 @@ pub fn encode_cwb1_chunk(
     if indices.is_empty() {
         return Err(frame_out_of_range_error(start, total));
     }
-    encode_cwb1_indices(reader, path, &indices, step > 1, codec, max_atoms, cancel)
+    encode_cwb1_indices(reader, path, &indices, step > 1, codec, budget, cancel)
 }
 
 // ---------------------------------------------------------------------------
@@ -1654,7 +1816,9 @@ fn encode_volume_blob(vol: &Volume, grid_fmt: &str) -> AppResult<Vec<u8>> {
     };
 
     let build_axis = |idxs: &[usize], size: usize| -> Vec<f64> {
-        let denom = if periodic { size } else { size - 1 } as f64;
+        // The Cube reader also stores each cell vector as size × voxel
+        // spacing. Its last nonperiodic sample is at (size - 1) / size.
+        let denom = size as f64;
         let mut ax: Vec<f64> = idxs.iter().map(|&i| (i as f64) / denom).collect();
         if periodic {
             ax.push(1.0);
@@ -3753,9 +3917,29 @@ pub fn evaluate_dynamic_display_batch(
 #[cfg(test)]
 mod tests {
     use super::{
-        checked_frame_indices, stream_warmup_chunk_count, StreamFrameCursor,
+        build_metric_series, checked_frame_indices, stream_warmup_chunk_count, StreamFrameCursor,
         STREAM_WARMUP_TARGET_BYTES,
     };
+
+    #[test]
+    fn metrics_preserve_spikes_and_single_finite_observation_under_point_cap() {
+        let mut values = vec![Some(1.0); 137];
+        values[25] = Some(-10.0);
+        values[101] = Some(30.0);
+        let result = build_metric_series(&values, 16).unwrap();
+        assert!(result.indices.len() <= 16);
+        for index in [0, 25, 101, 136] {
+            assert!(result.indices.contains(&index));
+        }
+        assert_eq!(result.min_frame, Some(25));
+        assert_eq!(result.max_frame, Some(101));
+
+        let mut sparse = vec![None; 137];
+        sparse[79] = Some(24.0);
+        let result = build_metric_series(&sparse, 16).unwrap();
+        assert_eq!(result.indices, vec![79]);
+        assert_eq!(result.values, vec![24.0]);
+    }
 
     #[test]
     fn checked_frame_indices_rejects_i32_overflow() {

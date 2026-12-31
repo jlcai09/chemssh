@@ -11,8 +11,10 @@ interface CacheEntry<T> {
 
 const requestCache = new Map<string, CacheEntry<any>>()
 const DEFAULT_CACHE_TTL = 5000 // 5 seconds
-const cacheGenerations = new Map<string, number>()
-let globalCacheGeneration = 0
+const MAX_CACHE_ENTRIES = 256
+// Only active cache fetches need invalidation state. The token also keeps
+// a pending fetch invalid after a global clear followed by a new request.
+const activeCacheFetches = new Map<string, { count: number }>()
 
 // Request deduplication
 const pendingRequests = new Map<string, Promise<any>>()
@@ -29,16 +31,29 @@ export async function cachedRequest<T>(
   const cached = requestCache.get(key)
 
   if (cached && Date.now() - cached.timestamp < ttl) {
+    requestCache.delete(key)
+    requestCache.set(key, cached)
     return cached.data
   }
+  requestCache.delete(key)
 
-  const generation = cacheGenerations.get(key) ?? globalCacheGeneration
-  const data = await fetcher()
-  if ((cacheGenerations.get(key) ?? globalCacheGeneration) === generation) {
-    requestCache.set(key, { data, timestamp: Date.now() })
+  const token = activeCacheFetches.get(key) ?? { count: 0 }
+  token.count++
+  activeCacheFetches.set(key, token)
+  try {
+    const data = await fetcher()
+    if (activeCacheFetches.get(key) === token) {
+      requestCache.delete(key)
+      requestCache.set(key, { data, timestamp: Date.now() })
+      while (requestCache.size > MAX_CACHE_ENTRIES) {
+        requestCache.delete(requestCache.keys().next().value!)
+      }
+    }
+    return data
+  } finally {
+    token.count--
+    if (token.count === 0 && activeCacheFetches.get(key) === token) activeCacheFetches.delete(key)
   }
-
-  return data
 }
 
 /**
@@ -48,12 +63,11 @@ export function clearCache(key?: string): void {
   if (key) {
     requestCache.delete(key)
     pendingRequests.delete(key)
-    cacheGenerations.set(key, (cacheGenerations.get(key) ?? globalCacheGeneration) + 1)
+    activeCacheFetches.delete(key)
   } else {
     requestCache.clear()
     pendingRequests.clear()
-    cacheGenerations.clear()
-    globalCacheGeneration += 1
+    activeCacheFetches.clear()
   }
 }
 

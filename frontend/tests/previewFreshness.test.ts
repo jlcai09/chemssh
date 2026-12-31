@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { checkPreviewOnOpen, createPreviewMonitor, hasPreviewFileChanged, loadedDraft, recordPreviewVersion } from '../src/utils/previewFreshness.ts'
+import { checkPreviewOnOpen, createPreviewMonitor, hasPreviewFileChanged, loadedDraft, reconcileSavedDraft, recordPreviewVersion } from '../src/utils/previewFreshness.ts'
 
 test('reopening a read-only tab retries failed reads and replaces the old draft only on success', () => {
   const saved = { mtime: 'old', size: 3 }
@@ -109,4 +109,17 @@ test('failed probes preserve update notices and unsaved drafts and retry next ti
   await Promise.resolve()
   assert.equal(tab.externalChanged, false)
   stop()
+})
+
+
+test('a save acknowledgment advances the baseline without discarding a concurrent undo', async () => {
+  let draft = 'B'
+  const submitted = draft
+  const pending = Promise.withResolvers<string>()
+  const apply = pending.promise.then(saved => reconcileSavedDraft(draft, submitted, saved))
+  draft = 'A' // Undo to the old baseline, so the old dirty flag is now false.
+  pending.resolve('B')
+  assert.deepEqual(await apply, { draft: 'A', dirty: true })
+  assert.deepEqual(reconcileSavedDraft('B\r\n', 'B\r\n', 'B\n'), { draft: 'B\n', dirty: false })
+  assert.deepEqual(reconcileSavedDraft('other edit', 'other edit', 'B', true), { draft: 'other edit', dirty: true })
 })

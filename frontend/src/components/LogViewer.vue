@@ -245,6 +245,7 @@ function clampLines(value: number) {
 watch(
   effectivePath,
   () => {
+    content.value = ''
     followBottom.value = true
     void refresh()
     schedule()

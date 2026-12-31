@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Multipart, Query, RawQuery, State};
+use axum::extract::multipart::MultipartError;
+use axum::extract::{DefaultBodyLimit, Multipart, Query, RawQuery, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
 };
@@ -22,13 +24,13 @@ use crate::services::archive_service::{
 };
 use crate::services::file_service::{
     build_file_item, collect_zip_entries, copy_paths_with_options, create_directory,
-    create_directory_named, delete_path, directory_versions, list_directory,
-    move_paths_with_options, read_image_bytes, read_text_file, rename_path, tail_file,
-    write_text_file, TransferItemSpec,
+    create_directory_named, delete_path, directory_versions, entry_metadata, list_directory,
+    move_paths_with_options, publish_uploaded_files, read_image_bytes, read_text_file, rename_path,
+    tail_file, write_text_file, TransferItemSpec,
 };
 use crate::state::AppState;
 
-pub fn router() -> Router<Arc<AppState>> {
+pub fn router(max_multipart_bytes: usize) -> Router<Arc<AppState>> {
     Router::new()
         .route("/list", get(list_files))
         .route("/versions", post(versions))
@@ -43,7 +45,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/compress", post(compress))
         .route("/extract", post(extract))
         .route("/mkdir", post(mkdir))
-        .route("/upload", post(upload))
+        .route("/upload", post(upload).layer(DefaultBodyLimit::max(max_multipart_bytes)))
         .route("/download", get(download))
         .route("/download-archive", get(download_archive).post(download_selection))
         .route(
@@ -93,6 +95,10 @@ struct VersionsReq {
 struct WriteReq {
     path: String,
     content: String,
+    #[serde(default)]
+    create_new: bool,
+    #[serde(default)]
+    encoding: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,7 +189,13 @@ async fn list_files(
 async fn versions(
     State(state): State<Arc<AppState>>,
     Json(req): Json<VersionsReq>,
-) -> Json<Value> {
+) -> AppResult<Json<Value>> {
+    if !(1..=128).contains(&req.paths.len()) {
+        return Err(AppError::bad_request(
+            "INVALID_PATH_COUNT",
+            "Supply 1 to 128 paths",
+        ));
+    }
     let map = directory_versions(&state.security, &req.paths);
     let mut out = serde_json::Map::new();
     for (k, v) in map {
@@ -193,7 +205,7 @@ async fn versions(
         };
         out.insert(k, entry);
     }
-    Json(Value::Object(out))
+    Ok(Json(Value::Object(out)))
 }
 
 async fn read_file(
@@ -231,7 +243,17 @@ async fn write_file(
     State(state): State<Arc<AppState>>,
     Json(req): Json<WriteReq>,
 ) -> AppResult<Json<Value>> {
-    let item = write_text_file(&state.security, &req.path, &req.content)?;
+    let item = tokio::task::spawn_blocking(move || {
+        write_text_file(
+            &state.security,
+            &req.path,
+            &req.content,
+            req.create_new,
+            req.encoding.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| AppError::internal("TASK_JOIN_ERROR", err.to_string()))??;
     Ok(Json(json!({
         "success": true,
         "path": item.path,
@@ -270,7 +292,11 @@ async fn move_entries(
     Json(req): Json<BatchTransferReq>,
 ) -> AppResult<Json<Value>> {
     let (specs, target_dir) = resolve_transfer_specs(req);
-    let dest = move_paths_with_options(&state.security, &specs, &target_dir)?;
+    let dest = tokio::task::spawn_blocking(move || {
+        move_paths_with_options(&state.security, &specs, &target_dir)
+    })
+    .await
+    .map_err(|err| AppError::internal("TASK_JOIN_ERROR", err.to_string()))??;
     Ok(Json(json!({
         "success": true,
         "path": dest.to_string_lossy(),
@@ -283,7 +309,11 @@ async fn copy_entries(
     Json(req): Json<BatchTransferReq>,
 ) -> AppResult<Json<Value>> {
     let (specs, target_dir) = resolve_transfer_specs(req);
-    let dest = copy_paths_with_options(&state.security, &specs, &target_dir)?;
+    let dest = tokio::task::spawn_blocking(move || {
+        copy_paths_with_options(&state.security, &specs, &target_dir)
+    })
+    .await
+    .map_err(|err| AppError::internal("TASK_JOIN_ERROR", err.to_string()))??;
     Ok(Json(json!({
         "success": true,
         "path": dest.to_string_lossy(),
@@ -306,7 +336,7 @@ async fn compress(
         ));
     }
     let explicit_target = match req.target_directory.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => {
+        Some(raw) if !raw.is_empty() => {
             let dir = state.security.resolve_path(Some(raw))?;
             if !dir.exists() {
                 return Err(AppError::not_found(
@@ -452,6 +482,14 @@ async fn mkdir(
     })))
 }
 
+fn multipart_error(err: MultipartError) -> AppError {
+    if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        AppError::payload_too_large("UPLOAD_TOO_LARGE", "Multipart request exceeds upload limit")
+    } else {
+        AppError::bad_request("UPLOAD_ERROR", err.body_text())
+    }
+}
+
 async fn upload(
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
@@ -463,13 +501,14 @@ async fn upload(
         .saturating_mul(1024 * 1024);
     let mut target_dir_raw: Option<String> = None;
     let mut rel_path_raw: Option<String> = None;
+    let mut overwrite = None;
     let mut staged_files: Vec<(String, tempfile::NamedTempFile)> = Vec::new();
     let mut total_uploaded = 0u64;
 
     while let Some(mut field) = multipart
         .next_field()
         .await
-        .map_err(|e| AppError::bad_request("UPLOAD_ERROR", e.to_string()))?
+        .map_err(multipart_error)?
     {
         let field_name = field.name().unwrap_or("").to_string();
         match field_name.as_str() {
@@ -478,7 +517,7 @@ async fn upload(
                     field
                         .text()
                         .await
-                        .map_err(|e| AppError::bad_request("UPLOAD_ERROR", e.to_string()))?,
+                        .map_err(multipart_error)?,
                 );
             }
             "relative_path" => {
@@ -486,8 +525,27 @@ async fn upload(
                     field
                         .text()
                         .await
-                        .map_err(|e| AppError::bad_request("UPLOAD_ERROR", e.to_string()))?,
+                        .map_err(multipart_error)?,
                 );
+            }
+            "overwrite" => {
+                let value = field.text().await.map_err(multipart_error)?;
+                if overwrite.is_some() {
+                    return Err(AppError::bad_request(
+                        "INVALID_OVERWRITE",
+                        "Specify overwrite at most once",
+                    ));
+                }
+                overwrite = Some(match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(AppError::bad_request(
+                            "INVALID_OVERWRITE",
+                            "overwrite must be true or false",
+                        ));
+                    }
+                });
             }
             "file" | "files" => {
                 let fname = field
@@ -499,7 +557,7 @@ async fn upload(
                 while let Some(chunk) = field
                     .chunk()
                     .await
-                    .map_err(|e| AppError::bad_request("UPLOAD_ERROR", e.to_string()))?
+                    .map_err(multipart_error)?
                 {
                     total_uploaded = total_uploaded.saturating_add(chunk.len() as u64);
                     if total_uploaded > max_bytes {
@@ -521,6 +579,23 @@ async fn upload(
         }
     }
 
+    if staged_files.is_empty() {
+        return Err(AppError::bad_request("MISSING_FILE", "No upload files supplied"));
+    }
+    let rel_path = rel_path_raw.as_deref().filter(|s| !s.is_empty());
+    if staged_files.len() > 1 && rel_path.is_some() {
+        return Err(AppError::bad_request(
+            "INVALID_UPLOAD_PATH",
+            "relative_path can only be used with a single file",
+        ));
+    }
+    let overwrite = overwrite.unwrap_or(false);
+    if overwrite && staged_files.len() != 1 {
+        return Err(AppError::bad_request(
+            "INVALID_OVERWRITE",
+            "An overwrite request must authorize a single file destination",
+        ));
+    }
     let target_dir = state.security.resolve_path(target_dir_raw.as_deref())?;
     if !target_dir.exists() {
         return Err(AppError::not_found(
@@ -535,67 +610,54 @@ async fn upload(
         ));
     }
 
-    let mut saved = Vec::new();
+    // Be conservative about aliases in a multipart batch. Filesystems may be
+    // case-insensitive even on a platform that normally treats case distinctly.
+    let batch_path_key = |p: &std::path::Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let mut planned = Vec::with_capacity(staged_files.len());
+    let mut destinations = HashSet::new();
     for (fname, tmp) in staged_files {
-        let rel_str = if let Some(rel) = rel_path_raw.as_deref().filter(|s| !s.trim().is_empty()) {
-            rel
-        } else {
-            &fname
-        };
-        let rel = normalize_upload_rel_path(rel_str)?;
-        let dst = target_dir.join(rel);
-        if !state.security.is_allowed(&dst) {
-            return Err(AppError::forbidden(
-                "FORBIDDEN_PATH",
-                "Upload path escapes workspace",
+        let rel = normalize_upload_rel_path(rel_path.unwrap_or(&fname))?;
+        let dst = state.security.resolve_path_with_symlink(
+            Some(&target_dir.join(rel).to_string_lossy()),
+            false,
+        )?;
+        if !destinations.insert(batch_path_key(&dst)) {
+            return Err(AppError::conflict(
+                "PATH_EXISTS",
+                format!("Multiple upload files target: {}", dst.display()),
             ));
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&dst) {
-            if meta.file_type().is_symlink() {
+        if let Some(meta) = entry_metadata(&dst)? {
+            if !overwrite {
+                return Err(AppError::conflict(
+                    "PATH_EXISTS",
+                    format!("Upload destination already exists: {}", dst.display()),
+                ));
+            }
+            if !meta.is_file() {
                 return Err(AppError::bad_request(
-                    "UNSUPPORTED_TYPE",
+                    if meta.is_dir() { "NOT_A_FILE" } else { "UNSUPPORTED_TYPE" },
                     format!("Not a regular file: {}", dst.display()),
                 ));
             }
-            if meta.is_dir() {
-                return Err(AppError::bad_request(
-                    "NOT_A_FILE",
-                    format!("Upload target is a directory: {}", dst.display()),
-                ));
-            }
         }
-        if let Some(parent) = dst.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        planned.push((dst, tmp));
+    }
+    for (dst, _) in &planned {
+        if dst.ancestors().skip(1).any(|p| destinations.contains(&batch_path_key(p))) {
+            return Err(AppError::conflict(
+                "PATH_EXISTS",
+                format!("Overlapping upload destinations: {}", dst.display()),
+            ));
         }
-        let tmp_path = tmp.path().to_path_buf();
-        let dst_clone = dst.clone();
-        tokio::task::spawn_blocking(move || -> AppResult<()> {
-            let mut src = std::fs::File::open(&tmp_path)?;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut out = opts.open(&dst_clone).map_err(|e| {
-                #[cfg(unix)]
-                if e.raw_os_error() == Some(libc::ELOOP) {
-                    return AppError::bad_request(
-                        "UNSUPPORTED_TYPE",
-                        format!("Not a regular file: {}", dst_clone.display()),
-                    );
-                }
-                AppError::from(e)
-            })?;
-            std::io::copy(&mut src, &mut out)?;
-            out.sync_all()?;
-            Ok(())
-        })
+    }
+    let saved = planned
+        .iter()
+        .map(|(dst, _)| dst.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || publish_uploaded_files(planned, overwrite))
         .await
         .map_err(|e| AppError::internal("TASK_JOIN_ERROR", e.to_string()))??;
-        saved.push(dst.to_string_lossy().to_string());
-    }
     let primary_path = saved.first().cloned();
     Ok(Json(json!({
         "success": true,
@@ -685,12 +747,18 @@ async fn serve_zip_selection(
         .saturating_mul(1024 * 1024);
     let zip_bytes = tokio::task::spawn_blocking(move || {
         let mut entries = Vec::new();
+        let mut member_names = HashSet::new();
         for p in resolved {
-            let name = p
+            let basename = p
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("item")
-                .to_string();
+                .unwrap_or("item");
+            let mut name = basename.to_string();
+            let mut suffix = 2;
+            while !member_names.insert(name.clone()) {
+                name = format!("{basename}_{suffix}");
+                suffix += 1;
+            }
             collect_zip_entries(&p, &name, &mut entries)?;
         }
         build_zip_bytes(&entries, max_bytes)

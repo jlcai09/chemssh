@@ -1,17 +1,18 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use lzma_rust2::XzReader;
 use serde::Serialize;
 use tar::Archive as TarArchive;
 use zip::ZipArchive;
 
 use crate::error::{AppError, AppResult};
+use crate::services::file_service::rename_noreplace;
 use crate::services::scheduler::command_exists;
 
 pub const ARCHIVE_PREFIX: &str = "archive";
@@ -22,6 +23,8 @@ pub const MAX_ARCHIVE_EXPANDED_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 pub const MAX_ARCHIVE_PATH_DEPTH: usize = 64;
 pub const MAX_TAR_STREAM_OVERHEAD_BYTES: u64 = 128 * 1024 * 1024;
 pub const COMPRESS_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_DIAGNOSTIC_BYTES: usize = 500;
+const MAX_7Z_LIST_BYTES: u64 = 64 * 1024 * 1024;
 
 pub const EXTRACT_SUFFIXES: &[&str] = &[
     ".tar.zst", ".tzst", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar", ".zst", ".gz", ".xz",
@@ -282,6 +285,7 @@ pub fn compress_entries(
         ARCHIVE_PREFIX.to_string()
     };
 
+    let target = unique_target_path(parent_dir, &base_stem, suffix);
     let stage_dir = tempfile::Builder::new()
         .prefix(".chemssh-compress-")
         .tempdir_in(parent_dir)?;
@@ -289,45 +293,144 @@ pub fn compress_entries(
 
     run_compress_command(parent_dir, entry_names, &fmt, &staged_archive)?;
 
-    let target = unique_target_path(parent_dir, &base_stem, suffix);
-    fs::rename(&staged_archive, &target)?;
+    // The preliminary name selection is advisory; concurrent creation must be rejected
+    // by the publish operation rather than clobbered.
+    publish_noreplace(&staged_archive, &target)?;
     Ok(target)
 }
 
-fn wait_with_timeout(mut child: std::process::Child, timeout: Duration, label: &str) -> AppResult<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
-                }
-                let mut stderr = String::new();
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = err.read_to_string(&mut stderr);
-                }
-                return Err(AppError::internal(
-                    "ARCHIVE_COMPRESS_FAILED",
-                    format!("{label} failed ({status}): {}", stderr.trim()),
+fn publish_noreplace(source: &Path, target: &Path) -> AppResult<()> {
+    // Hard links provide atomic no-replace publication for files on filesystems
+    // where the platform's exclusive rename is not implemented.
+    if fs::symlink_metadata(source)?.is_file() {
+        match fs::hard_link(source, target) {
+            Ok(()) => {
+                // The stage directory is private and its owner will remove it.
+                let _ = fs::remove_file(source);
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(AppError::conflict(
+                    "PATH_EXISTS",
+                    format!("Archive target already exists: {}", target.display()),
                 ));
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(AppError::new(
-                        "ARCHIVE_TIMEOUT",
-                        format!("{label} timed out"),
-                        axum::http::StatusCode::GATEWAY_TIMEOUT,
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(50));
+            Err(_) => {}
+        }
+    }
+    rename_noreplace(source, target).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            AppError::conflict("PATH_EXISTS", format!("Archive target already exists: {}", target.display()))
+        } else {
+            let unsupported = err.kind() == io::ErrorKind::Unsupported;
+            #[cfg(unix)]
+            let unsupported = unsupported
+                || matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP));
+            if unsupported {
+                AppError::internal(
+                    "ARCHIVE_PUBLISH_UNSUPPORTED",
+                    "This filesystem does not support exclusive archive publication",
+                )
+            } else {
+                err.into()
             }
-            Err(e) => {
-                return Err(AppError::internal("ARCHIVE_COMPRESS_FAILED", e.to_string()));
+        }
+    })
+}
+
+struct ArchiveChild {
+    child: std::process::Child,
+    diagnostic: Option<std::thread::JoinHandle<Vec<u8>>>,
+    finished: bool,
+}
+
+impl ArchiveChild {
+    fn spawn(command: &mut Command) -> AppResult<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.stderr(Stdio::piped()).spawn()?;
+        let diagnostic = std::thread::spawn({
+            let mut stderr = child.stderr.take().expect("piped archive stderr");
+            move || {
+                let mut prefix = Vec::with_capacity(MAX_DIAGNOSTIC_BYTES);
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = stderr.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let keep = n.min(MAX_DIAGNOSTIC_BYTES - prefix.len());
+                    prefix.extend_from_slice(&buf[..keep]);
+                }
+                prefix
+            }
+        });
+        Ok(Self { child, diagnostic: Some(diagnostic), finished: false })
+    }
+
+    fn wait_until(&mut self, deadline: Instant, label: &str) -> AppResult<()> {
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                self.finished = true;
+                break status;
+            }
+            if Instant::now() >= deadline {
+                return Err(Self::timeout(label));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        while self.diagnostic.as_ref().is_some_and(|task| !task.is_finished()) {
+            if Instant::now() >= deadline {
+                // The process exited, but one of its descendants retained the pipe.
+                self.terminate_group();
+                return Err(Self::timeout(label));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stderr = self.diagnostic.take().and_then(|task| task.join().ok()).unwrap_or_default();
+        if !status.success() {
+            return Err(AppError::internal(
+                "ARCHIVE_COMPRESS_FAILED",
+                format!("{label} failed ({status}): {}", String::from_utf8_lossy(&stderr).trim()),
+            ));
+        }
+        Ok(())
+    }
+
+    fn timeout(label: &str) -> AppError {
+        AppError::new(
+            "ARCHIVE_TIMEOUT",
+            format!("{label} timed out"),
+            axum::http::StatusCode::GATEWAY_TIMEOUT,
+        )
+    }
+
+    fn terminate_group(&self) {
+        #[cfg(unix)]
+        {
+            // spawn created a separate process group; do not signal the server's group.
+            if let Ok(pgid) = i32::try_from(self.child.id()) {
+                unsafe { libc::kill(-pgid, libc::SIGKILL); }
             }
         }
     }
+}
+
+impl Drop for ArchiveChild {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.terminate_group();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        // Never join a drainer on a timeout when an inherited pipe might still be open.
+    }
+}
+
+fn run_timed(command: &mut Command, label: &str) -> AppResult<()> {
+    ArchiveChild::spawn(command)?.wait_until(Instant::now() + COMPRESS_TIMEOUT, label)
 }
 
 fn run_compress_command(
@@ -348,92 +451,84 @@ fn run_compress_command(
         .collect();
     match fmt {
         "tar" => {
-            let child = Command::new("tar")
+            let mut command = Command::new("tar");
+            command
                 .current_dir(parent_dir)
                 .arg("-cf")
                 .arg(out_path)
                 .arg("--")
                 .args(&members)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            wait_with_timeout(child, COMPRESS_TIMEOUT, "tar")
+                .stdout(Stdio::null());
+            run_timed(&mut command, "tar")
         }
         "tar.gz" => {
-            let child = Command::new("tar")
+            let mut command = Command::new("tar");
+            command
                 .current_dir(parent_dir)
                 .arg("-czf")
                 .arg(out_path)
                 .arg("--")
                 .args(&members)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            wait_with_timeout(child, COMPRESS_TIMEOUT, "tar.gz")
+                .stdout(Stdio::null());
+            run_timed(&mut command, "tar.gz")
         }
         "tar.xz" => {
-            let child = Command::new("tar")
+            let mut command = Command::new("tar");
+            command
                 .current_dir(parent_dir)
                 .arg("-cJf")
                 .arg(out_path)
                 .arg("--")
                 .args(&members)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            wait_with_timeout(child, COMPRESS_TIMEOUT, "tar.xz")
+                .stdout(Stdio::null());
+            run_timed(&mut command, "tar.xz")
         }
         "tar.zst" => {
-            let mut tar_child = Command::new("tar")
+            let deadline = Instant::now() + COMPRESS_TIMEOUT;
+            let mut tar_child = ArchiveChild::spawn(Command::new("tar")
                 .current_dir(parent_dir)
                 .arg("-cf")
                 .arg("-")
                 .arg("--")
                 .args(&members)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            let tar_stdout = tar_child
+                .stdout(Stdio::piped()))?;
+            let tar_stdout = tar_child.child
                 .stdout
                 .take()
                 .ok_or_else(|| AppError::internal("ARCHIVE_COMPRESS_FAILED", "missing tar stdout"))?;
-            let zstd_child = Command::new("zstd")
+            let mut zstd_child = ArchiveChild::spawn(Command::new("zstd")
                 .args([ZSTD_LEVEL, "-T0", "-q", "-o"])
                 .arg(out_path)
                 .stdin(tar_stdout)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            let zstd_res = wait_with_timeout(zstd_child, COMPRESS_TIMEOUT, "zstd");
-            let tar_res = wait_with_timeout(tar_child, COMPRESS_TIMEOUT, "tar");
-            tar_res?;
-            zstd_res
+                .stdout(Stdio::null()))?;
+            // Both stderr streams are already being drained. The entire pipeline
+            // has one deadline, and either child is reaped on early return.
+            zstd_child.wait_until(deadline, "zstd")?;
+            tar_child.wait_until(deadline, "tar")
         }
         "zip" => {
-            let child = Command::new("zip")
+            let mut command = Command::new("zip");
+            command
                 .current_dir(parent_dir)
                 .arg("-q")
                 .arg("-r")
                 .arg(out_path)
                 .arg("--")
                 .args(&members)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            wait_with_timeout(child, COMPRESS_TIMEOUT, "zip")
+                .stdout(Stdio::null());
+            run_timed(&mut command, "zip")
         }
         "7z" => {
-            let child = Command::new("7z")
+            let mut command = Command::new("7z");
+            command
                 .current_dir(parent_dir)
                 .arg("a")
                 .arg("-bd")
                 .arg(out_path)
                 .arg("--")
                 .args(&members)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            wait_with_timeout(child, COMPRESS_TIMEOUT, "7z")
+                .stdout(Stdio::null());
+            run_timed(&mut command, "7z")
         }
         other => Err(AppError::bad_request(
             "UNSUPPORTED_ARCHIVE_FORMAT",
@@ -478,7 +573,7 @@ pub fn extract_archive(archive_path: &Path, target_directory: Option<&Path>) -> 
     match lower_suffix.as_str() {
         ".zip" => extract_zip(archive_path, &extract_root)?,
         ".tar" => extract_tar(File::open(archive_path)?, &extract_root)?,
-        ".tar.gz" | ".tgz" => extract_tar(GzDecoder::new(File::open(archive_path)?), &extract_root)?,
+        ".tar.gz" | ".tgz" => extract_tar(MultiGzDecoder::new(File::open(archive_path)?), &extract_root)?,
         ".tar.zst" | ".tzst" => {
             let dec = zstd::stream::Decoder::new(File::open(archive_path)?)
                 .map_err(|e| AppError::bad_request("ARCHIVE_EXTRACT_FAILED", e.to_string()))?;
@@ -489,7 +584,7 @@ pub fn extract_archive(archive_path: &Path, target_directory: Option<&Path>) -> 
             extract_tar(dec, &extract_root)?;
         }
         ".gz" => {
-            let mut dec = GzDecoder::new(File::open(archive_path)?);
+            let mut dec = MultiGzDecoder::new(File::open(archive_path)?);
             let mut remaining = MAX_ARCHIVE_EXPANDED_BYTES;
             let mut out = open_member_exclusive(&extract_root.join(stem))?;
             copy_bounded(&mut dec, &mut out, &mut remaining, None)?;
@@ -516,17 +611,16 @@ pub fn extract_archive(archive_path: &Path, target_directory: Option<&Path>) -> 
             }
             prevalidate_7z_archive(archive_path)?;
             let out_arg = format!("-o{}", extract_root.display());
-            let child = Command::new("7z")
+            let mut command = Command::new("7z");
+            command
                 .arg("x")
                 .arg("-y")
                 .arg("-bd")
                 .arg(&out_arg)
                 .arg("--")
                 .arg(archive_path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            wait_with_timeout(child, COMPRESS_TIMEOUT, "7z extract")?;
+                .stdout(Stdio::null());
+            run_timed(&mut command, "7z extract")?;
             validate_extracted_tree(&extract_root)?;
         }
         _ => {
@@ -543,8 +637,8 @@ pub fn extract_archive(archive_path: &Path, target_directory: Option<&Path>) -> 
 
 fn publish_staged_tree(source: &Path, destination: &Path) -> AppResult<()> {
     let mut items: Vec<PathBuf> = fs::read_dir(source)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
+        .map(|e| e.map(|e| e.path()))
+        .collect::<io::Result<_>>()?;
     items.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
     for item in &items {
@@ -573,10 +667,10 @@ fn publish_staged_tree(source: &Path, destination: &Path) -> AppResult<()> {
             continue;
         };
         let target = destination.join(name);
-        if let Err(err) = fs::rename(&item, &target) {
+        if let Err(err) = publish_noreplace(&item, &target) {
             let mut rollback_errs = Vec::new();
             for (orig_src, orig_dst) in moved.into_iter().rev() {
-                if let Err(re) = fs::rename(&orig_dst, &orig_src) {
+                if let Err(re) = rename_noreplace(&orig_dst, &orig_src) {
                     rollback_errs.push(format!("{}: {re}", orig_dst.display()));
                 }
             }
@@ -589,7 +683,7 @@ fn publish_staged_tree(source: &Path, destination: &Path) -> AppResult<()> {
                     ),
                 ));
             }
-            return Err(AppError::from(err));
+            return Err(err);
         }
         moved.push((item, target));
     }
@@ -597,19 +691,26 @@ fn publish_staged_tree(source: &Path, destination: &Path) -> AppResult<()> {
 }
 
 fn prevalidate_7z_archive(archive_path: &Path) -> AppResult<()> {
-    let output = wait_output_with_timeout(
+    let mut capture = tempfile::tempfile()?;
+    run_timed(
         Command::new("7z")
             .arg("l")
             .arg("-slt")
             .arg("-bd")
             .arg("--")
             .arg(archive_path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-        COMPRESS_TIMEOUT,
+            .stdout(Stdio::from(capture.try_clone()?)),
         "7z list",
     )?;
+    capture.seek(SeekFrom::Start(0))?;
+    let mut output = Vec::new();
+    capture.take(MAX_7Z_LIST_BYTES + 1).read_to_end(&mut output)?;
+    if output.len() as u64 > MAX_7Z_LIST_BYTES {
+        return Err(AppError::payload_too_large(
+            "ARCHIVE_LIMIT_EXCEEDED",
+            "Archive listing exceeded size limit",
+        ));
+    }
     let stdout = String::from_utf8_lossy(&output);
     let mut in_entries = false;
     let mut entries_count = 0usize;
@@ -772,25 +873,6 @@ fn prevalidate_7z_archive(archive_path: &Path) -> AppResult<()> {
         &mut cur_encrypted,
     )?;
     Ok(())
-}
-
-fn wait_output_with_timeout(
-    mut child: std::process::Child,
-    timeout: Duration,
-    label: &str,
-) -> AppResult<Vec<u8>> {
-    let mut stdout_handle = child.stdout.take();
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut out) = stdout_handle {
-            let _ = out.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let res = wait_with_timeout(child, timeout, label);
-    let stdout = stdout_thread.join().unwrap_or_default();
-    res?;
-    Ok(stdout)
 }
 
 fn extract_zip(archive_path: &Path, dest: &Path) -> AppResult<()> {
@@ -963,14 +1045,30 @@ pub fn build_zip_bytes(entries: &[(String, PathBuf)], max_bytes: u64) -> AppResu
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     let mut total = 0u64;
-    let mut count = 0usize;
+    if entries.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(AppError::payload_too_large(
+            "ARCHIVE_LIMIT_EXCEEDED",
+            "Too many files and directories for archive download",
+        ));
+    }
+    let mut buf = vec![0u8; 64 * 1024];
     for (arc_name, path) in entries {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_dir() {
+            writer
+                .add_directory(arc_name, options)
+                .map_err(|e| AppError::internal("ZIP_ERROR", e.to_string()))?;
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
         let mut opts = fs::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let mut file = match opts.open(path) {
             Ok(f) => f,
@@ -985,17 +1083,9 @@ pub fn build_zip_bytes(entries: &[(String, PathBuf)], max_bytes: u64) -> AppResu
         if !file.metadata()?.is_file() {
             continue;
         }
-        count += 1;
-        if count > MAX_ARCHIVE_ENTRIES {
-            return Err(AppError::payload_too_large(
-                "ARCHIVE_LIMIT_EXCEEDED",
-                "Too many files for archive download",
-            ));
-        }
         writer
             .start_file(arc_name, options)
             .map_err(|e| AppError::internal("ZIP_ERROR", e.to_string()))?;
-        let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
@@ -1015,4 +1105,66 @@ pub fn build_zip_bytes(entries: &[(String, PathBuf)], max_bytes: u64) -> AppResu
         .finish()
         .map_err(|e| AppError::internal("ZIP_ERROR", e.to_string()))?;
     Ok(cursor.into_inner())
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+
+    #[test]
+    fn archive_publication_refuses_to_replace_a_file_or_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("stage");
+        let dst = root.path().join("target");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"original").unwrap();
+        assert_eq!(publish_noreplace(&src, &dst).unwrap_err().code, "PATH_EXISTS");
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        fs::create_dir(root.path().join("srcdir")).unwrap();
+        fs::create_dir(root.path().join("dstdir")).unwrap();
+        assert_eq!(
+            publish_noreplace(&root.path().join("srcdir"), &root.path().join("dstdir")).unwrap_err().code,
+            "PATH_EXISTS",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_child_drains_and_bounds_verbose_stderr() {
+        let mut child = ArchiveChild::spawn(Command::new("sh")
+            .args(["-c", "printf 'test diagnostic\\n' >&2; dd if=/dev/zero bs=4096 count=64 1>&2 2>/dev/null; exit 7"])
+            .stdout(Stdio::null())).unwrap();
+        let err = child.wait_until(Instant::now() + Duration::from_secs(4), "test tool").unwrap_err();
+        assert_eq!(err.code, "ARCHIVE_COMPRESS_FAILED");
+        assert!(err.message.contains("test diagnostic"));
+        assert!(err.message.len() <= MAX_DIAGNOSTIC_BYTES + 80);
+    }
+
+    #[test]
+    fn gzip_extraction_preserves_all_members() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("data.gz");
+        let mut archive = File::create(&path).unwrap();
+        for part in [b"first".as_slice(), b"second".as_slice()] {
+            let mut encoder = GzEncoder::new(&mut archive, Compression::default());
+            encoder.write_all(part).unwrap();
+            encoder.finish().unwrap();
+        }
+        drop(archive);
+        extract_archive(&path, None).unwrap();
+        assert_eq!(fs::read(root.path().join("data")).unwrap(), b"firstsecond");
+    }
+
+    #[test]
+    fn zip_download_includes_empty_directory_members() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("empty")).unwrap();
+        let mut entries = Vec::new();
+        crate::services::file_service::collect_zip_entries(&root.path().join("empty"), "empty", &mut entries).unwrap();
+        let bytes = build_zip_bytes(&entries, 1024).unwrap();
+        let mut archive = ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        assert!(archive.by_name("empty/").unwrap().is_dir());
+    }
 }

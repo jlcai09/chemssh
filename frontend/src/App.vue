@@ -86,13 +86,20 @@ import { getSystemInfo } from './api/system'
 import { isBackendOfflineError } from './api/http'
 import {
   checkingBackendHealth,
+  confirmLauncherRecovery,
   isBackendOffline,
   probeBackendHealth,
   startBackendHealthMonitor,
   stopBackendHealthMonitor
 } from './api/backendHealth'
 import { loadLauncherBridgeCapabilities, pollLauncherOpenSyncEvents, type LauncherBridgeSyncEvent } from './api/launcherBridge'
-import { initializeClientSession } from './api/clientSession'
+import { getLauncherProfileId, initializeClientSession } from './api/clientSession'
+import { getLauncherAuthScope } from './api/apiBase'
+import {
+  confirmLauncherPageReady,
+  createLauncherRecoveryReceiver,
+  launcherParentOrigin
+} from './api/launcherRecovery'
 import {
   configureClientPreferencesScope,
   loadClientPreferencesState
@@ -228,6 +235,7 @@ const { themePreferences } = storeToRefs(preferencesStore)
 let launcherSyncTimer: ReturnType<typeof setInterval> | null = null
 let launcherLastSyncSeq = 0
 let launcherSyncEventsPrimed = false
+let launcherSyncPolling = false
 let launcherVisibilityHandler: (() => void) | null = null
 
 const elementLocale = computed(() => (locale.value === 'zh' ? zhCn : en))
@@ -275,7 +283,43 @@ function reloadPage() {
   window.location.reload()
 }
 
+let launcherRecoveryListener: ((event: MessageEvent) => void) | null = null
+let launcherReadyOnLoad: (() => void) | null = null
+let launcherReadyTimer: number | undefined
+
 onMounted(async () => {
+  const profileId = getLauncherProfileId()
+  const authScope = getLauncherAuthScope()
+  if (window.parent !== window && profileId && authScope) {
+    const receive = createLauncherRecoveryReceiver({
+      parent: window.parent,
+      referrer: document.referrer,
+      profileId,
+      authScope,
+      initialOpenSeq: Number(new URL(window.location.href).searchParams.get('launcher_open_seq')),
+      currentURL: () => window.location.href
+    })
+    const parent = window.parent
+    const parentOrigin = launcherParentOrigin(document.referrer)
+    launcherRecoveryListener = event => {
+      if (confirmLauncherPageReady(event, parent, window.location.href)) return
+      if (receive(event)) void confirmLauncherRecovery()
+    }
+    window.addEventListener('message', launcherRecoveryListener)
+    if (parentOrigin) {
+      launcherReadyOnLoad = () => {
+        // Let the shell's outer iframe load handler finish first.
+        launcherReadyTimer = window.setTimeout(() => {
+          parent.postMessage({
+            type: 'chemssh-launcher:session-page-ready',
+            url: window.location.href
+          }, parentOrigin)
+        }, 0)
+      }
+      if (document.readyState === 'complete') launcherReadyOnLoad()
+      else window.addEventListener('load', launcherReadyOnLoad, { once: true })
+    }
+  }
   startBackendHealthMonitor({
     onRecovered: () => {
       ElMessage.success(t('service.reconnected'))
@@ -288,6 +332,12 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  if (launcherRecoveryListener) {
+    window.removeEventListener('message', launcherRecoveryListener)
+    launcherRecoveryListener = null
+  }
+  if (launcherReadyOnLoad) window.removeEventListener('load', launcherReadyOnLoad)
+  if (launcherReadyTimer !== undefined) window.clearTimeout(launcherReadyTimer)
   stopBackendHealthMonitor()
   stopLauncherSyncTimer()
   if (launcherVisibilityHandler) {
@@ -330,8 +380,11 @@ function stopLauncherSyncTimer() {
 }
 
 async function pollLauncherSyncEvents() {
+  if (launcherSyncPolling) return
+  launcherSyncPolling = true
   try {
-    const events = await pollLauncherOpenSyncEvents(launcherLastSyncSeq)
+    const events = (await pollLauncherOpenSyncEvents(launcherLastSyncSeq))
+      .filter(event => event.seq > launcherLastSyncSeq)
     if (events.length === 0) {
       launcherSyncEventsPrimed = true
       return
@@ -344,6 +397,8 @@ async function pollLauncherSyncEvents() {
     handleLauncherSyncEvents(events)
   } catch {
     // Launcher bridge polling is best-effort
+  } finally {
+    launcherSyncPolling = false
   }
 }
 

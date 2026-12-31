@@ -447,6 +447,7 @@
             :ase-structure="asePreview"
             :mode="previewMode"
             :loading="previewLoading"
+            :initial-volume="prefetchedVolume?.path === activePreviewTab?.path ? prefetchedVolume?.data : undefined"
             :structure-candidate="structurePreviewCandidate"
             :image-candidate="isImageCandidate(previewCandidate)"
             :scientific-kind="scientificKind(previewCandidate)"
@@ -460,6 +461,7 @@
             :active-tab-id="activePreviewTabId"
             :initial-draft="activePreviewTab?.draft ?? null"
             :initial-editing="activePreviewTab?.editingEnabled ?? false"
+            :saving="savingPreviewPaths.has(normalizeComparablePath(activePreviewTab?.path))"
             show-locate-action
             show-send-to-canvas
             @update:mode="setPreviewMode"
@@ -762,7 +764,7 @@ import FileContextMenu from '../components/FileContextMenu.vue'
 import FileOpenActions from '../components/FileOpenActions.vue'
 import FileContextSubmenu from '../components/FileContextSubmenu.vue'
 import { preloadStructureViewerModules } from '../viewer/loadViewer'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -849,17 +851,19 @@ import { activatePlugin, deactivatePlugin, listPlugins, type PluginManifest } fr
 import {
   confirmLargePreview,
   isLargePreviewError,
+  isTextFileResponse,
   normalizeTextLineEndings,
   previewApiErrorMessage
 } from '../api/previewUtils'
-import { ASE_STRUCTURE_SOURCE, readFrequencyPreview, readVolumePreview, readStructurePreview } from '../api/structures'
+import { ASE_STRUCTURE_SOURCE, readFrequencyPreview, readVolumePreview, readStructurePreview, type VolumePreview } from '../api/structures'
 import {
   collectDropUploadEntries,
   hasFileDrag,
   joinDisplayPath,
   SAFE_UPLOAD_SEGMENT_RE,
   setUploadDropEffect,
-  type UploadConflictResolution
+  type UploadConflictResolution,
+  type UploadEntry
 } from '../api/uploadEntries'
 import {
   createWorkspaceScope,
@@ -885,7 +889,7 @@ import {
   type FilePaneContext
 } from '../composables/useWorkspaceFilePanes'
 import { useWorkspaceLayout } from '../composables/useWorkspaceLayout'
-import { checkPreviewOnOpen, loadedDraft, recordPreviewVersion, type TrackedPreview } from '../utils/previewFreshness'
+import { checkPreviewOnOpen, loadedDraft, reconcileSavedDraft, recordPreviewVersion, type TrackedPreview } from '../utils/previewFreshness'
 import { resetPreviewVersion, usePreviewMonitor } from '../composables/usePreviewMonitor'
 import { createDirectoryRefresh, restoreSelection } from '../utils/directoryRefresh'
 import { useWorkspaceUpload } from '../composables/useWorkspaceUpload'
@@ -1027,6 +1031,7 @@ const showHiddenFiles = ref(false)
 const workspaceTailLines = ref(20)
 const logCollapsed = ref(false)
 const preview = ref<FileReadResponse | null>(null)
+const prefetchedVolume = shallowRef<{ path: string; data: VolumePreview } | null>(null)
 const previewImageUrl = ref<string | null>(null)
 const asePreview = ref<AsePreviewResponse | null>(null)
 const previewMode = ref<PreviewMode>('text')
@@ -1215,7 +1220,8 @@ const workspaceTerminalBindings = computed<CanvasTerminalTabBinding[]>(() => {
 })
 
 function persistWorkspaceTerminalBindings(summary = terminalTabBindingsSummary.value) {
-  if (!workspacePreferencesReady.value || summary.length === 0) return
+  if (!workspacePreferencesReady.value) return
+  if (summary.length === 0 && !terminalBindingsReceived) return
   const enriched: CanvasTerminalTabBinding[] = summary.map(item => {
     const pane = sessionPanes.value[item.tabId]
     return {
@@ -1231,7 +1237,9 @@ function persistWorkspaceTerminalBindings(summary = terminalTabBindingsSummary.v
   }).catch(() => undefined)
 }
 
+let terminalBindingsReceived = false
 function saveWorkspaceTerminalBindings(summary: CanvasTerminalTabBinding[]) {
+  terminalBindingsReceived = true
   terminalTabBindingsSummary.value = summary
   const savedMap = new Map(workspaceTerminalBindings.value.map(tab => [tab.tabId, tab]))
   const aliveIds = new Set<string>()
@@ -1551,6 +1559,10 @@ async function openPluginPanel(pluginId: string, panelId: string) {
   const manifest = pluginManifests.value.find(plugin => plugin.id === pluginId)
   const panel = manifest?.panels.find(item => item.id === panelId)
   if (!manifest || !panel) return
+  if (manifest.backend_available === false) {
+    ElMessage.warning(t('plugin.backendUnavailable'))
+    return
+  }
 
   const existing = workPanels.value.find(item => item.kind === 'plugin' && item.pluginId === pluginId && item.panelId === panelId)
   if (existing && panel.singleton !== false) {
@@ -1560,6 +1572,10 @@ async function openPluginPanel(pluginId: string, panelId: string) {
 
   try {
     const runtime = await activatePlugin(pluginId)
+    if (runtime.backend_available === false) {
+      ElMessage.warning(t('plugin.backendUnavailable'))
+      return
+    }
     const id = `plugin:${pluginId}:${panelId}:${Date.now()}`
     workPanels.value.push({
       id,
@@ -2348,7 +2364,7 @@ async function closePreviewTabsByIds(tabIds: string[]) {
   }
   previewTabs.value = next
   if (!activePreviewTabId.value || !targetSet.has(activePreviewTabId.value)) return
-  const replacement = next[previousActiveIndex] ?? next[previousActiveIndex - 1] ?? null
+  const replacement = next[Math.max(0, Math.min(previousActiveIndex, next.length - 1))] ?? null
   if (replacement) {
     selectPreviewTab(replacement.id)
     return
@@ -2451,8 +2467,9 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
   const comparablePath = normalizeComparablePath(path)
   const existingTab = previewTabs.value.find(tab => normalizeComparablePath(tab.path) === comparablePath)
   const cached = existingTab && (existingTab.file || existingTab.imageUrl || (!options.editText && existingTab.aseStructure))
-  if (existingTab && (existingTab.dirty || (cached && !options.refreshExisting && !options.auto))) {
-    if (options.editText && existingTab.file) {
+  if (existingTab && (existingTab.dirty || (cached && !options.refreshExisting && !options.auto &&
+    (!options.editText || isTextFileResponse(existingTab.file))))) {
+    if (options.editText && isTextFileResponse(existingTab.file)) {
       existingTab.mode = 'text'
       existingTab.editingEnabled = true
     }
@@ -2491,6 +2508,13 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
     }
 
     if (item && !options.editText && scientificKind(item) === 'volume') {
+      if (options.auto) {
+        // Do not replace the current preview or mount a size prompt until
+        // a non-forced read confirms the volume can actually be shown.
+        const volume = await readVolumePreview(path, false, { signal: nextStructurePreviewSignal() })
+        if (!isCurrentRequest()) return
+        prefetchedVolume.value = { path, data: volume }
+      }
       revokePreviewImageUrl()
       previewCandidate.value = item
       preview.value = null
@@ -2569,6 +2593,10 @@ async function previewFile(itemOrPath: FileItem | string, options: { auto?: bool
   }
 }
 
+watch(activePreviewTabId, () => {
+  if (prefetchedVolume.value?.path !== activePreviewTab.value?.path) prefetchedVolume.value = null
+})
+
 function currentPreviewPath() {
   const candidatePath = previewCandidate.value?.path
   if (candidatePath) return candidatePath
@@ -2634,11 +2662,12 @@ async function refreshPreview(discardDraft = false) {
   await refreshTextPreview()
 }
 
-async function readTextPreview(path: string) {
+async function readTextPreview(path: string, switchToText = false) {
   const { isCurrent, finish } = beginPreviewRequest(path)
   try {
     const file = await readTextPreviewWithLargeConfirmation(path, { isCurrent })
-    if (file && isCurrent()) {
+    if (isTextFileResponse(file) && isCurrent()) {
+      if (switchToText) previewMode.value = 'text'
       preview.value = file
       upsertActivePreviewTab(path, null, { reloaded: true })
       openBuiltinPanel('preview')
@@ -2764,7 +2793,16 @@ async function readStructurePreviewWithLargeConfirmation(
 }
 
 function setPreviewMode(mode: PreviewMode) {
-  if (previewMode.value === mode) return
+  if (previewMode.value === mode) {
+    // Selecting the current mode also cancels an outstanding mode switch.
+    if (pendingPreviewPath) cancelPreviewRequest()
+    return
+  }
+  if (mode === 'text' && !isTextFileResponse(preview.value)) {
+    const path = currentPreviewPath()
+    if (path) void readTextPreview(path, true)
+    return
+  }
   cancelPreviewRequest()
   previewMode.value = mode
   if (activePreviewTab.value) activePreviewTab.value.mode = mode
@@ -2783,27 +2821,38 @@ async function ensurePreviewModeLoaded(mode: PreviewMode) {
   }
 }
 
+const savingPreviewPaths = reactive(new Set<string>())
+
 async function savePreview(content: string) {
-  if (!preview.value) return
   const savingTab = activePreviewTab.value
-  const path = preview.value.path
+  const file = preview.value
+  if (previewMode.value !== 'text' || !isTextFileResponse(file) || !savingTab) return
+  const path = file.path
+  const pathKey = normalizeComparablePath(path)
+  if (savingPreviewPaths.has(pathKey)) return
+  savingPreviewPaths.add(pathKey)
+  const savedContent = normalizeTextLineEndings(content)
+  const initialDrafts = new Map(previewTabs.value
+    .filter(tab => normalizeComparablePath(tab.path) === pathKey)
+    .map(tab => [tab, { draft: tab.draft, dirty: tab.dirty }] as const))
   try {
-    await writeFile(path, normalizeTextLineEndings(content))
+    await writeFile(path, savedContent, { encoding: file.encoding })
     ElMessage.success(t('message.saved'))
-    const file = await readTextPreviewWithLargeConfirmation(path)
-    if (file) {
-      const matchingTabs = previewTabs.value.filter(item => item.path === (savingTab?.path ?? path))
-      for (const tab of matchingTabs) {
-        if (tab.dirty && (tab !== savingTab || tab.draft !== content)) continue
-        tab.file = file
-        if (tab === activePreviewTab.value) preview.value = file
-        tab.draft = file.content
-        tab.dirty = false
-        void resetPreviewVersion(tab)
-      }
+    const savedFile = { ...file, content: savedContent }
+    for (const tab of previewTabs.value) {
+      if (normalizeComparablePath(tab.path) !== pathKey || !isTextFileResponse(tab.file)) continue
+      const initial = initialDrafts.get(tab)
+      const submitted = tab === savingTab ? content : initial ? initial.draft : tab.draft
+      const preserveExisting = tab !== savingTab && Boolean(initial?.dirty || tab.dirty)
+      tab.file = savedFile
+      Object.assign(tab, reconcileSavedDraft(tab.draft, submitted, savedContent, preserveExisting))
+      if (tab === activePreviewTab.value) preview.value = savedFile
+      void resetPreviewVersion(tab)
     }
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : t('message.saveFailed'))
+  } finally {
+    savingPreviewPaths.delete(pathKey)
   }
 }
 
@@ -2990,11 +3039,12 @@ async function loadArchiveTools() {
 async function compressSelection(format: ArchiveFormat) {
   closeContextMenu()
   const paths = selectedItems.value.map(item => item.path)
-  const target = currentPath.value
+  const pane = activePane.value
+  const target = pane.path
   if (paths.length === 0 || !target) return
   try {
     const response = await compressPaths(paths, target, format)
-    await loadDirectory(target, { refresh: true })
+    await refreshChangedPane(pane, target)
     ElMessage.success(t('message.compressed', { name: response.path?.split(/[\\/]/).pop() ?? format }))
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, 'message.archiveFailed'))
@@ -3004,11 +3054,12 @@ async function compressSelection(format: ArchiveFormat) {
 async function extractSelection() {
   closeContextMenu()
   const item = selectedItems.value[0]
-  const target = currentPath.value
+  const pane = activePane.value
+  const target = pane.path
   if (!item || !target) return
   try {
     await extractArchive(item.path, target)
-    await loadDirectory(target, { refresh: true })
+    await refreshChangedPane(pane, target)
     ElMessage.success(t('message.extracted'))
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, 'message.archiveFailed'))
@@ -3052,8 +3103,17 @@ function pasteFromMenu() {
   void pasteClipboard()
 }
 
+async function refreshChangedPane(pane: FilePaneContext, path: string) {
+  if (activePane.value.id === pane.id && normalizeComparablePath(pane.path) === normalizeComparablePath(path) && !loadingFiles.value) {
+    await loadDirectory(path, { refresh: true, syncTerminal: false, preserveSelection: true, targetPane: pane })
+  } else {
+    markPathStale(path)
+  }
+}
+
 async function pasteClipboard() {
-  const targetPath = currentPath.value
+  const pane = activePane.value
+  const targetPath = pane.path
   const clip = fileClipboardItems.value
   if (!targetPath || clip.length === 0) return
   try {
@@ -3067,7 +3127,7 @@ async function pasteClipboard() {
       return
     }
     await copyPaths(prepared.entries.map(entry => entry.path), targetPath, prepared.entries)
-    await loadDirectory(targetPath, { refresh: true })
+    await refreshChangedPane(pane, targetPath)
     ElMessage.success(t('message.copied'))
   } catch (error) {
     ElMessage.error(copyApiErrorMessage(error))
@@ -3124,7 +3184,7 @@ async function promptCreateFile() {
     return
   }
   try {
-    await writeFile(joinDisplayPath(currentPath.value, name), '')
+    await writeFile(joinDisplayPath(currentPath.value, name), '', { createNew: true })
     await loadDirectory(currentPath.value, { refresh: true })
     ElMessage.success(t('message.fileCreated'))
   } catch (error) {
@@ -3184,9 +3244,7 @@ function handleWorkspaceDrop(event: DragEvent) {
   event.preventDefault()
   dragUploadDepth.value = 0
   externalDropTargetPath.value = null
-  void collectDropUploadEntries(event).then(entries => {
-    if (entries.length > 0) void handleUploadEntries(entries)
-  })
+  void handleDropUpload(event, currentPath.value)
 }
 
 // External files dropped on a directory row land in that folder, mirroring the
@@ -3194,8 +3252,18 @@ function handleWorkspaceDrop(event: DragEvent) {
 async function handleExternalUploadDrop(target: FileItem, event: DragEvent) {
   dragUploadDepth.value = 0
   externalDropTargetPath.value = null
-  const entries = await collectDropUploadEntries(event)
-  if (entries.length > 0) await handleUploadEntries(entries, target.path)
+  await handleDropUpload(event, target.path)
+}
+
+async function handleDropUpload(event: DragEvent, targetPath: string) {
+  let entries: UploadEntry[]
+  try {
+    entries = await collectDropUploadEntries(event)
+  } catch (error) {
+    ElMessage.error(t('message.uploadReadFailed', { path: error instanceof Error ? error.message : '' }))
+    return
+  }
+  if (entries.length > 0) await handleUploadEntries(entries, targetPath)
 }
 
 function handlePreviewDragOver(event: DragEvent) {
@@ -3205,6 +3273,7 @@ function handlePreviewDragOver(event: DragEvent) {
 }
 
 function handlePreviewDrop(event: DragEvent) {
+  if (hasChemSSHFileDrag(event)) event.preventDefault()
   const payload = readChemSSHFileDrag(event.dataTransfer)
   const path = payload?.paths[0]
   if (!path) return
@@ -3386,6 +3455,7 @@ let previousActiveQueueJobs: Map<string, string> | null = null
 
 watch(queueJobsSnapshot, jobs => {
   const currentActive = new Map<string, string>()
+  const presentJobs = new Set(jobs.map(job => job.job_id))
   for (const job of jobs) {
     const state = job.state.toUpperCase()
     if (state.includes('RUN') || state === 'R' || state.includes('PEND') || state === 'PD' || state === 'Q') {
@@ -3395,7 +3465,7 @@ watch(queueJobsSnapshot, jobs => {
   if (previousActiveQueueJobs !== null) {
     const finished: string[] = []
     for (const [jobId, jobName] of previousActiveQueueJobs.entries()) {
-      if (!currentActive.has(jobId)) {
+      if (!presentJobs.has(jobId)) {
         finished.push(jobName && jobName !== jobId ? `${jobId} (${jobName})` : jobId)
       }
     }

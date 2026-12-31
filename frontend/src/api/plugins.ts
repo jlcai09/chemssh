@@ -22,6 +22,7 @@ export interface PluginManifest {
   file_manager?: Record<string, unknown>
   dependencies?: Record<string, unknown>
   active?: boolean
+  backend_available?: boolean
 }
 
 export interface PluginListResponse {
@@ -31,6 +32,7 @@ export interface PluginListResponse {
 export interface PluginActivationResponse {
   id: string
   active: boolean
+  backend_available?: boolean
   asset_url: string
   api_base: string
   panels: PluginPanel[]

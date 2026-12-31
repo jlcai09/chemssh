@@ -1,11 +1,6 @@
-import { ref, watch, type Ref } from 'vue'
-import type { Terminal } from '@xterm/xterm'
-
-interface SearchMatch {
-  row: number
-  col: number
-  length: number
-}
+import { markRaw, ref, watch, type Ref } from 'vue'
+import type { IDecoration, IMarker, Terminal } from '@xterm/xterm'
+import { findTerminalMatches, type SearchMatch } from '../utils/terminalSearchMatches'
 
 export interface SearchableTab {
   localId: string
@@ -16,6 +11,8 @@ export interface SearchableTab {
   searchHighlightTimer: number
 }
 
+const MAX_VISIBLE_DECORATIONS = 1000
+
 export function useTerminalSearch(activeTab: Ref<SearchableTab | null>, tabs: Ref<SearchableTab[]>) {
   const searchOpen = ref(false)
   const searchTerm = ref('')
@@ -24,295 +21,164 @@ export function useTerminalSearch(activeTab: Ref<SearchableTab | null>, tabs: Re
   const searchResultIndex = ref(-1)
   const searchResultCount = ref(0)
   const searchResultIndexInput = ref(1)
+  const highlights = new Map<string, { marks: IMarker[]; decorations: IDecoration[] }>()
 
-  function performSearch() {
+  function clearSearchHighlights(tab: SearchableTab) {
+    const group = highlights.get(tab.localId)
+    if (!group) return
+    highlights.delete(tab.localId)
+    for (const decoration of group.decorations) decoration.dispose()
+    for (const marker of group.marks) marker.dispose()
+  }
+
+  function highlightVisible(tab: SearchableTab) {
+    clearSearchHighlights(tab)
+    const term = tab.terminal
+    if (!term || tab !== activeTab.value || !searchOpen.value) return
+    const buffer = term.buffer.active
+    if (buffer.type !== 'normal') return
+    const viewport = buffer.viewportY
+    const end = viewport + term.rows
+    const cursor = buffer.baseY + buffer.cursorY
+    const group = { marks: [] as IMarker[], decorations: [] as IDecoration[] }
+    highlights.set(tab.localId, group)
+
+    function add(match: SearchMatch, marker: IMarker, active: boolean) {
+      const width = Math.min(term!.cols - match.col, match.length)
+      if (match.col < 0 || width < 1) return
+      const decoration = term!.registerDecoration({
+        marker,
+        x: match.col,
+        width,
+        layer: active ? 'top' : 'bottom',
+        foregroundColor: '#151b22',
+        backgroundColor: active ? '#f99d42' : '#dfce68'
+      })
+      if (decoration) group.decorations.push(decoration)
+    }
+
+    // Use xterm's renderer-independent decorations, not DOM row elements.
+    // One marker per visible result line; cap the painted non-current matches.
+    const rowMarkers = new Map<number, IMarker>()
+    function markerFor(row: number): IMarker | undefined {
+      const previous = rowMarkers.get(row)
+      if (previous) return previous
+      const created = term!.registerMarker(row - cursor)
+      if (!created) return
+      rowMarkers.set(row, created)
+      group.marks.push(created)
+      return created
+    }
+    for (let index = 0; index < tab.searchMatches.length; index++) {
+      if (group.decorations.length >= MAX_VISIBLE_DECORATIONS) break
+      const match = tab.searchMatches[index]
+      if (match.row >= end) break
+      if (index === tab.searchCurrentIndex || match.row < viewport) continue
+      const marker = markerFor(match.row)
+      if (marker) add(match, marker, false)
+    }
+    const current = tab.searchMatches[tab.searchCurrentIndex]
+    if (current && current.row >= viewport && current.row < end) {
+      const marker = markerFor(current.row)
+      if (marker) add(current, marker, true)
+    }
+  }
+
+  function performSearch(preserveCurrent = false) {
     const tab = activeTab.value
-    const term = searchTerm.value
-
-    if (!tab?.terminal || !term) {
+    if (!tab?.terminal || !searchTerm.value) {
       clearAllSearchHighlights()
-      searchResultIndex.value = -1
-      searchResultCount.value = 0
       return
     }
-
-    clearSearchHighlights(tab)
-    tab.searchMatches = []
-    tab.searchCurrentIndex = -1
-
-    const buffer = tab.terminal.buffer.active
-
-    if (searchRegex.value) {
-      try {
-        const pattern = new RegExp(term, searchCaseSensitive.value ? 'g' : 'gi')
-
-        for (let row = 0; row < buffer.length; row++) {
-          const line = buffer.getLine(row)
-          if (!line) continue
-
-          const lineText = line.translateToString(true)
-          let match: RegExpExecArray | null
-          let maxIterations = 10000 // 防止极度病态正则导致的死循环
-
-          pattern.lastIndex = 0
-
-          while ((match = pattern.exec(lineText)) !== null) {
-            if (--maxIterations <= 0) break
-
-            if (match[0].length > 0) {
-              tab.searchMatches.push({
-                row,
-                col: match.index,
-                length: match[0].length
-              })
-            }
-
-            if (match[0].length === 0) {
-              pattern.lastIndex++
-            }
-
-            if (tab.searchMatches.filter(m => m.row === row).length > 1000) {
-              break
-            }
-          }
-        }
-      } catch {
-        clearAllSearchHighlights()
-        updateSearchStatus()
-        return
-      }
-    } else {
-      for (let row = 0; row < buffer.length; row++) {
-        const line = buffer.getLine(row)
-        if (!line) continue
-
-        const lineText = line.translateToString(true)
-        const searchText = searchCaseSensitive.value ? lineText : lineText.toLowerCase()
-        const searchFor = searchCaseSensitive.value ? term : term.toLowerCase()
-        let col = searchText.indexOf(searchFor)
-
-        while (col !== -1) {
-          tab.searchMatches.push({ row, col, length: term.length })
-          col = searchText.indexOf(searchFor, col + 1)
-        }
-      }
-    }
-
-    if (tab.searchMatches.length > 0) {
-      tab.searchCurrentIndex = 0
-      highlightAllMatchesInitial(tab, false)
-    }
-
+    const previous = preserveCurrent ? tab.searchMatches[tab.searchCurrentIndex] : undefined
+    const matches = findTerminalMatches(tab.terminal.buffer.active, searchTerm.value, {
+      regex: searchRegex.value,
+      caseSensitive: searchCaseSensitive.value
+    })
+    tab.searchMatches = markRaw(matches)
+    const index = previous ? matches.findIndex(match => match.row === previous.row && match.col === previous.col) : -1
+    tab.searchCurrentIndex = matches.length > 0 ? Math.max(0, index) : -1
+    highlightVisible(tab)
     updateSearchStatus()
   }
 
-  function highlightAllMatchesInitial(tab: SearchableTab, shouldScroll = false) {
-    if (!tab.terminal) return
-
-    const buffer = tab.terminal.buffer.active
-    const viewportY = buffer.viewportY
-    const rows = tab.terminal.rows
-
-    const rowsContainer = tab.terminal.element?.querySelector('.xterm-rows')
-    if (!rowsContainer) return
-
-    const rowElements = rowsContainer.children
-
-    tab.searchMatches.forEach((match, index) => {
-      if (match.row < viewportY || match.row >= viewportY + rows) return
-
-      const relativeRow = match.row - viewportY
-      if (relativeRow >= rowElements.length) return
-
-      const rowElement = rowElements[relativeRow] as HTMLElement
-      const isCurrent = index === tab.searchCurrentIndex
-
-      const highlight = document.createElement('span')
-      highlight.className = isCurrent ? 'chemssh-search-current' : 'chemssh-search-highlight'
-      highlight.setAttribute('data-match-index', String(index))
-      highlight.style.position = 'absolute'
-      highlight.style.left = `${match.col}ch`
-      highlight.style.width = `${match.length}ch`
-      highlight.style.height = '100%'
-      highlight.style.top = '0'
-      highlight.style.borderRadius = '2px'
-      highlight.style.pointerEvents = 'none'
-      highlight.style.zIndex = isCurrent ? '1' : '0'
-
-      if (isCurrent) {
-        highlight.style.backgroundColor = 'rgba(255, 140, 0, 0.6)'
-        highlight.style.border = '1px solid rgba(255, 140, 0, 0.9)'
-      } else {
-        highlight.style.backgroundColor = 'rgba(245, 230, 107, 0.35)'
-      }
-
-      if (rowElement.style.position !== 'relative' && rowElement.style.position !== 'absolute') {
-        rowElement.style.position = 'relative'
-      }
-
-      rowElement.appendChild(highlight)
-    })
-
-    if (shouldScroll && tab.searchCurrentIndex >= 0 && tab.searchCurrentIndex < tab.searchMatches.length) {
-      const match = tab.searchMatches[tab.searchCurrentIndex]
-      if (
-        match.row < tab.terminal.buffer.active.viewportY ||
-        match.row >= tab.terminal.buffer.active.viewportY + tab.terminal.rows
-      ) {
-        tab.terminal.scrollToLine(match.row)
-      }
-    }
-  }
-
-  function highlightAllMatches(tab: SearchableTab, shouldScroll = false) {
+  function clearTabSearch(tab: SearchableTab) {
     clearSearchHighlights(tab)
-    highlightAllMatchesInitial(tab, shouldScroll)
-  }
-
-  function updateCurrentMatchHighlight(tab: SearchableTab, oldIndex: number, shouldScroll = true) {
-    if (!tab.terminal) return
-
-    const buffer = tab.terminal.buffer.active
-    const viewportY = buffer.viewportY
-    const rows = tab.terminal.rows
-
-    const rowsContainer = tab.terminal.element?.querySelector('.xterm-rows')
-    if (!rowsContainer) return
-
-    if (oldIndex >= 0 && oldIndex < tab.searchMatches.length) {
-      const oldMatch = tab.searchMatches[oldIndex]
-      if (oldMatch.row >= viewportY && oldMatch.row < viewportY + rows) {
-        const oldHighlight = rowsContainer.querySelector(`[data-match-index="${oldIndex}"]`) as HTMLElement
-        if (oldHighlight) {
-          oldHighlight.className = 'chemssh-search-highlight'
-          oldHighlight.style.backgroundColor = 'rgba(245, 230, 107, 0.35)'
-          oldHighlight.style.border = 'none'
-          oldHighlight.style.zIndex = '0'
-        }
-      }
-    }
-
-    const newIndex = tab.searchCurrentIndex
-    if (newIndex >= 0 && newIndex < tab.searchMatches.length) {
-      const newMatch = tab.searchMatches[newIndex]
-
-      if (shouldScroll && (newMatch.row < viewportY || newMatch.row >= viewportY + rows)) {
-        tab.terminal.scrollToLine(newMatch.row)
-        window.setTimeout(() => {
-          clearSearchHighlights(tab)
-          highlightAllMatchesInitial(tab, false)
-        }, 10)
-        return
-      }
-
-      const newHighlight = rowsContainer.querySelector(`[data-match-index="${newIndex}"]`) as HTMLElement
-      if (newHighlight) {
-        newHighlight.className = 'chemssh-search-current'
-        newHighlight.style.backgroundColor = 'rgba(255, 140, 0, 0.6)'
-        newHighlight.style.border = '1px solid rgba(255, 140, 0, 0.9)'
-        newHighlight.style.zIndex = '1'
-      }
-    }
-  }
-
-  function clearSearchHighlights(tab: SearchableTab) {
-    const decorations = tab.terminal?.element?.querySelectorAll(
-      '.chemssh-search-highlight, .chemssh-search-current'
-    )
-    decorations?.forEach(el => el.remove())
+    if (tab.searchHighlightFrame) window.cancelAnimationFrame(tab.searchHighlightFrame)
+    if (tab.searchHighlightTimer) window.clearTimeout(tab.searchHighlightTimer)
+    tab.searchMatches = []
+    tab.searchCurrentIndex = -1
+    tab.searchHighlightFrame = 0
+    tab.searchHighlightTimer = 0
   }
 
   function clearAllSearchHighlights() {
-    for (const tab of tabs.value) {
-      clearSearchHighlights(tab)
-      if (tab.searchHighlightFrame) window.cancelAnimationFrame(tab.searchHighlightFrame)
-      if (tab.searchHighlightTimer) window.clearTimeout(tab.searchHighlightTimer)
-      tab.searchMatches = []
-      tab.searchCurrentIndex = -1
-      tab.searchHighlightFrame = 0
-      tab.searchHighlightTimer = 0
-    }
+    for (const tab of tabs.value) clearTabSearch(tab)
     searchResultIndex.value = -1
     searchResultCount.value = 0
+    searchResultIndexInput.value = 1
   }
 
   function updateSearchStatus() {
     const tab = activeTab.value
-    if (!tab) {
-      searchResultIndex.value = -1
-      searchResultCount.value = 0
-      searchResultIndexInput.value = 1
-      return
-    }
+    searchResultCount.value = tab?.searchMatches.length ?? 0
+    searchResultIndex.value = tab?.searchCurrentIndex ?? -1
+    searchResultIndexInput.value = searchResultIndex.value >= 0 ? searchResultIndex.value + 1 : 1
+  }
 
-    searchResultCount.value = tab.searchMatches.length
-    searchResultIndex.value = tab.searchCurrentIndex
-    searchResultIndexInput.value = tab.searchCurrentIndex >= 0 ? tab.searchCurrentIndex + 1 : 1
+  function selectMatch(tab: SearchableTab, index: number) {
+    tab.searchCurrentIndex = index
+    const term = tab.terminal
+    const current = tab.searchMatches[index]
+    if (term && current) {
+      const viewport = term.buffer.active.viewportY
+      if (current.row < viewport || current.row >= viewport + term.rows) term.scrollToLine(current.row)
+    }
+    highlightVisible(tab)
+    updateSearchStatus()
   }
 
   function findNextInTerminal() {
     const tab = activeTab.value
-    if (!tab || tab.searchMatches.length === 0) return
-
-    const oldIndex = tab.searchCurrentIndex
-    tab.searchCurrentIndex = (tab.searchCurrentIndex + 1) % tab.searchMatches.length
-    updateCurrentMatchHighlight(tab, oldIndex)
-    updateSearchStatus()
+    if (tab?.searchMatches.length) selectMatch(tab, (tab.searchCurrentIndex + 1) % tab.searchMatches.length)
   }
 
   function findPreviousInTerminal() {
     const tab = activeTab.value
-    if (!tab || tab.searchMatches.length === 0) return
-
-    const oldIndex = tab.searchCurrentIndex
-    tab.searchCurrentIndex =
-      tab.searchCurrentIndex <= 0 ? tab.searchMatches.length - 1 : tab.searchCurrentIndex - 1
-    updateCurrentMatchHighlight(tab, oldIndex)
-    updateSearchStatus()
+    if (tab?.searchMatches.length) {
+      selectMatch(tab, tab.searchCurrentIndex <= 0 ? tab.searchMatches.length - 1 : tab.searchCurrentIndex - 1)
+    }
   }
 
   function handleSearchIndexChange(value: number | undefined) {
-    if (typeof value !== 'number') return
     const tab = activeTab.value
-    if (!tab || tab.searchMatches.length === 0) return
-
-    const newIndex = Math.max(0, Math.min(tab.searchMatches.length - 1, value - 1))
-    const oldIndex = tab.searchCurrentIndex
-    tab.searchCurrentIndex = newIndex
-    updateCurrentMatchHighlight(tab, oldIndex)
-    updateSearchStatus()
+    if (typeof value === 'number' && tab?.searchMatches.length) {
+      selectMatch(tab, Math.max(0, Math.min(tab.searchMatches.length - 1, value - 1)))
+    }
   }
 
-  function scheduleSearchHighlightRefresh(tab: SearchableTab, delay = 0) {
-    if (!searchOpen.value || !searchTerm.value || tab.searchMatches.length === 0) return
-    if (delay > 0) {
-      if (tab.searchHighlightTimer) window.clearTimeout(tab.searchHighlightTimer)
-      tab.searchHighlightTimer = window.setTimeout(() => {
-        tab.searchHighlightTimer = 0
-        scheduleSearchHighlightRefresh(tab)
-      }, delay)
-      return
-    }
-    if (tab.searchHighlightFrame) return
+  function scheduleSearchHighlightRefresh(tab: SearchableTab) {
+    if (tab !== activeTab.value || !searchOpen.value || !searchTerm.value || tab.searchHighlightFrame) return
     tab.searchHighlightFrame = window.requestAnimationFrame(() => {
       tab.searchHighlightFrame = 0
-      if (!searchOpen.value || !searchTerm.value || !tab.terminal || tab.searchMatches.length === 0) return
-      highlightAllMatches(tab, false)
+      highlightVisible(tab)
     })
   }
 
-  function scheduleSearchHighlightRefreshAfterInteraction(tab: SearchableTab) {
-    scheduleSearchHighlightRefresh(tab)
-    scheduleSearchHighlightRefresh(tab, 40)
+  function scheduleSearchRescan(tab: SearchableTab) {
+    if (tab !== activeTab.value || !searchOpen.value || !searchTerm.value || tab.searchHighlightTimer) return
+    // Throttle while output is continuous, rather than waiting indefinitely
+    // for a quiet buffer. onWriteParsed fires after xterm applies the write.
+    tab.searchHighlightTimer = window.setTimeout(() => {
+      tab.searchHighlightTimer = 0
+      if (tab === activeTab.value && searchOpen.value) performSearch(true)
+    }, 120)
   }
 
   function syncSearchWithActiveTab() {
-    if (!searchOpen.value || !searchTerm.value) {
-      searchResultIndex.value = -1
-      searchResultCount.value = 0
-      return
-    }
-    performSearch()
+    for (const tab of tabs.value) if (tab !== activeTab.value) clearTabSearch(tab)
+    if (searchOpen.value && searchTerm.value) performSearch()
+    else updateSearchStatus()
   }
 
   function closeSearchPanel() {
@@ -321,8 +187,7 @@ export function useTerminalSearch(activeTab: Ref<SearchableTab | null>, tabs: Re
   }
 
   watch([searchTerm, searchCaseSensitive, searchRegex], () => {
-    if (!searchOpen.value) return
-    performSearch()
+    if (searchOpen.value) performSearch()
   })
 
   return {
@@ -338,10 +203,12 @@ export function useTerminalSearch(activeTab: Ref<SearchableTab | null>, tabs: Re
     findPreviousInTerminal,
     handleSearchIndexChange,
     scheduleSearchHighlightRefresh,
-    scheduleSearchHighlightRefreshAfterInteraction,
+    scheduleSearchHighlightRefreshAfterInteraction: scheduleSearchHighlightRefresh,
+    scheduleSearchRescan,
     syncSearchWithActiveTab,
     closeSearchPanel,
     clearAllSearchHighlights,
+    clearTabSearch,
     updateSearchStatus
   }
 }

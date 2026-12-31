@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
@@ -27,6 +27,7 @@ pub struct ClientCacheService {
     root: PathBuf,
     cleanup_offline_days: i64,
     max_bytes: usize,
+    state_lock: Arc<Mutex<()>>,
 }
 
 impl ClientCacheService {
@@ -36,6 +37,7 @@ impl ClientCacheService {
             root: get_client_cache_root(settings),
             cleanup_offline_days: settings.client_cache.cleanup_offline_days as i64,
             max_bytes: settings.client_cache.max_file_size_kb.saturating_mul(1024),
+            state_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -45,10 +47,15 @@ impl ClientCacheService {
 
     pub fn read_cache(&self, client_id: &str, scope: &str) -> AppResult<Value> {
         self.ensure_enabled()?;
+        let _lock = self.lock_state();
+        self.read_cache_locked(client_id, scope, false)
+    }
+
+    fn read_cache_locked(&self, client_id: &str, scope: &str, saved: bool) -> AppResult<Value> {
         let safe_scope = validate_scope(scope)?;
         let client_dir = self.client_dir(client_id)?;
         let cache_dir = self.scope_dir(&client_dir, safe_scope)?;
-        let _ = self.touch_meta(client_id, &client_dir, false)?;
+        let _ = self.touch_meta(client_id, &client_dir, saved)?;
         let preferences =
             self.read_json(&cache_dir.join("preferences.json"), json!({ "version": 1 }))?;
         let boards = self.read_json(
@@ -72,26 +79,27 @@ impl ClientCacheService {
         scope: &str,
     ) -> AppResult<Value> {
         self.ensure_enabled()?;
+        let _lock = self.lock_state();
         let safe_scope = validate_scope(scope)?;
         let client_dir = self.client_dir(client_id)?;
         let cache_dir = self.scope_dir(&client_dir, safe_scope)?;
         self.write_json(&cache_dir.join("preferences.json"), &preferences)?;
-        let _ = self.touch_meta(client_id, &client_dir, true)?;
-        self.read_cache(client_id, safe_scope)
+        self.read_cache_locked(client_id, safe_scope, true)
     }
 
     pub fn write_boards(&self, client_id: &str, boards: Value, scope: &str) -> AppResult<Value> {
         self.ensure_enabled()?;
+        let _lock = self.lock_state();
         let safe_scope = validate_scope(scope)?;
         let client_dir = self.client_dir(client_id)?;
         let cache_dir = self.scope_dir(&client_dir, safe_scope)?;
         self.write_json(&cache_dir.join("boards.json"), &boards)?;
-        let _ = self.touch_meta(client_id, &client_dir, true)?;
-        self.read_cache(client_id, safe_scope)
+        self.read_cache_locked(client_id, safe_scope, true)
     }
 
     pub fn heartbeat(&self, client_id: &str) -> AppResult<Value> {
         self.ensure_enabled()?;
+        let _lock = self.lock_state();
         let client_dir = self.client_dir(client_id)?;
         let meta = self.touch_meta(client_id, &client_dir, false)?;
         let last_seen = meta
@@ -107,6 +115,7 @@ impl ClientCacheService {
 
     pub fn clear_cache(&self, client_id: &str) -> AppResult<Value> {
         self.ensure_enabled()?;
+        let _lock = self.lock_state();
         let client_dir = self.client_dir_path(client_id)?;
         let mut removed = false;
         if client_dir.exists() {
@@ -121,6 +130,7 @@ impl ClientCacheService {
     }
 
     pub fn cleanup_stale_clients(&self) -> CleanupResult {
+        let _lock = self.lock_state();
         let mut result = CleanupResult::default();
         if !self.enabled || !self.root.exists() {
             return result;
@@ -131,7 +141,7 @@ impl ClientCacheService {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -141,7 +151,7 @@ impl ClientCacheService {
                 continue;
             }
             result.scanned += 1;
-            if !self.is_stale(&path, cutoff) {
+            if !self.is_stale(&path, name, cutoff) {
                 continue;
             }
             match fs::remove_dir_all(&path) {
@@ -150,6 +160,10 @@ impl ClientCacheService {
             }
         }
         result
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, ()> {
+        self.state_lock.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     fn ensure_enabled(&self) -> AppResult<()> {
@@ -252,22 +266,23 @@ impl ClientCacheService {
         Ok(())
     }
 
-    fn is_stale(&self, client_dir: &Path, cutoff: DateTime<Utc>) -> bool {
+    fn is_stale(&self, client_dir: &Path, client_id: &str, cutoff: DateTime<Utc>) -> bool {
+        let marker = client_dir.join("meta.json");
+        if !fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
         let meta = self
-            .read_json(&client_dir.join("meta.json"), json!({}))
+            .read_json(&marker, json!({}))
             .unwrap_or_else(|_| json!({}));
+        if meta.get("client_id").and_then(Value::as_str) != Some(client_id) {
+            return false;
+        }
         let ts = meta
             .get("last_seen_at")
             .and_then(|v| v.as_str())
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Utc));
-        match ts {
-            Some(dt) => dt < cutoff,
-            None => fs::metadata(client_dir)
-                .and_then(|m| m.modified())
-                .map(|m| DateTime::<Utc>::from(m) < cutoff)
-                .unwrap_or(false),
-        }
+        ts.is_some_and(|dt| dt < cutoff)
     }
 }
 
@@ -297,4 +312,35 @@ pub fn validate_scope(scope: &str) -> AppResult<&str> {
 
 fn iso_now() -> String {
     Utc::now().to_rfc3339()
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_requires_valid_matching_cache_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let service = ClientCacheService {
+            enabled: true,
+            root: root.path().to_path_buf(),
+            cleanup_offline_days: 7,
+            max_bytes: 8192,
+            state_lock: Arc::new(Mutex::new(())),
+        };
+        for name in ["unmarked", "mismatch", "invalid", "owned"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        for (name, client_id) in [("mismatch", "another"), ("owned", "owned")] {
+            fs::write(root.path().join(name).join("meta.json"), json!({
+                "client_id": client_id, "last_seen_at": "2000-01-01T00:00:00Z"
+            }).to_string()).unwrap();
+        }
+        fs::write(root.path().join("invalid/meta.json"), b"not JSON").unwrap();
+        assert_eq!(service.cleanup_stale_clients().removed, 1);
+        assert!(!root.path().join("owned").exists());
+        for name in ["unmarked", "mismatch", "invalid"] {
+            assert!(root.path().join(name).exists());
+        }
+    }
 }

@@ -145,7 +145,7 @@ client_cache:
 - 推送与 `Cargo.toml` 一致的版本标签（例如 `v0.4.0`），自动完成构建、校验并发布 GitHub Release。
 - 也可以通过 `workflow_dispatch` 手动触发 **Release (Multi-Platform)**（默认 `dry_run: true`），只打包并生成 `latest.json` artifact 供检查，不创建 Release。
 
-Linux 发行二进制在 `rust:alpine` 容器内编译为全静态 `musl` 可执行文件（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`），避开旧版 Linux 系统的 glibc 版本限制；macOS 目标为 `aarch64-apple-darwin` 和 `x86_64-apple-darwin`；Windows 服务端目标为 `x86_64-pc-windows-msvc`（基于 `portable-pty` 的 ConPTY）。每个 Release 上传各平台的 `.tar.gz`、`.zip` 和 `latest.json`（不单独上传 `.sha256` 文件）。发行包内已包含预构建的 `frontend/dist/`，用户无需 Node.js。
+Linux 发行二进制在 `rust:alpine` 容器内编译为全静态 `musl` 可执行文件（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`），避开旧版 Linux 系统的 glibc 版本限制；macOS 目标为 `aarch64-apple-darwin`（Apple Silicon）；Windows 服务端目标为 `x86_64-pc-windows-msvc`（基于 `portable-pty` 的 ConPTY）。每个 Release 上传各平台的 `.tar.gz`、`.zip` 和 `latest.json`（不单独上传 `.sha256` 文件）。发行包内已包含预构建的 `frontend/dist/`，用户无需 Node.js。
 
 详细发行流程见 [docs/RELEASE.md](docs/RELEASE.md)。
 

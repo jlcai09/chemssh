@@ -14,9 +14,8 @@ pub const TIFF_EXTENSIONS: &[&str] = &[".tif", ".tiff"];
 pub const VASP_STRUCTURE_TOKENS: &[&str] = &["POSCAR", "CONTCAR", "XDATCAR", "OUTCAR"];
 
 pub const STRUCTURE_EXTENSIONS: &[&str] = &[
-    ".xyz", ".extxyz", ".traj", ".cif", ".pdb", ".mol", ".sdf", ".xsd", ".xtd", ".vasp", ".arc",
-    ".gen", ".db", ".ftraj", ".xsf", ".cube", ".cub", ".data", ".lammps", ".dump", ".gjf", ".com",
-    ".pwi",
+    ".xyz", ".extxyz", ".traj", ".cif", ".pdb", ".xsd", ".xtd", ".vasp", ".arc",
+    ".db", ".ftraj", ".xsf", ".cube", ".cub", ".data", ".lammps", ".dump",
 ];
 
 pub const STRUCTURE_FILENAMES: &[&str] = &["CHGCAR", "LOCPOT", "ELFCAR", "AECCAR0", "AECCAR1", "AECCAR2"];
@@ -25,7 +24,7 @@ pub const TEXT_EXTENSIONS: &[&str] = &[
     ".txt", ".log", ".out", ".err", ".md", ".py", ".sh", ".bash", ".zsh", ".json", ".yaml",
     ".yml", ".toml", ".ini", ".cfg", ".conf", ".xml", ".html", ".css", ".js", ".ts", ".tsx",
     ".jsx", ".rs", ".c", ".cc", ".cpp", ".h", ".hpp", ".f", ".f90", ".f95", ".csv", ".tsv",
-    ".dat", ".in", ".inp", ".inc", ".sub", ".pbs", ".slurm", ".gjf", ".com", ".mol", ".mol2",
+    ".dat", ".in", ".inp", ".inc", ".sub", ".pbs", ".slurm", ".gjf", ".com", ".mol", ".mol2", ".sdf", ".gen", ".pwi",
 ];
 
 pub const TEXT_FILENAMES: &[&str] = &[
@@ -179,20 +178,15 @@ pub fn detect_structure_kind(name: &str) -> Option<&'static str> {
         ".traj" => Some("ase-traj"),
         ".cif" => Some("cif"),
         ".pdb" => Some("pdb"),
-        ".mol" => Some("mol"),
-        ".sdf" => Some("sdf"),
         ".xsd" => Some("xsd"),
         ".xtd" => Some("xtd"),
         ".vasp" => Some("vasp"),
         ".arc" => Some("dmol-arc"),
-        ".gen" => Some("gen"),
         ".db" => Some("ase-db"),
         ".ftraj" => Some("flashtraj"),
         ".xsf" => Some("xsf"),
         ".data" | ".lammps" => Some("lammps-data"),
         ".dump" => Some("lammps-dump"),
-        ".gjf" | ".com" => Some("gaussian-in"),
-        ".pwi" => Some("espresso-in"),
         _ => None,
     }
 }

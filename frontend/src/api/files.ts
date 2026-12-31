@@ -1,3 +1,4 @@
+import { withLauncherAuthScope } from './apiBase'
 import { clearCache } from './requestCache'
 import { reportBackendUnreachable } from './backendHealth'
 import { t } from '../i18n'
@@ -119,10 +120,10 @@ export function readImage(path: string, force = false) {
   return requestBlob(`/api/files/image?${query.toString()}`, { cache: 'no-store' })
 }
 
-export function writeFile(path: string, content: string) {
+export function writeFile(path: string, content: string, options: { createNew?: boolean; encoding?: string } = {}) {
   return clearRequestCacheAfter(request<FileOperationResponse>('/api/files/write', {
     method: 'POST',
-    body: JSON.stringify({ path, content })
+    body: JSON.stringify({ path, content, create_new: options.createNew || undefined, encoding: options.encoding })
   }))
 }
 
@@ -170,6 +171,8 @@ export function makeDirectory(path: string, name: string) {
 
 export interface UploadFileOptions {
   relativePath?: string
+  /** Only set for a user-confirmed replacement of this exact target. */
+  overwrite?: boolean
   onProgress?: (progress: UploadProgress) => void
 }
 
@@ -184,6 +187,7 @@ export function uploadFile(
   const form = new FormData()
   form.set('path', path)
   if (options.relativePath) form.set('relative_path', options.relativePath)
+  form.set('overwrite', options.overwrite === true ? 'true' : 'false')
   form.set('file', file)
 
   if (!options.onProgress) {
@@ -207,7 +211,7 @@ export function uploadFile(
   function uploadWithProgressOnce() {
     return new Promise<FileOperationResponse>((resolve, reject) => {
       const xhr = new XMLHttpRequest()
-      xhr.open('POST', `${API_BASE}/api/files/upload`)
+      xhr.open('POST', withLauncherAuthScope(`${API_BASE}/api/files/upload`))
       xhr.withCredentials = true
       const headers = authHeaders()
       headers.forEach((value, key) => xhr.setRequestHeader(key, value))

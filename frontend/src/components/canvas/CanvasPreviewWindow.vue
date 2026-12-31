@@ -42,6 +42,9 @@
       :ase-structure="asePreview"
       :mode="previewMode"
       :loading="loading"
+      :initial-draft="draft"
+      :saving="saving"
+      :panel-visible="panelVisible"
       :file-updated="tracked.externalChanged"
       :structure-candidate="structureCandidate"
       :image-candidate="imageCandidate"
@@ -59,7 +62,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowRight } from '@element-plus/icons-vue'
 import { readFile, readImage, writeFile, type FileItem, type FileReadResponse, type PreviewType } from '../../api/files'
 import { hasChemSSHFileDrag, readChemSSHFileDrag } from '../../api/fileDrag'
@@ -72,6 +75,7 @@ import {
 import {
   confirmLargePreview,
   isLargePreviewError,
+  isTextFileResponse,
   normalizeTextLineEndings,
   previewApiErrorMessage
 } from '../../api/previewUtils'
@@ -96,6 +100,7 @@ const props = defineProps<{
   format?: string | null
   previewProviders?: FilePreviewProvider[]
   initialEditingPath?: string
+  panelVisible?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -105,6 +110,9 @@ const emit = defineEmits<{
 const pathInput = ref(props.path ?? '')
 const activePath = ref('')
 const dirty = ref(false)
+const draft = ref<string | null>(null)
+const saving = ref(false)
+let navigationRequest = 0
 const showScience = ref(false)
 const scienceKind = computed(() => scientificPreviewKind(activePath.value, metadataPreviewType(activePath.value), structureFormat(activePath.value)))
 const preview = ref<FileReadResponse | null>(null)
@@ -181,11 +189,41 @@ function toggleScience() {
   showScience.value = true
 }
 
+async function confirmDiscard() {
+  if (saving.value) return false
+  if (!dirty.value) return true
+  const path = activePath.value
+  const text = draft.value
+  try {
+    await ElMessageBox.confirm(t('preview.unsavedCloseConfirm', { name: pathBaseName(path) }), t('preview.unsavedCloseTitle'), {
+      type: 'warning',
+      confirmButtonText: t('common.confirm'),
+      cancelButtonText: t('common.cancel')
+    })
+    return activePath.value === path && draft.value === text && !saving.value
+  } catch {
+    return false
+  }
+}
+defineExpose({ confirmDiscard })
+
 async function openPath(path: string, metadata?: PreviewMetadata, original = false) {
   const nextPath = path.trim()
+  const navigation = ++navigationRequest
   if (dirty.value && nextPath === activePath.value) return
+  if (!await confirmDiscard() || navigation !== navigationRequest) {
+    if (navigation === navigationRequest) {
+      pathInput.value = activePath.value
+      if (props.path !== activePath.value) emit('path-change', activePath.value, {
+        previewType: localPreviewType.value,
+        format: localFormat.value
+      })
+    }
+    return
+  }
   activePath.value = nextPath
   dirty.value = false
+  draft.value = null
   showScience.value = false
   if (!nextPath) {
     previewRequestSerial += 1
@@ -232,11 +270,13 @@ async function openPath(path: string, metadata?: PreviewMetadata, original = fal
     }
 
     if (!editText && imageCandidate.value) {
-      previewImageUrl.value = await readImageWithConfirmation(nextPath)
+      const url = await readImageWithConfirmation(nextPath)
       if (!isCurrentRequest()) {
-        clearImageUrl()
+        if (url) URL.revokeObjectURL(url)
         return
       }
+      if (!url) return
+      previewImageUrl.value = url
       preview.value = { path: nextPath, name: pathBaseName(nextPath), content: '', encoding: 'binary', preview_type: 'image', format: null, size: 0 }
       asePreview.value = null
       previewMode.value = 'image'
@@ -280,7 +320,8 @@ async function openPath(path: string, metadata?: PreviewMetadata, original = fal
   }
 }
 
-function handleDraftChange(_draft: string, changed: boolean) {
+function handleDraftChange(text: string, changed: boolean) {
+  draft.value = text
   dirty.value = changed
   if (!changed || !loading.value) return
   previewRequestSerial++
@@ -288,9 +329,9 @@ function handleDraftChange(_draft: string, changed: boolean) {
   loading.value = false
 }
 
-async function refreshPreview() {
-  const path = tracked.path || pathInput.value
-  if (!path) return
+async function refreshPreview(discardDraft = false) {
+  const path = tracked.path || activePath.value
+  if (!path || saving.value || (dirty.value && !discardDraft)) return
   const requestId = ++previewRequestSerial
   abortStructurePreviewRequest()
   loading.value = true
@@ -299,6 +340,7 @@ async function refreshPreview() {
       const file = await readTextWithConfirmation(path)
       if (!file || requestId !== previewRequestSerial) return
       preview.value = file
+      draft.value = null
       dirty.value = false
       asePreview.value = null
     } else if (previewMode.value === 'image') {
@@ -326,56 +368,62 @@ async function refreshPreview() {
 }
 
 async function setPreviewMode(mode: PreviewMode) {
-  previewMode.value = mode
-  if (!pathInput.value) return
+  const path = activePath.value
+  if (!path || saving.value || dirty.value) return
   const requestId = ++previewRequestSerial
   const isCurrentRequest = () => requestId === previewRequestSerial
-  if (mode !== 'structure') abortStructurePreviewRequest()
+  abortStructurePreviewRequest()
+  if (mode === previewMode.value) {
+    loading.value = false
+    return
+  }
   loading.value = true
   try {
-    const path = pathInput.value
     if (mode === 'structure') {
       const structure = await readStructureWithConfirmation(path, currentStructureSource.value, structureFormat(path), nextStructurePreviewSignal())
-      if (!isCurrentRequest()) return
-      if (structure) asePreview.value = structure
+      if (!isCurrentRequest() || !structure) return
+      asePreview.value = structure
     } else if (mode === 'image') {
-      clearImageUrl()
-      previewImageUrl.value = await readImageWithConfirmation(path)
+      const url = await readImageWithConfirmation(path)
       if (!isCurrentRequest()) {
-        clearImageUrl()
+        if (url) URL.revokeObjectURL(url)
         return
       }
-    } else if (!preview.value || preview.value.path !== path || preview.value.preview_type === 'image') {
+      if (!url) return
       clearImageUrl()
+      previewImageUrl.value = url
+    } else if (mode === 'text' && (preview.value?.path !== path || !isTextFileResponse(preview.value))) {
       const file = await readTextWithConfirmation(path)
-      if (!isCurrentRequest()) return
+      if (!isCurrentRequest() || !isTextFileResponse(file)) return
       preview.value = file
+      draft.value = null
     }
-    if (!isCurrentRequest()) return
+    previewMode.value = mode
   } catch (error) {
-    if (!isCurrentRequest() || isAbortError(error)) return
-    ElMessage.error(previewApiErrorMessage(error))
+    if (isCurrentRequest() && !isAbortError(error)) ElMessage.error(previewApiErrorMessage(error))
   } finally {
     if (isCurrentRequest()) loading.value = false
   }
 }
 
 async function savePreview(content: string) {
-  if (!preview.value) return
-  const path = preview.value.path
-  const requestId = ++previewRequestSerial
-  const isCurrentRequest = () => requestId === previewRequestSerial
+  const file = preview.value
+  if (saving.value || previewMode.value !== 'text' || !isTextFileResponse(file) || file.path !== activePath.value) return
+  saving.value = true
+  const savedContent = normalizeTextLineEndings(content)
   try {
-    await writeFile(path, normalizeTextLineEndings(content))
-    if (!isCurrentRequest()) return
+    await writeFile(file.path, savedContent, { encoding: file.encoding })
     ElMessage.success(t('message.saved'))
-    const file = await readTextWithConfirmation(path)
-    if (!isCurrentRequest()) return
-    preview.value = file
-    dirty.value = false
+    if (activePath.value !== file.path) return
+    // Keep edits typed after Save; only advance the saved baseline.
+    if (draft.value === content || draft.value === null) draft.value = savedContent
+    preview.value = { ...file, content: savedContent }
+    dirty.value = draft.value !== savedContent
+    void resetPreviewVersion(tracked)
   } catch (error) {
-    if (!isCurrentRequest()) return
     ElMessage.error(error instanceof Error ? error.message : t('message.saveFailed'))
+  } finally {
+    saving.value = false
   }
 }
 
@@ -445,6 +493,7 @@ function isStructureCandidate(path: string) {
 }
 
 onBeforeUnmount(() => {
+  navigationRequest++
   previewRequestSerial++
   abortStructurePreviewRequest()
   clearImageUrl()
@@ -514,6 +563,7 @@ function providerStructureSource(provider: FilePreviewProvider): StructureSource
 }
 
 function handlePreviewDrop(event: DragEvent) {
+  if (hasChemSSHFileDrag(event)) event.preventDefault()
   const payload = readChemSSHFileDrag(event.dataTransfer)
   const item = payload?.items[0]
   const path = item?.path ?? payload?.paths[0]

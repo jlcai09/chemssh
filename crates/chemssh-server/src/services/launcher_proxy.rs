@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::Value;
-use url::Url;
+use url::{Host, Url};
 
 pub const BRIDGE_VERSION: i64 = 1;
 pub const BRIDGE_DIR_NAME: &str = ".chemssh-launcher";
@@ -32,15 +32,13 @@ pub struct LauncherProxy {
 }
 
 pub fn bridge_path(port: u16, home: Option<PathBuf>) -> PathBuf {
-    let base = home
-        .or_else(crate::config::home_dir)
-        .unwrap_or_else(|| {
-            if cfg!(windows) {
-                PathBuf::from(".")
-            } else {
-                PathBuf::from("/")
-            }
-        });
+    let base = home.or_else(crate::config::home_dir).unwrap_or_else(|| {
+        if cfg!(windows) {
+            PathBuf::from(".")
+        } else {
+            PathBuf::from("/")
+        }
+    });
     base.join(BRIDGE_DIR_NAME)
         .join(format!("terminal-proxy-{port}.json"))
 }
@@ -72,80 +70,96 @@ pub fn load_launcher_proxy_from(
     let raw: Value = serde_json::from_str(text).ok()?;
     let obj = raw.as_object()?;
     if obj.get("version").and_then(|v| v.as_i64()) != Some(BRIDGE_VERSION) {
-        tracing::info!("Ignoring launcher proxy bridge {}: unsupported payload version", path.display());
-        return None;
-    }
-    let (proxy_url, host, proxy_port) =
-        parse_loopback_proxy(obj.get("proxy_url").and_then(|v| v.as_str())?)?;
-    if !is_reachable(&host, proxy_port, timeout) {
         tracing::info!(
-            "Launcher proxy bridge {} is stale: {} is unreachable",
-            path.display(),
-            proxy_url
+            "Ignoring launcher proxy bridge {}: unsupported payload version",
+            path.display()
         );
         return None;
     }
-    let no_proxy = obj
-        .get("no_proxy")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.contains('\0'))
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-
-    Some(LauncherProxy {
-        env: build_proxy_env(obj.get("env"), &proxy_url, &no_proxy),
-        proxy_url,
-    })
+    let Some((proxy_url, addr)) = obj
+        .get("proxy_url")
+        .and_then(Value::as_str)
+        .and_then(parse_loopback_proxy)
+    else {
+        tracing::info!("Ignoring launcher proxy bridge: invalid proxy URL");
+        return None;
+    };
+    let no_proxy = match obj.get("no_proxy") {
+        None => "",
+        Some(Value::String(value)) if !value.contains('\0') => value.trim(),
+        _ => {
+            tracing::info!("Ignoring launcher proxy bridge: invalid no_proxy");
+            return None;
+        }
+    };
+    let Some(env) = build_proxy_env(obj.get("env"), &proxy_url, no_proxy) else {
+        tracing::info!("Ignoring launcher proxy bridge: invalid environment");
+        return None;
+    };
+    if !reachable_loopback(addr, timeout) {
+        tracing::info!("Ignoring launcher proxy bridge: loopback endpoint is unreachable");
+        return None;
+    }
+    Some(LauncherProxy { env, proxy_url })
 }
 
-fn parse_loopback_proxy(value: &str) -> Option<(String, String, u16)> {
+enum LoopbackEndpoint {
+    Ip(SocketAddr),
+    Localhost(u16),
+}
+
+fn parse_loopback_proxy(value: &str) -> Option<(String, LoopbackEndpoint)> {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     let parsed = Url::parse(trimmed).ok()?;
-    if parsed.scheme() != "http" {
+    // URL normalization erases an explicit default :80, so parse the port
+    // from the input authority, then validate host syntax through the URL.
+    let raw_authority = trimmed.strip_prefix("http://")?;
+    let (_, port_str) = raw_authority.rsplit_once(':')?;
+    if !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let host = parsed.host_str()?.to_string();
-    let port = parsed.port_or_known_default()?;
-    if !parsed.username().is_empty()
+    let port: u16 = port_str.parse().ok()?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
         || parsed.password().is_some()
-        || (!parsed.path().is_empty() && parsed.path() != "/")
+        || raw_authority.contains('@')
+        || raw_authority.contains('/')
+        || raw_authority.contains('\\')
         || parsed.query().is_some()
         || parsed.fragment().is_some()
+        || port == 0
     {
         return None;
     }
-    // Reject explicit trailing slash too since launcher writes bare http://<loopback>:<port>.
-    if trimmed.ends_with('/') {
-        return None;
-    }
-    if port == 0 || !is_loopback(&host) {
-        return None;
-    }
-    Some((trimmed.to_string(), host, port))
-}
-
-fn is_loopback(host: &str) -> bool {
-    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return ip.is_loopback();
-    }
-    unbracketed.eq_ignore_ascii_case("localhost")
-}
-
-fn is_reachable(host: &str, port: u16, timeout: Duration) -> bool {
-    let Ok(addrs) = (host, port).to_socket_addrs() else {
-        return false;
+    let endpoint = match parsed.host()? {
+        Host::Ipv4(ip) if ip.is_loopback() => {
+            LoopbackEndpoint::Ip(SocketAddr::new(ip.into(), port))
+        }
+        Host::Ipv6(ip) if ip.is_loopback() => {
+            LoopbackEndpoint::Ip(SocketAddr::new(ip.into(), port))
+        }
+        Host::Domain(name) if name.eq_ignore_ascii_case("localhost") => {
+            LoopbackEndpoint::Localhost(port)
+        }
+        _ => return None,
     };
-    for addr in addrs {
-        if let Ok(_stream) = TcpStream::connect_timeout(&addr, timeout) {
-            return true;
+    Some((trimmed.to_owned(), endpoint))
+}
+
+fn reachable_loopback(endpoint: LoopbackEndpoint, timeout: Duration) -> bool {
+    match endpoint {
+        LoopbackEndpoint::Ip(addr) => TcpStream::connect_timeout(&addr, timeout).is_ok(),
+        LoopbackEndpoint::Localhost(port) => {
+            ("localhost", port)
+                .to_socket_addrs()
+                .is_ok_and(|mut addrs| {
+                    addrs.any(|addr| {
+                        addr.ip().is_loopback()
+                            && TcpStream::connect_timeout(&addr, timeout).is_ok()
+                    })
+                })
         }
     }
-    false
 }
 
 fn open_regular_bridge_file(path: &std::path::Path) -> Option<File> {
@@ -154,7 +168,7 @@ fn open_regular_bridge_file(path: &std::path::Path) -> Option<File> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .ok()?;
         let meta = file.metadata().ok()?;
@@ -181,22 +195,27 @@ fn open_regular_bridge_file(path: &std::path::Path) -> Option<File> {
     }
 }
 
-fn build_proxy_env(raw: Option<&Value>, proxy_url: &str, no_proxy: &str) -> HashMap<String, String> {
+fn build_proxy_env(
+    raw: Option<&Value>,
+    proxy_url: &str,
+    no_proxy: &str,
+) -> Option<HashMap<String, String>> {
     let mut env = HashMap::new();
-    if let Some(map) = raw.and_then(|v| v.as_object()) {
+    if let Some(raw) = raw {
+        let map = raw.as_object()?;
         for (k, v) in map {
             if !PROXY_ENV_KEYS.contains(&k.as_str()) {
-                continue;
+                return None;
             }
-            let Some(s) = v.as_str() else { continue };
-            if s.contains('\0') {
-                continue;
+            let value = v.as_str()?.trim();
+            if value.contains('\0') {
+                return None;
             }
             let lower = k.to_ascii_lowercase();
-            if PROXY_URL_KEYS.contains(&lower.as_str()) && s.trim() != proxy_url {
-                continue;
+            if PROXY_URL_KEYS.contains(&lower.as_str()) && value != proxy_url {
+                return None;
             }
-            env.insert(k.clone(), s.to_string());
+            env.insert(k.clone(), value.to_owned());
         }
     }
     for key in PROXY_URL_KEYS {
@@ -211,5 +230,49 @@ fn build_proxy_env(raw: Option<&Value>, proxy_url: &str, no_proxy: &str) -> Hash
         env.entry("NO_PROXY".to_string())
             .or_insert_with(|| no_proxy.to_string());
     }
-    env
+    Some(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_url_requires_explicit_port_and_accepts_ipv6_loopback() {
+        assert!(parse_loopback_proxy("http://127.0.0.1").is_none());
+        assert!(parse_loopback_proxy("http://127.0.0.1:80/").is_none());
+        assert!(parse_loopback_proxy("http://localhost:80").is_some());
+        assert!(matches!(
+            parse_loopback_proxy("http://[::1]:1234").map(|(_, endpoint)| endpoint),
+            Some(LoopbackEndpoint::Ip(addr)) if addr == "[::1]:1234".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn malformed_environment_rejects_entire_bridge() {
+        let endpoint = "http://127.0.0.1:8080";
+        assert!(
+            build_proxy_env(
+                Some(&serde_json::json!({"UNSUPPORTED": "example"})),
+                endpoint,
+                ""
+            )
+            .is_none()
+        );
+        assert!(
+            build_proxy_env(Some(&serde_json::json!({"HTTP_PROXY": 4})), endpoint, "").is_none()
+        );
+        assert!(
+            build_proxy_env(
+                Some(&serde_json::json!({"NO_PROXY": "before\0after"})),
+                endpoint,
+                ""
+            )
+            .is_none()
+        );
+        assert_eq!(
+            build_proxy_env(None, endpoint, "localhost").unwrap()["HTTP_PROXY"],
+            endpoint
+        );
+    }
 }

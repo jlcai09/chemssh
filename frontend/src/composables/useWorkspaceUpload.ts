@@ -83,10 +83,19 @@ export function useWorkspaceUpload(
     }
     if (entries.length === 0) return emptyResult
 
-    const preparedResult = await prepareUploadEntries(entries, {
-      targetPath,
-      promptConflict: promptUploadConflict
-    })
+    let preparedResult
+    try {
+      preparedResult = await prepareUploadEntries(entries, { targetPath, promptConflict: promptUploadConflict })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : t('message.uploadFailed')
+      ElMessage.error(message)
+      return { ...emptyResult, message, failed: entries.length }
+    }
+    if (preparedResult.collisionPath) {
+      const message = t('message.uploadPathCollision', { path: preparedResult.collisionPath })
+      ElMessage.error(message)
+      return { ...emptyResult, message, failed: entries.length }
+    }
     if (preparedResult.invalidCount > 0) ElMessage.error(t('message.uploadInvalidPath', { count: preparedResult.invalidCount }))
     if (preparedResult.renamedCount > 0) ElMessage.info(t('message.uploadPathRenamed', { count: preparedResult.renamedCount }))
     const prepared = preparedResult.entries
@@ -128,6 +137,7 @@ export function useWorkspaceUpload(
         let lastProgressAt = performance.now()
         await uploadFile(targetPath, file, {
           relativePath: entry.relativePath,
+          overwrite: entry.overwrite,
           onProgress: (progress: UploadProgress) => {
             const fileLoaded = Math.min(progress.loaded, progress.total || file.size)
             const now = performance.now()

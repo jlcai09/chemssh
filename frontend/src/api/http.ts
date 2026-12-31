@@ -2,9 +2,11 @@ import { cachedRequest, dedupeRequest } from './requestCache'
 import { isBackendOffline, markBackendOnline, probeBackendHealth } from './backendHealth'
 import { ElMessageBox } from 'element-plus'
 import { t } from '../i18n'
+import { attachmentFilename } from './downloadFilename'
+import { API_BASE, getLauncherAuthScope, isCurrentLauncherUrl, withLauncherAuthScope } from './apiBase'
 
-export const API_BASE = import.meta.env.VITE_API_BASE ?? ''
-const ENV_AUTH_TOKEN = import.meta.env.VITE_CHEMSSH_TOKEN ?? ''
+export { API_BASE } from './apiBase'
+const ENV_AUTH_TOKEN = import.meta.env?.VITE_CHEMSSH_TOKEN ?? ''
 const TOKEN_STORAGE_KEY = 'chemssh.token.v1'
 const AUTH_REQUIRED_CODE = 'AUTH_REQUIRED'
 export const BACKEND_OFFLINE_CODE = 'BACKEND_OFFLINE'
@@ -28,13 +30,33 @@ export class ApiError extends Error {
 }
 
 let pendingAuthPrompt: Promise<string> | null = null
+const pageAuthOverrides = new Map<string, string | null>()
+
+function tokenStorageKey() {
+  const profile = new URLSearchParams(window.location.search).get('profile_id')?.trim()
+  if (profile) {
+    const scope = getLauncherAuthScope()
+    return `${TOKEN_STORAGE_KEY}:profile:${encodeURIComponent(profile)}:${encodeURIComponent(scope)}`
+  }
+  if (API_BASE) return `${TOKEN_STORAGE_KEY}:api:${encodeURIComponent(new URL(API_BASE, window.location.href).href)}`
+  return TOKEN_STORAGE_KEY
+}
+
+function mayPersistToken() {
+  // Older launchers don't identify the destination beyond a mutable profile ID.
+  return !new URLSearchParams(window.location.search).get('profile_id')?.trim() || Boolean(getLauncherAuthScope())
+}
 
 export function setAuthToken(token: string | null) {
   if (typeof window === 'undefined') return
-  if (token) {
-    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token)
-  } else {
-    window.sessionStorage.removeItem(TOKEN_STORAGE_KEY)
+  const key = tokenStorageKey()
+  pageAuthOverrides.set(key, token)
+  if (!mayPersistToken()) return
+  try {
+    if (token) window.sessionStorage.setItem(key, token)
+    else window.sessionStorage.removeItem(key)
+  } catch {
+    // Keep the replacement for this page when storage is blocked.
   }
 }
 
@@ -43,11 +65,19 @@ export function getAuthToken(): string | null {
   if (urlToken) return urlToken
 
   if (typeof window !== 'undefined') {
+    const key = tokenStorageKey()
+    if (pageAuthOverrides.has(key)) return pageAuthOverrides.get(key) ?? null
+    if (mayPersistToken()) {
+      try {
+        const storedToken = window.sessionStorage.getItem(key)?.trim()
+        if (storedToken) return storedToken
+      } catch {
+        // Storage may be unavailable in a restricted webview.
+      }
+    }
     const windowToken = window.__CHEMSSH_TOKEN__?.trim()
     if (windowToken) return windowToken
-
-    const storedToken = window.sessionStorage.getItem(TOKEN_STORAGE_KEY)?.trim()
-    if (storedToken) return storedToken
+    if (new URLSearchParams(window.location.search).get('profile_id')?.trim()) return null
   }
 
   const envToken = String(ENV_AUTH_TOKEN || '').trim()
@@ -73,15 +103,15 @@ export function applyAuthQuery(params: URLSearchParams) {
 
 export function apiUrl(path: string): string {
   const baseUrl = /^https?:\/\//i.test(path) ? path : `${API_BASE}${path}`
-  const token = getAuthToken()
-  if (!token) return baseUrl
-
   const fallbackBase = typeof window !== 'undefined' ? window.location.href : 'http://localhost/'
   const parsed = new URL(baseUrl, fallbackBase)
+  if (getLauncherAuthScope() && !isCurrentLauncherUrl(parsed, new URL(fallbackBase))) return baseUrl
+  const token = getAuthToken()
+  if (!token) return withLauncherAuthScope(baseUrl)
   if (!parsed.searchParams.has('token') && !parsed.searchParams.has('access_token')) {
     parsed.searchParams.set('token', token)
   }
-  return parsed.toString()
+  return withLauncherAuthScope(parsed)
 }
 
 function consumeUrlToken(): string | null {
@@ -180,11 +210,16 @@ export async function fetchWithAuthRetry(
 
   for (;;) {
     let response: Response
+    const headers = makeHeaders(replaceAuth)
+    const attemptedBearer = headers.get('Authorization')
     try {
-      response = await fetch(input, {
+      const scopedInput = typeof input === 'string' || input instanceof URL
+        ? withLauncherAuthScope(input)
+        : input
+      response = await fetch(scopedInput, {
         ...rest,
         credentials: credentials ?? 'include',
-        headers: makeHeaders(replaceAuth)
+        headers
       })
     } catch (error) {
       if (isAbortError(error) || rest.signal?.aborted) throw error
@@ -192,8 +227,12 @@ export async function fetchWithAuthRetry(
     }
     if (!(await isAuthChallenge(response))) return response
     markBackendOnline()
-    setAuthToken(null)
-    await promptForAuthToken()
+    const currentToken = getAuthToken()
+    // A concurrent request may have already recovered from this credential's 401.
+    if (!currentToken || attemptedBearer === `Bearer ${currentToken}`) {
+      setAuthToken(null)
+      await promptForAuthToken()
+    }
     replaceAuth = true
   }
 }
@@ -217,7 +256,7 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
 
   if (!response.ok) {
     const error = data?.error
-    const hasBackendError = Boolean(error && (typeof error === 'string' || typeof error.code === 'string'))
+    const hasBackendError = Boolean(error && (typeof error === 'string' || (typeof error.code === 'string' && error.code !== `HTTP_${response.status}`)))
     if (GATEWAY_UNAVAILABLE_STATUSES.has(response.status) && !hasBackendError) {
       throw createNetworkError(response.statusText, response.status)
     }
@@ -261,7 +300,7 @@ export async function requestBlob(path: string, options: RequestInit = {}) {
       try {
         const data = JSON.parse(text)
         const error = data?.error
-        hasBackendError = Boolean(error && (typeof error === 'string' || typeof error.code === 'string'))
+        hasBackendError = Boolean(error && (typeof error === 'string' || (typeof error.code === 'string' && error.code !== `HTTP_${response.status}`)))
         code = typeof error === 'string' ? code : (error?.code ?? code)
         message = typeof error === 'string' ? (error || message) : (error?.message ?? message)
       } catch {
@@ -277,18 +316,16 @@ export async function requestBlob(path: string, options: RequestInit = {}) {
   markBackendOnline()
 
   const disposition = response.headers.get('content-disposition') ?? ''
-  const filenameMatch = disposition.match(/filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/)
-  const encodedName = filenameMatch?.[1] ?? filenameMatch?.[2]
   return {
     blob: await response.blob(),
-    filename: encodedName ? decodeURIComponent(encodedName) : undefined
+    filename: attachmentFilename(disposition)
   }
 }
 
 export function downloadUrl(path: string): string {
   const query = new URLSearchParams({ path })
   applyAuthQuery(query)
-  return `${API_BASE}/api/files/download?${query.toString()}`
+  return withLauncherAuthScope(`${API_BASE}/api/files/download?${query.toString()}`)
 }
 
 export function downloadSelectionUrl(paths: string[], options: { forceArchive?: boolean } = {}): string {
@@ -296,5 +333,5 @@ export function downloadSelectionUrl(paths: string[], options: { forceArchive?: 
   const query = new URLSearchParams()
   for (const path of paths) query.append('path', path)
   applyAuthQuery(query)
-  return `${API_BASE}/api/files/download-selection?${query.toString()}`
+  return withLauncherAuthScope(`${API_BASE}/api/files/download-selection?${query.toString()}`)
 }

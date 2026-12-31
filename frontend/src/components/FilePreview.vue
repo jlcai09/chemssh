@@ -152,6 +152,7 @@
         :key="`${scientificPath || displayPath}:${mode}`"
         :path="scientificPath || displayPath"
         :kind="scientificViewMode"
+        :initial-volume="initialVolume"
         v-show="showScientificPane"
         class="preview-pane scientific-preview-host"
       />
@@ -163,6 +164,7 @@
         @dblclick="handleTextWrapDblClick"
       >
         <CodeMirrorTextEditor
+          :key="activeTabId || file?.path"
           v-model="draft"
           class="text-editor"
           :path="file?.path"
@@ -352,6 +354,7 @@
 </template>
 
 <script setup lang="ts">
+import { isTextFileResponse } from '../api/previewUtils'
 import { computed, defineAsyncComponent, defineComponent, h, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Close, CopyDocument, EditPen, FolderOpened, FullScreen, Grid, Loading, Refresh, ScaleToOriginal, WarningFilled } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
@@ -363,6 +366,7 @@ import PreviewAutoOpenSettingsPopover from './PreviewAutoOpenSettingsPopover.vue
 import ScientificPreview from './canvas/ScientificPreview.vue'
 import { loadChemSSHViewer, loadMoleculeViewerComponent } from '../viewer/loadViewer'
 import type { ScientificPreviewKind } from '../api/fileTypes'
+import type { VolumePreview } from '../api/structures'
 // 文本编辑器异步加载，确保 CodeMirror 及其语言包不进入首屏，仅在实际打开文本文件预览时拉取。
 const CodeMirrorTextEditor = defineAsyncComponent(() => import('./CodeMirrorTextEditor.vue'))
 
@@ -390,6 +394,7 @@ const props = defineProps<{
   imageCandidate?: boolean
   scientificKind?: ScientificPreviewKind | null
   scientificPath?: string | null
+  initialVolume?: VolumePreview
   structureError?: string | null
   autoOpenSettings?: PreviewAutoOpenSettings | null
   autoOpenTerminals?: PreviewAutoOpenTerminalOption[]
@@ -398,6 +403,8 @@ const props = defineProps<{
   activeTabId?: string | null
   initialDraft?: string | null
   initialEditing?: boolean
+  saving?: boolean
+  panelVisible?: boolean
   showLocateAction?: boolean
   showSendToCanvas?: boolean
 }>()
@@ -641,12 +648,12 @@ watch(
   }
 )
 
-const canEditText = computed(() => props.mode === 'text' && Boolean(props.file))
+const canEditText = computed(() => props.mode === 'text' && !props.loading && isTextFileResponse(props.file))
 const canRefreshPreview = computed(() => canEditText.value || (props.mode === 'image' && Boolean(displayPath.value || props.imageUrl)))
-const dirty = computed(() => props.mode === 'text' && Boolean(props.file) && draft.value !== props.file?.content)
-const canSave = computed(() => editingEnabled.value && dirty.value)
+const dirty = computed(() => props.mode === 'text' && isTextFileResponse(props.file) && draft.value !== props.file?.content)
+const canSave = computed(() => canEditText.value && editingEnabled.value && dirty.value && !props.saving)
 const showStructurePane = computed(() => props.mode === 'structure' && Boolean(props.aseStructure))
-const showTextPane = computed(() => props.mode === 'text' && Boolean(props.file))
+const showTextPane = computed(() => props.mode === 'text' && isTextFileResponse(props.file))
 const showPopoutStructurePane = computed(() => popoutOpen.value && showStructurePane.value)
 const showImagePane = computed(() => props.mode === 'image' && Boolean(props.imageUrl))
 const showScientificPane = computed(() => Boolean(props.scientificKind && props.mode === props.scientificKind))
@@ -714,6 +721,10 @@ watch(
     }
   }
 )
+
+watch(() => props.panelVisible, visible => {
+  if (visible === false) popoutOpen.value = false
+})
 
 watch(
   canOpenPopout,

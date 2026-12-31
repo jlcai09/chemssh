@@ -1,8 +1,7 @@
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -17,9 +16,12 @@ static DIGITS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+$").expect
 static SBATCH_JOB_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Submitted batch job\s+(\S+)").expect("valid regex"));
 static PBS_JOB_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(\d+(?:\.[A-Za-z0-9_.-]+)?)\b").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"^[ \t]*([0-9]+(?:\[(?:[0-9]+(?:-[0-9]+(?::[0-9]+)?)?)?\])?(?:\.[A-Za-z0-9][A-Za-z0-9_.-]*)?)[ \t]*$").expect("valid regex"));
 static PBS_WORKDIR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|,)PBS_O_WORKDIR=([^,]+)").expect("valid regex"));
+static SLURM_DETAIL_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[ \t])([A-Za-z][A-Za-z0-9_]*)=").expect("valid regex")
+});
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueJob {
@@ -93,63 +95,156 @@ enum CmdError {
     Timeout,
 }
 
-fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<CmdOutput, CmdError> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(CmdError::Spawn)?;
+// A scheduler wrapper can leave output handles in its descendants. Drain
+// only currently available pipe bytes; once the direct child exits, finish
+// the available output and drop the read ends, never waiting on inherited
+// writers or leaving an unbounded disk file for them to append to.
+#[cfg(unix)]
+mod output_pipe {
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
+    pub(super) trait Pipe: Read + AsRawFd {}
+    impl<T: Read + AsRawFd> Pipe for T {}
 
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
-                    return Err(CmdError::Timeout);
-                }
-                std::thread::sleep(Duration::from_millis(15));
+    pub(super) fn setup(pipe: &impl Pipe) -> io::Result<()> {
+        let fd = pipe.as_raw_fd();
+        // No other code uses this read end. The child has a separate write end.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(pipe: &mut impl Pipe, bytes: &mut [u8]) -> io::Result<usize> {
+        pipe.read(bytes)
+    }
+}
+
+#[cfg(windows)]
+mod output_pipe {
+    use std::io::{self, Read};
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    pub(super) trait Pipe: Read + AsRawHandle {}
+    impl<T: Read + AsRawHandle> Pipe for T {}
+
+    pub(super) fn setup(_pipe: &impl Pipe) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn read(pipe: &mut impl Pipe, bytes: &mut [u8]) -> io::Result<usize> {
+        let mut available = 0;
+        // This is the only reader of the local byte pipe, so a read up to
+        // the reported available count cannot block waiting for a writer.
+        if unsafe {
+            PeekNamedPipe(pipe.as_raw_handle(), null_mut(), 0, null_mut(), &mut available, null_mut())
+        } == 0
+        {
+            let err = io::Error::last_os_error();
+            return if err.raw_os_error().is_some_and(|code| {
+                code == ERROR_BROKEN_PIPE as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32
+            }) {
+                Ok(0)
+            } else {
+                Err(err)
+            };
+        }
+        if available == 0 {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let n = (available as usize).min(bytes.len());
+        pipe.read(&mut bytes[..n])
+    }
+}
+
+fn drain_ready_output(
+    pipe: &mut impl output_pipe::Pipe,
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<bool> {
+    let mut buf = [0; 8192];
+    // Bound each pass so a chatty stdout channel cannot starve stderr, child
+    // exit detection, or the time limit. True means there may be more ready.
+    for _ in 0..8 {
+        let budget = (limit.saturating_sub(output.len()).saturating_add(1)).min(buf.len());
+        match output_pipe::read(pipe, &mut buf[..budget]) {
+            Ok(0) => return Ok(false),
+            Ok(n) if n <= limit.saturating_sub(output.len()) => {
+                output.extend_from_slice(&buf[..n]);
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(CmdError::Spawn(e));
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Scheduler command output exceeds the limit",
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<CmdOutput, CmdError> {
+    run_command_with_limits(cmd, timeout, 64 * 1024 * 1024)
+}
+
+fn run_command_with_limits(
+    cmd: &mut Command,
+    timeout: Duration,
+    output_limit: usize,
+) -> Result<CmdOutput, CmdError> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(CmdError::Spawn)?;
+    let result = (|| {
+        let mut stdout = child.stdout.take().expect("stdout was configured as a pipe");
+        let mut stderr = child.stderr.take().expect("stderr was configured as a pipe");
+        output_pipe::setup(&stdout).map_err(CmdError::Spawn)?;
+        output_pipe::setup(&stderr).map_err(CmdError::Spawn)?;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let start = Instant::now();
+        let mut status = None;
+
+        loop {
+            let more_out = drain_ready_output(&mut stdout, &mut out, output_limit).map_err(CmdError::Spawn)?;
+            let more_err = drain_ready_output(&mut stderr, &mut err, output_limit).map_err(CmdError::Spawn)?;
+            if status.is_none() {
+                status = child.try_wait().map_err(CmdError::Spawn)?;
+                if status.is_some() {
+                    // The child may have written its final bytes between the
+                    // first drain and its exit. Perform one more drain cycle.
+                    continue;
+                }
+            } else if !more_out && !more_err {
+                return Ok(CmdOutput {
+                    success: status.expect("exit was observed").success(),
+                    stdout: String::from_utf8_lossy(&out).into_owned(),
+                    stderr: String::from_utf8_lossy(&err).into_owned(),
+                });
+            }
+
+            if start.elapsed() >= timeout {
+                return Err(CmdError::Timeout);
+            }
+            if !more_out && !more_err {
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
-    };
-
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    Ok(CmdOutput {
-        success: status.success(),
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-    })
+    })();
+    if result.is_err() {
+        // Never signal a scheduler job or a process group: own and reap
+        // only the subprocess started for this CLI request.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
 fn current_user() -> Option<String> {
@@ -214,6 +309,41 @@ pub fn command_exists(name: &str) -> bool {
     false
 }
 
+// qstat is shared by PBS/Torque and Grid Engine, whose command semantics and
+// output are different. Recognize explicit SGE banners and avoid treating those
+// deployments as supported PBS. Unknown PBS-family wrappers remain compatible.
+fn grid_engine_signature(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("grid engine") || text.contains("gridengine")
+        || text.contains("open grid scheduler")
+        || text.lines().any(|line| {
+            let line = line.trim_start();
+            ["sge ", "uge ", "oge "].iter().any(|prefix| line.starts_with(prefix))
+        })
+        || text.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("job-id") && line.contains("prior") && line.contains("submit/start")
+        })
+}
+
+fn qstat_is_grid_engine() -> bool {
+    static GRID_ENGINE: OnceLock<bool> = OnceLock::new();
+    *GRID_ENGINE.get_or_init(|| {
+        for arg in ["--version", "-help"] {
+            if let Ok(out) = run_command_with_timeout(Command::new("qstat").arg(arg), Duration::from_secs(2)) {
+                let version = format!("{}\n{}", out.stdout, out.stderr);
+                if grid_engine_signature(&version) { return true; }
+                let lower = version.to_ascii_lowercase();
+                if lower.contains("pbs_version") || lower.contains("openpbs")
+                    || lower.contains("pbs professional") || lower.contains("torque") {
+                    return false;
+                }
+            }
+        }
+        false
+    })
+}
+
 pub fn detect_scheduler(configured: &str) -> SchedulerKind {
     match configured.trim().to_ascii_lowercase().as_str() {
         "slurm" => {
@@ -224,7 +354,7 @@ pub fn detect_scheduler(configured: &str) -> SchedulerKind {
             }
         }
         "pbs" => {
-            if command_exists("qstat") {
+            if command_exists("qstat") && !qstat_is_grid_engine() {
                 SchedulerKind::Pbs
             } else {
                 SchedulerKind::Unavailable
@@ -233,7 +363,7 @@ pub fn detect_scheduler(configured: &str) -> SchedulerKind {
         _ => {
             if command_exists("squeue") {
                 SchedulerKind::Slurm
-            } else if command_exists("qstat") {
+            } else if command_exists("qstat") && !qstat_is_grid_engine() {
                 SchedulerKind::Pbs
             } else {
                 SchedulerKind::Unavailable
@@ -258,7 +388,11 @@ pub fn scheduler_info(configured: &str) -> SchedulerInfo {
         SchedulerKind::Unavailable => SchedulerInfo {
             scheduler_type: "none",
             available: false,
-            message: "No supported scheduler CLI (squeue/qstat) found on PATH".to_string(),
+            message: if command_exists("qstat") && qstat_is_grid_engine() {
+                "Grid Engine qstat is not a supported PBS scheduler".to_string()
+            } else {
+                "No supported scheduler CLI (squeue/qstat) found on PATH".to_string()
+            },
         },
     }
 }
@@ -274,10 +408,15 @@ pub fn list_queue(configured: &str, all_users: bool) -> AppResult<QueueListResul
                 "slurm" => ("slurm", "squeue"),
                 _ => ("none", "squeue/qstat"),
             };
+            let message = if cli_name != "squeue" && command_exists("qstat") && qstat_is_grid_engine() {
+                "Grid Engine qstat is not a supported PBS scheduler".to_string()
+            } else {
+                format!("{cli_name} command was not found on this host")
+            };
             Ok(QueueListResult {
                 scheduler,
                 available: false,
-                message: format!("{cli_name} command was not found on this host"),
+                message,
                 items: Vec::new(),
             })
         }
@@ -725,6 +864,14 @@ fn list_pbs_jobs(all_users: bool) -> AppResult<QueueListResult> {
     }
     match run_command_with_timeout(&mut cmd, Duration::from_secs(8)) {
         Ok(out) if out.success => {
+            if grid_engine_signature(&out.stdout) {
+                return Ok(QueueListResult {
+                    scheduler: "pbs",
+                    available: false,
+                    message: "Grid Engine output cannot be interpreted as PBS".to_string(),
+                    items: Vec::new(),
+                });
+            }
             let jobs: Vec<QueueJob> = out
                 .stdout
                 .lines()
@@ -788,11 +935,27 @@ fn parse_pbs_summary_line(line: &str) -> Option<QueueJob> {
     })
 }
 
+fn parse_slurm_detail_fields(stdout: &str) -> HashMap<String, String> {
+    let mut fields = HashMap::new();
+    for line in stdout.lines() {
+        let mut matches = SLURM_DETAIL_FIELD_RE.captures_iter(line).peekable();
+        while let Some(current) = matches.next() {
+            let key = current.get(1).expect("field name");
+            let start = current.get(0).expect("field assignment").end();
+            let end = matches.peek().and_then(|next| next.get(0))
+                .map(|next| next.start()).unwrap_or(line.len());
+            fields.insert(key.as_str().to_owned(), line[start..end].trim().to_owned());
+        }
+    }
+    fields
+}
+
 fn parse_pbs_records(stdout: &str) -> Vec<(String, HashMap<String, String>)> {
     let mut records = Vec::new();
     let mut current_id: Option<String> = None;
     let mut kv: HashMap<String, String> = HashMap::new();
     let mut last_key: Option<String> = None;
+    let mut attribute_indent: Option<usize> = None;
 
     for raw_line in stdout.lines() {
         let trimmed = raw_line.trim();
@@ -805,15 +968,21 @@ fn parse_pbs_records(stdout: &str) -> Vec<(String, HashMap<String, String>)> {
             }
             current_id = Some(rest.trim().to_string());
             last_key = None;
+            attribute_indent = None;
             continue;
         }
         if current_id.is_none() {
             continue;
         }
-        if let Some((k, v)) = trimmed.split_once('=') {
+        let indent = raw_line.bytes().take_while(|b| matches!(b, b' ' | b'\t'))
+            .fold(0usize, |width, byte| if byte == b'\t' { (width / 8 + 1) * 8 } else { width + 1 });
+        if let Some((k, v)) = trimmed.split_once('=')
+            && attribute_indent.is_none_or(|level| indent <= level)
+        {
             let key = k.trim().to_string();
             kv.insert(key.clone(), v.trim().to_string());
             last_key = Some(key);
+            attribute_indent = Some(indent);
         } else if let Some(k) = &last_key
             && let Some(v) = kv.get_mut(k)
         {
@@ -906,12 +1075,7 @@ pub fn job_detail(configured: &str, job_id: &str) -> AppResult<HashMap<String, S
                     StatusCode::BAD_GATEWAY,
                 ));
             }
-            let mut map = HashMap::new();
-            for token in out.stdout.split_whitespace() {
-                if let Some((k, v)) = token.split_once('=') {
-                    map.insert(k.to_string(), v.to_string());
-                }
-            }
+            let mut map = parse_slurm_detail_fields(&out.stdout);
             let time_used = ["time_used", "RunTime", "run_time", "Elapsed", "ElapsedRaw"]
                 .into_iter()
                 .find_map(|k| map.get(k))
@@ -1161,14 +1325,111 @@ pub fn submit_job(
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().to_string())
     } else {
-        PBS_JOB_ID_RE
-            .captures(&message)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().to_string())
+        parse_pbs_submitted_job_id(&message)
     };
     Ok(SubmitJobResult {
         scheduler: program.to_string(),
         job_id,
         message,
     })
+}
+
+fn parse_pbs_submitted_job_id(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        PBS_JOB_ID_RE.captures(line).and_then(|capture| {
+            capture.get(1).map(|id| id.as_str().to_owned())
+        })
+    })
+}
+
+#[cfg(test)]
+mod detail_parser_tests {
+    use super::*;
+
+    #[test]
+    fn scheduler_array_ids_round_trip_without_losing_indices() {
+        for id in ["1234[].server", "1234[7].server", "1234[1-9:2].server", "1234_7", "1234_[1-3,9]"] {
+            assert_eq!(validate_job_id(id).unwrap(), id);
+        }
+        assert_eq!(parse_pbs_submitted_job_id("1234[].server\n").as_deref(), Some("1234[].server"));
+        assert_eq!(parse_pbs_submitted_job_id("warning 55\n1234[].server\n").as_deref(), Some("1234[].server"));
+        assert!(parse_pbs_submitted_job_id("warning 55").is_none());
+        assert!(validate_job_id("1234_[1-3%2]").is_err());
+    }
+
+    #[test]
+    fn recognizes_grid_engine_but_not_pbs_version() {
+        assert!(grid_engine_signature("SGE 8.1.9"));
+        assert!(grid_engine_signature("Altair Grid Engine"));
+        assert!(grid_engine_signature("job-ID prior name user state submit/start at queue slots ja-task-ID"));
+        assert!(!grid_engine_signature("pbs_version = 23.06.06"));
+        assert!(!grid_engine_signature("Job id            Name User Time Use S Queue"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduler_capture_does_not_wait_for_inherited_handles() {
+        let start = Instant::now();
+        let result = run_command_with_timeout(
+            Command::new("sh").args(["-c", "(sleep 2) & printf '%s' ready"]),
+            Duration::from_millis(500),
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let result = result.ok().expect("wrapper exits normally");
+        assert!(result.success);
+        assert_eq!(result.stdout, "ready");
+
+        let start = Instant::now();
+        let result = run_command_with_timeout(
+            Command::new("sh").args(["-c", "(sleep 2) & sleep 2"]),
+            Duration::from_millis(100),
+        );
+        assert!(matches!(result, Err(CmdError::Timeout)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduler_capture_limits_both_output_channels() {
+        let output = run_command_with_limits(
+            Command::new("sh").args(["-c", "printf '123456789'"]),
+            Duration::from_secs(1),
+            8,
+        );
+        assert!(matches!(output, Err(CmdError::Spawn(e)) if e.kind() == std::io::ErrorKind::InvalidData));
+        let output = run_command_with_limits(
+            Command::new("sh").args(["-c", "printf '123456789' >&2"]),
+            Duration::from_secs(1),
+            8,
+        );
+        assert!(matches!(output, Err(CmdError::Spawn(e)) if e.kind() == std::io::ErrorKind::InvalidData));
+        let output = run_command_with_limits(
+            Command::new("sh").args(["-c", "printf '12345678'; printf 'abcdefgh' >&2"]),
+            Duration::from_secs(1),
+            8,
+        ).ok().expect("exact cap succeeds");
+        assert_eq!(output.stdout, "12345678");
+        assert_eq!(output.stderr, "abcdefgh");
+    }
+
+    #[test]
+    fn wrapped_pbs_variable_list_preserves_workdir() {
+        let records = parse_pbs_records("Job Id: 1234.server\n    Job_Name = optimize\n    Variable_List = PROJECT=oxide,\n\tPBS_O_WORKDIR=/home/user/Surface Runs,QUEUE=normal\n    job_state = R\n");
+        assert_eq!(records.len(), 1);
+        let fields = &records[0].1;
+        assert_eq!(extract_pbs_workdir(fields).as_deref(), Some("/home/user/Surface Runs"));
+        assert_eq!(fields["job_state"], "R");
+        assert!(!fields.contains_key("PBS_O_WORKDIR"));
+    }
+
+    #[test]
+    fn slurm_details_keep_spaces_inside_values() {
+        let fields = parse_slurm_detail_fields(
+            "JobId=123 JobName=surface runs\n   Command=/tmp/Surface Runs/run.sh WorkDir=/tmp/Surface Runs StdErr=/tmp/Surface Runs/run.err\n"
+        );
+        assert_eq!(fields["JobName"], "surface runs");
+        assert_eq!(fields["Command"], "/tmp/Surface Runs/run.sh");
+        assert_eq!(fields["WorkDir"], "/tmp/Surface Runs");
+        assert_eq!(fields["StdErr"], "/tmp/Surface Runs/run.err");
+    }
 }

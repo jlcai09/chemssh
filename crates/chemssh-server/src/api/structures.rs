@@ -23,7 +23,7 @@ use crate::services::structure_service::{
     evaluate_dynamic_display_batch, frame_chunk_count, frequencies_json, metrics, open_reader,
     preview, query_fragments, read_frame_chunk, read_single_frame, stream_binary_chunk_count,
     stream_warmup_chunk_count, volume_binary, AseDynamicDisplayBatchRequest,
-    AseDynamicDisplayRequest, AseFragmentRequest, StreamFrameCursor,
+    AseDynamicDisplayRequest, AseFragmentRequest, BinaryChunkBudget, StreamFrameCursor,
 };
 use crate::state::AppState;
 
@@ -327,7 +327,10 @@ async fn ase_frames_bin(
     let brotli_level = state.settings.compression.brotli.level.clamp(1, 11);
     let stride = q.stride.max(1);
     let requested_count = q.count;
-    let max_atoms = state.settings.viewer.ase.max_atoms;
+    if requested_count == 0 {
+        return Err(AppError::bad_request("INVALID_FRAME_RANGE", "Chunk count must be greater than 0"));
+    }
+    let budget = BinaryChunkBudget::from(&state.settings);
     let cancel = CancelToken::new();
     let _guard = CancelOnDrop(cancel.clone());
     let (bytes, compressed) = tokio::task::spawn_blocking(move || -> AppResult<(Vec<u8>, bool)> {
@@ -355,7 +358,7 @@ async fn ase_frames_bin(
             count,
             stride,
             codec,
-            max_atoms,
+            budget,
             Some(&cancel),
         )?;
         if use_brotli && encoded.len() >= 1024 && encoded.len() <= 16 * 1024 * 1024 {
@@ -398,7 +401,7 @@ async fn ase_frames_stream(
         .clamp(1, state.settings.viewer.ase.stream_chunk_frames);
     let stride = q.stride.max(1);
     let codec = resolve_codec(q.codec.as_deref());
-    let max_atoms = state.settings.viewer.ase.max_atoms;
+    let budget = BinaryChunkBudget::from(&state.settings);
     let debug_timings = state.settings.server.debug;
     let cancel = CancelToken::new();
     let worker_cancel = cancel.clone();
@@ -464,58 +467,62 @@ async fn ase_frames_stream(
             if indices.is_empty() {
                 break;
             }
-            let chunk_start = indices[0];
-            let t_pack_0 = std::time::Instant::now();
-            match encode_cwb1_indices(
-                &reader,
-                &path,
-                &indices,
-                stride > 1,
-                codec,
-                max_atoms,
-                Some(&worker_cancel),
-            ) {
-                Ok((bin, sent)) => {
-                    let t_pack_ms = t_pack_0.elapsed().as_secs_f64() * 1000.0;
-                    let t_b64_0 = std::time::Instant::now();
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
-                    let t_b64_ms = t_b64_0.elapsed().as_secs_f64() * 1000.0;
-                    if debug_timings {
-                        let emit_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs_f64() * 1000.0)
-                            .unwrap_or(0.0);
-                        let meta = format!(
-                            "event: meta\ndata: {}\n\n",
-                            json!({
-                                "start": chunk_start,
-                                "count": sent,
-                                "t_pack_ms": t_pack_ms,
-                                "t_b64_ms": t_b64_ms,
-                                "server_emit_ms": emit_ms,
-                                "size_b64": b64.len(),
-                                "profile": {},
-                            })
-                        );
-                        if tx.blocking_send(axum::body::Bytes::from(meta)).is_err() {
+            let mut offset = 0;
+            while offset < indices.len() {
+                let chunk_start = indices[offset];
+                let t_pack_0 = std::time::Instant::now();
+                match encode_cwb1_indices(
+                    &reader,
+                    &path,
+                    &indices[offset..],
+                    stride > 1,
+                    codec,
+                    budget,
+                    Some(&worker_cancel),
+                ) {
+                    Ok((bin, sent)) => {
+                        let t_pack_ms = t_pack_0.elapsed().as_secs_f64() * 1000.0;
+                        let t_b64_0 = std::time::Instant::now();
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+                        let t_b64_ms = t_b64_0.elapsed().as_secs_f64() * 1000.0;
+                        if debug_timings {
+                            let emit_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64() * 1000.0)
+                                .unwrap_or(0.0);
+                            let meta = format!(
+                                "event: meta\ndata: {}\n\n",
+                                json!({
+                                    "start": chunk_start,
+                                    "count": sent,
+                                    "t_pack_ms": t_pack_ms,
+                                    "t_b64_ms": t_b64_ms,
+                                    "server_emit_ms": emit_ms,
+                                    "size_b64": b64.len(),
+                                    "profile": {},
+                                })
+                            );
+                            if tx.blocking_send(axum::body::Bytes::from(meta)).is_err() {
+                                return;
+                            }
+                        }
+                        let evt = format!("event: chunk\ndata: {b64}\n\n");
+                        if tx.blocking_send(axum::body::Bytes::from(evt)).is_err() {
                             return;
                         }
+                        sent_any += sent;
+                        offset += sent;
                     }
-                    let evt = format!("event: chunk\ndata: {b64}\n\n");
-                    if tx.blocking_send(axum::body::Bytes::from(evt)).is_err() {
+                    Err(err) => {
+                        if !worker_cancel.is_cancelled() && !tx.is_closed() {
+                            let evt = format!(
+                                "event: error\ndata: {}\n\n",
+                                flat_error_json(&err.code, &err.message)
+                            );
+                            let _ = tx.blocking_send(axum::body::Bytes::from(evt));
+                        }
                         return;
                     }
-                    sent_any += sent;
-                }
-                Err(err) => {
-                    if !worker_cancel.is_cancelled() && !tx.is_closed() {
-                        let evt = format!(
-                            "event: error\ndata: {}\n\n",
-                            flat_error_json(&err.code, &err.message)
-                        );
-                        let _ = tx.blocking_send(axum::body::Bytes::from(evt));
-                    }
-                    return;
                 }
             }
         }
@@ -615,7 +622,7 @@ async fn ase_frames_bin_stream(
     let use_brotli =
         is_qdelta && state.settings.compression.brotli.enabled && accepts_brotli(&headers);
     let brotli_level = state.settings.compression.brotli.level.clamp(1, 11);
-    let max_atoms = state.settings.viewer.ase.max_atoms;
+    let budget = BinaryChunkBudget::from(&state.settings);
     let cancel = CancelToken::new();
     let producer_cancel = cancel.clone();
     let writer_cancel = cancel.clone();
@@ -677,18 +684,22 @@ async fn ase_frames_bin_stream(
                 break;
             }
             produced_any = true;
-            let res = encode_cwb1_indices(
-                &reader,
-                &path,
-                &indices,
-                stride > 1,
-                codec,
-                max_atoms,
-                Some(&producer_cancel),
-            );
-            let is_err = res.is_err();
-            if chunk_tx.send(res).is_err() || is_err {
-                return;
+            let mut offset = 0;
+            while offset < indices.len() {
+                let res = encode_cwb1_indices(
+                    &reader,
+                    &path,
+                    &indices[offset..],
+                    stride > 1,
+                    codec,
+                    budget,
+                    Some(&producer_cancel),
+                );
+                let sent = res.as_ref().map(|(_, count)| *count).unwrap_or_default();
+                if chunk_tx.send(res).is_err() || sent == 0 {
+                    return;
+                }
+                offset += sent;
             }
         }
     });

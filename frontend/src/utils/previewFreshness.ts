@@ -20,6 +20,20 @@ export function loadedDraft(content: string | null) {
   return { draft: content, dirty: false, editingEnabled: false }
 }
 
+/** A successful save advances the persisted baseline, without undoing edits
+ * made while the save was in flight (including undo back to the old baseline). */
+export function reconcileSavedDraft(
+  latestDraft: string | null,
+  submittedDraft: string | null,
+  savedContent: string,
+  preserveExistingDraft = false
+) {
+  const draft = latestDraft !== null && (preserveExistingDraft || latestDraft !== submittedDraft)
+    ? latestDraft
+    : savedContent
+  return { draft, dirty: draft !== savedContent }
+}
+
 export function checkPreviewOnOpen(target: TrackedPreview & { dirty: boolean }, latest: FileVersion) {
   target.externalChanged = !target.fileVersion || hasPreviewFileChanged(target.fileVersion, latest)
   return target.externalChanged && !target.dirty

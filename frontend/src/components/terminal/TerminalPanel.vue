@@ -53,15 +53,15 @@
           @blur="commitTabRename(tab)"
         />
         <button
-          v-else-if="tab.attachRetryPaused && tab.sessionId"
+          v-else-if="tab.attachPauseReason && tab.sessionId"
           class="terminal-tab-label terminal-tab-reconnect"
           type="button"
           :aria-label="t('terminal.retryAttach')"
-          :title="t('terminal.attachRetryPaused')"
+          :title="t(tab.attachPauseReason === 'transport' ? 'terminal.waitingForReconnect' : 'terminal.attachRetryPaused')"
           @click.stop="retryTabAttach(tab)"
         >{{ tabTitle(tab) }} · {{ t('terminal.retryAttach') }}</button>
         <span
-          v-else-if="!tab.attachRetryPaused"
+          v-else-if="!tab.attachPauseReason"
           class="terminal-tab-label"
           @dblclick.stop="props.workspaceMode && startTabRename(tab)"
         >{{ tabTitle(tab) }}</span>
@@ -206,6 +206,10 @@
             <span class="terminal-settings-title">{{ t('terminal.startCommand') }}</span>
             <el-input v-model="startupCommand" type="textarea" :rows="3" :maxlength="4096"
               :aria-label="t('terminal.startCommand')" placeholder="uve activate mliphub" />
+            <label class="terminal-settings-toggle">
+              <span>{{ t('terminal.applyToTmux') }}</span>
+              <el-switch v-model="applyToTmux" size="small" />
+            </label>
             <small>{{ t('terminal.startHint') }}</small>
             <el-button size="small" type="primary" :disabled="shellChoice === 'custom' && !customShell.trim()"
               @click="applyStartup">{{ t('terminal.saveStartup') }}</el-button>
@@ -361,7 +365,7 @@
               />
               <span v-else class="terminal-search-index-display">-</span>
               <span class="terminal-search-divider">/</span>
-              <span class="terminal-search-total">{{ searchResultCount }}</span>
+              <span class="terminal-search-total">{{ searchResultCount }}{{ searchResultCount >= MAX_TERMINAL_SEARCH_MATCHES ? '+' : '' }}</span>
             </div>
           </div>
         </div>
@@ -445,6 +449,7 @@
 </template>
 
 <script setup lang="ts">
+import { MAX_TERMINAL_SEARCH_MATCHES } from '../../utils/terminalSearchMatches'
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Ref } from 'vue'
 import { ArrowDown, Brush, Close, CopyDocument, EditPen, FullScreen, Link, MoreFilled, Plus, Search as SearchIcon, Setting, Unlock } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -456,21 +461,28 @@ import '@xterm/xterm/css/xterm.css'
 import {
   closeTerminalSession,
   createTerminalSession,
-  listTerminalSessions,
   terminalWebSocketUrl,
   type TerminalSession
 } from '../../api/terminal'
 import { formatFileDragTerminalInput, hasChemSSHFileDrag, readChemSSHFileDrag } from '../../api/fileDrag'
 import { isPathInsideWorkspace, workspacePathOrRoot } from '../../api/workspaceScope'
+import { API_BASE, getLauncherAuthScope } from '../../api/apiBase'
+import { getClientId, getLauncherProfileId } from '../../api/clientSession'
 import { t } from '../../i18n'
 import { apiErrorMessage } from '../../api/apiMessages'
-import { isBackendOffline } from '../../api/backendHealth'
+import { backendRecoveryEpoch, isBackendOffline, probeBackendHealth } from '../../api/backendHealth'
 import { ensureQueueJobsSnapshot, queueJobsSnapshot, queueSchedulerSnapshot, refreshQueueJobs } from '../../stores/queueJobs'
 import { runQueueAction, type QueueJobAction } from '../../api/queue'
 import type { CanvasFileManagerBindingTarget, CanvasTerminalTabBinding } from '../../types/canvasBoard'
 import { readStartup, saveStartup, shellChoices } from './startup'
 import { useTerminalSettings } from '../../composables/useTerminalSettings'
-import { getAttachFailureAction } from './attachFailure'
+import {
+  getAttachFailureAction,
+  getTerminalAttachPauseReason,
+  takePausedTerminalAttach,
+  type TerminalAttachPauseReason
+} from './attachFailure'
+import { terminalRecovery, terminalRecoveryScope } from './sessionRecovery'
 import { buildCdCommand } from '../../utils/shellCommand'
 import { useTerminalTransfer } from '../../composables/useTerminalTransfer'
 import { useTerminalSearch, type SearchableTab } from '../../composables/useTerminalSearch'
@@ -549,7 +561,7 @@ type TerminalTab = {
   boundFileManagerId: string | null
   lastRecoveryStartedAt: number
   attachRetryCount: number
-  attachRetryPaused: boolean
+  attachPauseReason: TerminalAttachPauseReason | null
   // Bumped every time the tab is intentionally torn down (disposeTab / closeTab).
   // The WebSocket handlers compare against the generation they captured at open
   // time to tell an unexpected drop (server restart, network blip) apart from a
@@ -578,6 +590,8 @@ const props = defineProps<{
   fileManagers?: CanvasFileManagerBindingTarget[]
   initialBindings?: CanvasTerminalTabBinding[]
   layoutVersion?: number
+  panelVisible?: boolean
+  recoveryPanelId?: string
   transferUploadHandler?: (path: string, files: File[]) => Promise<void>
   deferInit?: boolean
   workspaceMode?: boolean
@@ -631,19 +645,21 @@ const {
 const shellChoice = ref('auto')
 const customShell = ref('')
 const startupCommand = ref('')
+const applyToTmux = ref(false)
 
 function loadStartupDraft() {
-  const { shell, startup_command } = readStartup(props.workspaceRoot)
+  const { shell, startup_command, apply_to_tmux } = readStartup(props.workspaceRoot)
   shellChoice.value = !shell ? 'auto' : shellChoices.includes(shell) ? shell : 'custom'
   customShell.value = shellChoice.value === 'custom' ? shell! : ''
   startupCommand.value = startup_command ?? ''
+  applyToTmux.value = apply_to_tmux === true
 }
 
-function applyStartup() {
+async function applyStartup() {
   const choice = shellChoice.value
   const shell = choice === 'auto' ? '' : choice === 'custom' ? customShell.value.trim() : choice
   try {
-    saveStartup(props.workspaceRoot, shell, startupCommand.value)
+    await saveStartup(props.workspaceRoot, shell, startupCommand.value, applyToTmux.value)
     ElMessage.success(t('message.saved'))
   } catch {
     ElMessage.error(t('terminal.startSaveFailed'))
@@ -747,13 +763,35 @@ const {
   handleSearchIndexChange,
   scheduleSearchHighlightRefresh,
   scheduleSearchHighlightRefreshAfterInteraction,
+  scheduleSearchRescan,
   syncSearchWithActiveTab,
   closeSearchPanel,
   clearAllSearchHighlights,
+  clearTabSearch,
   updateSearchStatus
 } = useTerminalSearch(activeTab as Ref<SearchableTab | null>, tabs as Ref<SearchableTab[]>)
 
 const { handleTransferRequest } = useTerminalTransfer()
+let panelDisposed = false
+let restoringInitialTabs = false
+let bindingsInitialized = false
+let recoveryScope: string | null = null
+
+function getRecoveryScope() {
+  if (recoveryScope) return recoveryScope
+  const panel = props.workspaceMode ? 'workspace' : props.recoveryPanelId
+  if (!panel || !props.workspaceRoot) return null
+  recoveryScope = terminalRecoveryScope(
+    window.location.origin,
+    API_BASE,
+    getLauncherProfileId(),
+    getLauncherAuthScope(),
+    getClientId(),
+    props.workspaceRoot,
+    panel
+  )
+  return recoveryScope
+}
 
 onMounted(async () => {
   window.addEventListener('resize', handleLayoutChange)
@@ -766,6 +804,7 @@ onMounted(async () => {
 
   await nextTick()
   await document.fonts?.ready
+  if (panelDisposed) return
   if (tabsRef.value && typeof ResizeObserver !== 'undefined') {
     tabsResizeObserver = new ResizeObserver(measureTabsOverflow)
     tabsResizeObserver.observe(tabsRef.value)
@@ -773,14 +812,16 @@ onMounted(async () => {
   if (!props.deferInit) {
     await ensureInitialTab()
   }
+  if (panelDisposed) return
   measureTabsOverflow()
   queueSnapshotTimer = window.setInterval(() => {
-    if (isBackendOffline.value) return
+    if (isBackendOffline.value || props.panelVisible === false) return
     if (activeTab.value?.cwd) void ensureQueueJobsSnapshot()
   }, QUEUE_SNAPSHOT_REFRESH_MS)
 })
 
 onBeforeUnmount(() => {
+  panelDisposed = true
   stopSearchPanelDrag()
   clearDragHoverTimer()
   closeTabContextMenu()
@@ -792,11 +833,19 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleTabContextKeydown)
   tabsResizeObserver?.disconnect()
   tabsResizeObserver = null
+  // This is a deliberate Vue removal (closing the canvas window/view), not
+  // a browser unload. On reload we retain the prior tab's last snapshot.
+  if (recoveryScope) terminalRecovery.write(recoveryScope, [])
   for (const tab of [...tabs.value]) {
     void disposeTab(tab, true)
   }
   tabs.value = []
   activeTabId.value = null
+})
+
+watch(backendRecoveryEpoch, () => {
+  if (panelDisposed) return
+  for (const tab of tabs.value) retryTabAttach(tab, true)
 })
 
 watch(
@@ -837,6 +886,15 @@ watch(
   },
   { flush: 'post' }
 )
+
+watch(() => props.panelVisible, visible => {
+  if (visible) requestActiveTabFit()
+  else if (visible === false) {
+    largeOpen.value = false
+    closeTabContextMenu()
+    closeSearchPanel()
+  }
+})
 
 watch(activeTabId, () => {
   requestActiveTabFit()
@@ -888,14 +946,6 @@ watch(terminalFontSize, size => {
 watch(vimCompatibilityMode, value => {
   storeVimCompatibilityMode(value)
 })
-
-watch(
-  [searchTerm, searchCaseSensitive, searchRegex],
-  () => {
-    if (!searchOpen.value) return
-    performSearch()
-  }
-)
 
 function allocateTabId(preferredId?: string) {
   if (preferredId && !tabs.value.some(tab => tab.localId === preferredId)) {
@@ -955,14 +1005,13 @@ function createEmptyTab(cwd?: string, preferredId?: string): TerminalTab {
     boundFileManagerId: null,
     lastRecoveryStartedAt: 0,
     attachRetryCount: 0,
-    attachRetryPaused: false,
+    attachPauseReason: null,
     disposalGen: 0,
     recovering: false
   }
 }
 
-function normalizeInitialBindings() {
-  const bindings = props.initialBindings ?? []
+function normalizeInitialBindings(bindings: CanvasTerminalTabBinding[]) {
   return bindings.flatMap(binding => {
     if (!binding || typeof binding.tabId !== 'string') return []
     const rawCwd = typeof binding.cwd === 'string' ? binding.cwd : ''
@@ -983,8 +1032,11 @@ function normalizeInitialBindings() {
   })
 }
 
-async function createTab(cwd?: string, binding?: CanvasTerminalTabBinding) {
+async function createTab(cwd?: string, binding?: CanvasTerminalTabBinding, resumeSessionId?: string | null) {
+  if (panelDisposed) return
+  if (!restoringInitialTabs) bindingsInitialized = true
   const tab = reactive(createEmptyTab(cwd, binding?.tabId))
+  if (resumeSessionId) tab.sessionId = resumeSessionId
   if (binding) {
     tab.syncMode = binding.syncMode
     tab.boundFileManagerId = binding.boundFileManagerId
@@ -1002,20 +1054,33 @@ async function createTab(cwd?: string, binding?: CanvasTerminalTabBinding) {
 }
 
 async function ensureInitialTab(cwd?: string) {
-  if (tabs.value.length > 0) return
-  const initialBindings = normalizeInitialBindings()
-  if (initialBindings.length === 0) {
-    await createTab(cwd)
-    return
+  if (panelDisposed || restoringInitialTabs || tabs.value.length > 0) return
+  const scope = getRecoveryScope()
+  const savedTabs = scope ? terminalRecovery.read(scope) : []
+  const restoredBindings = normalizeInitialBindings(savedTabs.map(tab => tab.binding))
+  const initialBindings = restoredBindings.length > 0
+    ? restoredBindings
+    : normalizeInitialBindings(props.initialBindings ?? [])
+  const savedIds = new Map(savedTabs.map(tab => [tab.binding.tabId, tab.sessionId]))
+  restoringInitialTabs = true
+  try {
+    if (initialBindings.length === 0) {
+      await createTab(cwd)
+      return
+    }
+    for (const binding of initialBindings) {
+      if (panelDisposed) return
+      await createTab(binding.cwd || cwd, binding, savedIds.get(binding.tabId))
+    }
+    const activeBinding = initialBindings.find(binding => binding.active) ?? initialBindings[0]
+    activeTabId.value = tabs.value.find(tab => tab.localId === activeBinding.tabId)?.localId ?? tabs.value[0]?.localId ?? null
+  } finally {
+    restoringInitialTabs = false
+    if (!panelDisposed) {
+      bindingsInitialized = true
+      emitTerminalBindingSummary()
+    }
   }
-
-  for (const binding of initialBindings) {
-    await createTab(binding.cwd || cwd, binding)
-  }
-  const activeBinding = initialBindings.find(binding => binding.active) ?? initialBindings[0]
-  const activeIndex = initialBindings.indexOf(activeBinding)
-  activeTabId.value = tabs.value[Math.max(0, activeIndex)]?.localId ?? tabs.value[0]?.localId ?? null
-  emitTerminalBindingSummary()
 }
 
 function activateTab(tabId: string) {
@@ -1280,9 +1345,9 @@ function handleTabDrop(targetTabId: string, event: DragEvent) {
     emit('tab-file-drop', targetTabId, event)
     return
   }
+  if (hasChemSSHFileDrag(event)) event.preventDefault()
   const payload = readChemSSHFileDrag(event.dataTransfer)
   if (!payload || payload.paths.length === 0) return
-  event.preventDefault()
   const targetTab = tabs.value.find(tab => tab.localId === targetTabId)
   if (!targetTab) return
   activateTab(targetTab.localId)
@@ -1344,15 +1409,14 @@ async function initializeTabTerminal(tab: TerminalTab) {
     // guard's stream-order state with a buffer event for an earlier write.
     host.classList.toggle('is-alt-screen', alt)
     if (!alt) terminal.scrollToBottom()
+    scheduleSearchRescan(tab)
   })
   tab.selectionDisposable = terminal.onSelectionChange(() => {
     const selection = terminal.getSelection()
     if (selection || !tab.preservingMiddleClickSelection) tab.latestSelection = selection
     queueAutoCopySelection(tab, selection)
   })
-  tab.renderDisposable = terminal.onRender(() => {
-    if (searchOpen.value && searchTerm.value) scheduleSearchHighlightRefresh(tab)
-  })
+  tab.renderDisposable = terminal.onWriteParsed(() => scheduleSearchRescan(tab))
   tab.scrollDisposable = terminal.onScroll(() => {
     if (searchOpen.value && searchTerm.value) scheduleSearchHighlightRefresh(tab)
   })
@@ -1365,8 +1429,16 @@ async function initializeTabTerminal(tab: TerminalTab) {
   tab.resizeObserver = new ResizeObserver(() => scheduleTabFit(tab))
   tab.resizeObserver.observe(host)
 
+  const generation = tab.disposalGen
   await requestTabFit(tab)
-  await startTabSession(tab)
+  if (panelDisposed || generation !== tab.disposalGen) return
+  if (tab.sessionId) {
+    tab.awaitingVisibleShellOutput = true
+    terminal.writeln(t('terminal.resuming'))
+    connectTabSocket(tab, tab.sessionId)
+  } else {
+    await startTabSession(tab)
+  }
 }
 
 async function startTabSession(tab: TerminalTab) {
@@ -1378,8 +1450,6 @@ async function startTabSession(tab: TerminalTab) {
   tab.interactiveReady = false
   try {
     fitTabTerminal(tab)
-    await cleanupDetachedSessions()
-    if (tab.disposalGen !== generation) return
     const session = await createTerminalSession({
       ...readStartup(props.workspaceRoot),
       cwd: usableWorkspacePath(tab.cwd || preferredCwd.value),
@@ -1401,19 +1471,13 @@ async function startTabSession(tab: TerminalTab) {
   }
 }
 
-// Self-heal a tab whose session has become invalid (backend restart wiped the
-// in-memory store, or a stale id was replayed). Drops the stale id, asks the
-// server to delete it best-effort, then re-runs the normal session creation
-// path. `recovering` deduplicates concurrent error/close events, while
-// `lastRecoveryStartedAt` keeps a flapping backend from causing a reconnect
-// storm.
+// Only rebuild after a structured NOT_FOUND from the server. A transport
+// error alone says nothing about the PTY or a calculation running inside it.
 async function recoverTabSession(tab: TerminalTab) {
-  if (tab.recovering || !tab.terminal) return
-  const staleId = tab.sessionId
-  if (!staleId) return
+  if (tab.recovering || !tab.terminal || !tab.sessionId) return
   const now = Date.now()
   if (tab.lastRecoveryStartedAt > 0 && now - tab.lastRecoveryStartedAt < TERMINAL_RECOVERY_MIN_INTERVAL_MS) {
-    pauseTabAutoRecovery(tab, staleId)
+    pauseTabAttach(tab)
     return
   }
   tab.recovering = true
@@ -1424,40 +1488,37 @@ async function recoverTabSession(tab: TerminalTab) {
   tab.sessionId = null
   tab.connected = false
   tab.starting = false
-  // Best-effort: tell the server to drop the stale session. It is already gone
-  // in the restart case, so ignore any error. Await it when possible so a live
-  // stale session does not briefly count against the max-session limit.
-  try {
-    await closeTerminalSession(staleId)
-  } catch {
-    // The backend may already have dropped this session.
-  }
+  emitTerminalBindingSummary()
   try {
     if (tab.disposalGen !== generation) return
     await startTabSession(tab)
   } finally {
-    // startTabSession flips `starting`; recovering is cleared on a successful
-    // ws.onopen. If creation failed, leave the tab recoverable by the next
-    // user action (closing/reopening the tab) rather than auto-retrying.
     if (!tab.sessionId) tab.recovering = false
   }
 }
 
-function pauseTabAutoRecovery(tab: TerminalTab, sessionId: string) {
+function pauseTabAttach(tab: TerminalTab, reason: TerminalAttachPauseReason = 'manual') {
   tab.disposalGen += 1
-  closeTabSocket(tab)
-  tab.sessionId = null
-  tab.attachRetryPaused = false
+  // Disarm event callbacks before closing any still-open transport.
+  const socket = tab.socket
+  tab.socket = null
+  if (socket) {
+    socket.onopen = null
+    socket.onmessage = null
+    socket.onclose = null
+    socket.onerror = null
+    if (socket.readyState < WebSocket.CLOSING) socket.close()
+  }
+  tab.attachPauseReason = reason
   tab.connected = false
   tab.starting = false
   tab.recovering = false
+  clearPendingCwdSync(tab, false)
   resetTabInteraction(tab)
-  tab.terminal?.writeln(`\r\n${t('terminal.reconnectPaused')}`)
-  void closeTerminalSession(sessionId).catch(() => undefined)
 }
 
 function attachTabSession(tab: TerminalTab, session: TerminalSession) {
-  tab.attachRetryPaused = false
+  tab.attachPauseReason = null
   tab.sessionId = session.session_id
   tab.cwd = session.cwd
   tab.exited = false
@@ -1466,12 +1527,10 @@ function attachTabSession(tab: TerminalTab, session: TerminalSession) {
   connectTabSocket(tab, session.session_id)
 }
 
-function retryTabAttach(tab: TerminalTab) {
-  const id = tab.sessionId
-  if (!id || !tab.attachRetryPaused || tab.connected) return
-  tab.attachRetryPaused = false
-  tab.attachRetryCount = 0
-  connectTabSocket(tab, id)
+function retryTabAttach(tab: TerminalTab, automatic = false) {
+  if (panelDisposed) return
+  const id = takePausedTerminalAttach(tab, automatic)
+  if (id) connectTabSocket(tab, id, true)
 }
 
 function connectTabSocket(tab: TerminalTab, id: string, retryingAttach = false) {
@@ -1479,25 +1538,17 @@ function connectTabSocket(tab: TerminalTab, id: string, retryingAttach = false) 
     closeTabSocket(tab)
     tab.attachRetryCount = 0
   }
-  // Snapshot the disposal generation at open time. If the WebSocket closes and
-  // this number has not advanced, the close was NOT caused by an intentional
-  // teardown (disposeTab/closeTab bump it) — it was an unexpected drop, so the
-  // session id is likely stale and should be recovered.
+  // Only retry if this socket still belongs to the same live tab and id.
   const openGen = tab.disposalGen
+  const recoveryAtConnect = backendRecoveryEpoch.value
   let ws: WebSocket
   try {
     ws = markRaw(new WebSocket(terminalWebSocketUrl(id, { binary: true }), TERMINAL_READY_PROTOCOL))
     ws.binaryType = 'arraybuffer'
-  } catch (error) {
-    if (retryingAttach) {
-      tab.awaitingVisibleShellOutput = false
-      ElMessage.warning(t('terminal.attachRetryPaused'))
-      return
-    }
-    tab.sessionId = null
-    tab.cwd = ''
-    void closeTerminalSession(id).catch(() => undefined)
-    throw error
+  } catch {
+    pauseTabAttach(tab)
+    ElMessage.warning(t('terminal.attachRetryPaused'))
+    return
   }
   tab.socket = ws
   const decoder = new TextDecoder('utf-8')
@@ -1530,55 +1581,33 @@ function connectTabSocket(tab: TerminalTab, id: string, retryingAttach = false) 
   ws.onclose = event => {
     if (tab.socket !== ws) return
     tab.connected = false
-    if (event.code === 1013 && openGen === tab.disposalGen && tab.sessionId === id && !tab.exited) {
-      tab.attachRetryCount += 1
-      const action = getAttachFailureAction(event.code, tab.attachRetryCount, TERMINAL_ATTACH_RETRY_LIMIT)
-      if (action === 'retry') {
-        window.setTimeout(() => {
-          if (tab.socket === ws && openGen === tab.disposalGen && tab.sessionId === id && !tab.exited) {
-            connectTabSocket(tab, id, true)
-          }
-        }, TERMINAL_ATTACH_RETRY_MS)
-      } else if (action === 'pause') {
-        // 1013 means this live session is already attached elsewhere. Do not
-        // delete/recreate it: that would terminate the other websocket's PTY.
-        // Keep the session id so the user can retry after the competing attach
-        // is gone, and stop this socket from triggering generic stale recovery.
-        if (openGen === tab.disposalGen && tab.sessionId === id && !tab.exited) {
-          tab.disposalGen += 1
-          tab.socket = null
-          tab.attachRetryPaused = true
-          clearPendingCwdSync(tab, false)
-          resetTabInteraction(tab)
+    clearPendingCwdSync(tab, false)
+    resetTabInteraction(tab)
+    if (openGen !== tab.disposalGen || tab.sessionId !== id || tab.exited) return
+
+    tab.attachRetryCount += 1
+    const action = getAttachFailureAction(event.code, tab.attachRetryCount, TERMINAL_ATTACH_RETRY_LIMIT)
+    if (action === 'pause') {
+      const reason = getTerminalAttachPauseReason(event.code)
+      pauseTabAttach(tab, reason)
+      if (reason === 'transport') {
+        if (backendRecoveryEpoch.value !== recoveryAtConnect) {
+          // A successful probe raced this failing handshake. Consume that
+          // recovery now; do not wait another outage to retry the old ID.
+          retryTabAttach(tab, true)
+        } else if (!isBackendOffline.value) {
+          // The WS can exhaust its short burst before the regular health
+          // monitor observes the outage. Seed recovery polling promptly.
+          void probeBackendHealth({ confirmOnFailure: true })
         }
-      } else {
-        void recoverTabSession(tab)
       }
       return
     }
-    clearPendingCwdSync(tab, false)
-    resetTabInteraction(tab)
-    if (tab.attachRetryPaused) {
-      tab.attachRetryPaused = false
-      tab.sessionId = null
-      tab.starting = false
-      tab.recovering = false
-      tab.terminal?.writeln(`\r\n${t('terminal.attachRetryPaused')}`)
-      return
-    }
-    if (tab.recovering && tab.sessionId === id) {
-      pauseTabAutoRecovery(tab, id)
-      return
-    }
-    // Unexpected close while we still believe this session is alive: the
-    // backend most likely restarted (in-memory session store wiped) or the
-    // connection dropped. Drop the stale id and recreate the session once so
-    // the user is not left on a dead tab that only a full page reload could
-    // recover. Skipped when the close was triggered by an intentional
-    // teardown (openGen advanced) or when a recovery is already in flight.
-    if (openGen === tab.disposalGen && tab.sessionId === id && !tab.exited && !tab.recovering) {
-      void recoverTabSession(tab)
-    }
+    window.setTimeout(() => {
+      if (tab.socket === ws && openGen === tab.disposalGen && tab.sessionId === id && !tab.exited) {
+        connectTabSocket(tab, id, true)
+      }
+    }, TERMINAL_ATTACH_RETRY_MS)
   }
 
   ws.onerror = () => {
@@ -1594,9 +1623,6 @@ function handleTabSocketMessage(tab: TerminalTab, raw: string | ArrayBuffer, dec
     if (!data) return
     writePreservingTerminalHistory(tab.terminal, data, tab.historyState)
     if (!tab.interactiveReady && hasVisibleTerminalContent(data)) markTabInteractive(tab)
-    if (tab.localId === activeTabId.value && searchOpen.value && searchTerm.value) {
-      scheduleSearchHighlightRefresh(tab, 50)
-    }
     return
   }
 
@@ -1613,9 +1639,6 @@ function handleTabSocketMessage(tab: TerminalTab, raw: string | ArrayBuffer, dec
     // Screen-wiping programs must not take the tab's scrollback with them.
     writePreservingTerminalHistory(tab.terminal, message.data, tab.historyState)
     if (!tab.interactiveReady && hasVisibleTerminalContent(message.data)) markTabInteractive(tab)
-    if (tab.localId === activeTabId.value && searchOpen.value && searchTerm.value) {
-      scheduleSearchHighlightRefresh(tab, 50)
-    }
   } else if (message.type === 'cwd') {
     applyTabCwd(tab, message.path)
   } else if (message.type === 'cwd_sync_result') {
@@ -1676,12 +1699,14 @@ function handleTabSocketMessage(tab: TerminalTab, raw: string | ArrayBuffer, dec
     // wedged on the stale id — refresh and "new terminal" cannot fix it
     // because the guard in startTabSession refuses to rebuild while a
     // sessionId is set.
-    if (message.code === 'TERMINAL_SESSION_NOT_FOUND' && tab.sessionId && !tab.recovering) {
-      void recoverTabSession(tab)
+    if (message.code === 'TERMINAL_SESSION_NOT_FOUND' && tab.sessionId) {
+      if (tab.recovering) pauseTabAttach(tab)
+      else void recoverTabSession(tab)
     }
   } else if (message.type === 'exit') {
     tab.connected = false
     tab.exited = true
+    emitTerminalBindingSummary()
     clearPendingCwdSync(tab)
     resetTerminalOutputStream(tab)
     resetTabInteraction(tab)
@@ -1707,6 +1732,7 @@ async function closeTab(tabId: string) {
   if (activeTabId.value === tabId) {
     activeTabId.value = tabs.value[Math.min(index, tabs.value.length - 1)]?.localId ?? null
   }
+  emitTerminalBindingSummary()
   await disposeTab(tab, true)
   await nextTick()
   measureTabsOverflow()
@@ -1734,6 +1760,7 @@ async function disposeTab(tab: TerminalTab, closeSession: boolean) {
     // ignore WebGL disposal errors on torn-down view
   }
   tab.clipboardAddon?.dispose()
+  clearTabSearch(tab)
   tab.terminal?.dispose()
   if (tab.fitFrame) window.cancelAnimationFrame(tab.fitFrame)
   if (tab.autoCopyFrame) window.cancelAnimationFrame(tab.autoCopyFrame)
@@ -1891,7 +1918,8 @@ function syncTabsWithBoundFileManagers() {
 }
 
 function emitTerminalBindingSummary() {
-  emit('binding-summary-change', tabs.value.map(tab => ({
+  if (panelDisposed || restoringInitialTabs || !bindingsInitialized) return
+  const summary: CanvasTerminalTabBinding[] = tabs.value.map(tab => ({
     tabId: tab.localId,
     title: tabTitle(tab),
     ...(tab.customTitle ? { customTitle: tab.customTitle } : {}),
@@ -1899,7 +1927,15 @@ function emitTerminalBindingSummary() {
     syncMode: tab.syncMode,
     boundFileManagerId: tab.boundFileManagerId,
     active: tab.localId === activeTabId.value
-  })))
+  }))
+  const scope = getRecoveryScope()
+  if (scope) {
+    terminalRecovery.write(scope, summary.map((binding, index) => ({
+      binding,
+      sessionId: tabs.value[index].exited ? null : tabs.value[index].sessionId
+    })))
+  }
+  emit('binding-summary-change', summary)
 }
 
 function isTabFollowingFileManager(tab: TerminalTab) {
@@ -2197,9 +2233,9 @@ function handleFileDragOver(event: DragEvent) {
 }
 
 function handleFileDrop(event: DragEvent) {
+  if (hasChemSSHFileDrag(event)) event.preventDefault()
   const payload = readChemSSHFileDrag(event.dataTransfer)
   if (!payload || payload.paths.length === 0) return
-  event.preventDefault()
   const tab = activeTab.value
   if (!tab) return
   sendTabSocketMessage(tab, { type: 'input', data: formatFileDragTerminalInput(payload.paths) })
@@ -2274,19 +2310,6 @@ async function pasteMiddleClickClipboard(tab: TerminalTab, alreadyHandled: boole
   terminal.focus()
 }
 
-async function cleanupDetachedSessions() {
-  try {
-    const sessions = await listTerminalSessions()
-    await Promise.all(
-      sessions.items
-        .filter(item => !item.alive)
-        .map(item => closeTerminalSession(item.session_id).catch(() => undefined))
-    )
-  } catch {
-    // Cleanup is best-effort; session creation will report the real error.
-  }
-}
-
 function handleLayoutChange() {
   measureTabsOverflow()
   requestActiveTabFit()
@@ -2338,7 +2361,10 @@ function fitTabTerminal(tab: TerminalTab) {
   if (host.clientWidth <= 0 || host.clientHeight <= 0) return
 
   try {
+    const oldRows = tab.terminal.rows
+    const oldCols = tab.terminal.cols
     tab.fitAddon.fit()
+    if (tab.terminal.rows !== oldRows || tab.terminal.cols !== oldCols) scheduleSearchRescan(tab)
     if (tab.terminal.rows > 0) tab.terminal.refresh(0, tab.terminal.rows - 1)
     sendTabSocketMessage(tab, { type: 'resize', rows: tab.terminal.rows, cols: tab.terminal.cols })
   } catch {
@@ -2448,6 +2474,7 @@ async function closeTabsByIds(tabIds: string[]) {
     const fallbackIndex = Math.min(Math.max(0, previousActiveIndex), tabs.value.length - 1)
     activeTabId.value = tabs.value[fallbackIndex]?.localId ?? null
   }
+  emitTerminalBindingSummary()
   await Promise.all(removedTabs.map(tab => disposeTab(tab, true)))
   await nextTick()
   measureTabsOverflow()

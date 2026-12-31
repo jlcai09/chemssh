@@ -115,43 +115,23 @@ function startDrag(event: PointerEvent) {
   emit('activate', props.window.id)
   isDragging.value = true
 
-  let rafId: number | null = null
   let pendingX = originX
   let pendingY = originY
 
   const move = (moveEvent: PointerEvent) => {
-    // 计算新位置，但不立即发送事件
+    if (moveEvent.pointerId !== event.pointerId) return
     pendingX = originX + (moveEvent.clientX - startX) / zoom
     pendingY = originY + (moveEvent.clientY - startY) / zoom
-
-    // 使用 transform 实现即时视觉反馈，避免等待状态更新
-    if (element) {
-      element.style.transform = `translate(${pendingX - originX}px, ${pendingY - originY}px)`
-    }
-
-    // 使用 RAF 批量更新状态，降低 Vue 更新频率
-    if (rafId === null) {
-      rafId = requestAnimationFrame(() => {
-        emit('move', props.window.id, pendingX, pendingY)
-        rafId = null
-      })
-    }
+    // Use only the visual transform during a drag. Reactive left/top move
+    // once on release; updating both here would double the displacement.
+    if (element) element.style.transform = `translate(${pendingX - originX}px, ${pendingY - originY}px)`
   }
 
-  const done = () => {
+  const done = (finishEvent: PointerEvent) => {
+    if (finishEvent.pointerId !== event.pointerId) return
     isDragging.value = false
-
-    // 取消待处理的 RAF
-    if (rafId !== null) {
-      cancelAnimationFrame(rafId)
-      rafId = null
-    }
-
-    // 发送最终位置并清除 transform
-    emit('move', props.window.id, pendingX, pendingY)
-    if (element) {
-      element.style.transform = ''
-    }
+    if (element) element.style.transform = ''
+    if (finishEvent.type === 'pointerup') emit('move', props.window.id, pendingX, pendingY)
 
     target.removeEventListener('pointermove', move)
     target.removeEventListener('pointerup', done)

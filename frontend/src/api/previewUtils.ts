@@ -73,3 +73,8 @@ function formatByteCount(bytes: number) {
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`
 }
+
+/** Image previews carry a synthetic binary metadata record, not editable text. */
+export function isTextFileResponse<T extends { encoding: string }>(file: T | null | undefined): file is T {
+  return file != null && (file.encoding === 'utf-8' || file.encoding === 'latin-1')
+}

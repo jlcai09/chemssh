@@ -2,7 +2,8 @@ import { listFiles, type FileItem } from './files'
 import {
   normalizeUploadRelativePath,
   sanitizeRelativePath,
-  isSafeUploadRelativePath
+  isSafeUploadRelativePath,
+  findUploadPathCollision
 } from './uploadPath'
 
 export { normalizeUploadRelativePath, sanitizeRelativePath, isSafeUploadRelativePath, SAFE_UPLOAD_SEGMENT_RE } from './uploadPath'
@@ -21,11 +22,14 @@ export type UploadEntry = {
   rootName: string
 }
 
+export type PreparedUploadEntry = UploadEntry & { overwrite: boolean }
+
 export type PreparedUploadEntries = {
-  entries: UploadEntry[]
+  entries: PreparedUploadEntry[]
   invalidCount: number
   renamedCount: number
   cancelled: boolean
+  collisionPath?: string
 }
 
 export type FileSystemEntryLike = {
@@ -61,56 +65,108 @@ export async function prepareUploadEntries(
   entries: UploadEntry[],
   options: PrepareUploadEntriesOptions
 ): Promise<PreparedUploadEntries> {
-  const { entries: normalized, invalidCount, renamedCount } = normalizeUploadEntries(entries)
+  const { entries: normalized, invalidCount, renamedCount, collisionPath } = normalizeUploadEntries(entries)
+  if (collisionPath) return { entries: [], invalidCount, renamedCount, cancelled: true, collisionPath }
   if (normalized.length === 0) return { entries: [], invalidCount, renamedCount, cancelled: false }
 
-  const topLevelItems = new Map((await listFiles(options.targetPath, { refresh: true })).items.map(item => [item.name, item] as const))
-  const resolved: UploadEntry[] = []
-  let applyAllAction: UploadConflictAction | null = null
-  const groups = new Map<string, UploadEntry[]>()
+  const directoryListings = new Map<string, Promise<Map<string, FileItem>>>()
+  function readDirectory(path: string) {
+    let listing = directoryListings.get(path)
+    if (!listing) {
+      listing = listFiles(path, { refresh: true })
+        .then(result => new Map(result.items.map(item => [item.name, item] as const)))
+      directoryListings.set(path, listing)
+    }
+    return listing
+  }
 
+  const resolved: PreparedUploadEntry[] = []
+  const groups = new Map<string, UploadEntry[]>()
+  const reservedByDirectory = new Map<string, Set<string>>()
+  const applyAll = new Map<'directory' | 'file', UploadConflictAction>()
+
+  // Include intermediate directory names when reserving suffix candidates.
   for (const entry of normalized) {
-    const rootName = entry.relativePath.split('/')[0] ?? entry.file.name
+    const parts = entry.relativePath.split('/')
+    const rootName = parts[0]
     const group = groups.get(rootName)
     if (group) group.push(entry)
     else groups.set(rootName, [entry])
+    for (let index = 0; index < parts.length; index++) {
+      const directory = parts.slice(0, index).join('/')
+      const names = reservedByDirectory.get(directory) ?? new Set()
+      names.add(parts[index].toLowerCase())
+      reservedByDirectory.set(directory, names)
+    }
   }
 
+  async function chooseConflict(path: string, kind: 'directory' | 'file') {
+    const remembered = applyAll.get(kind)
+    if (remembered) return remembered
+    const resolution = await options.promptConflict(path)
+    if (resolution.applyAll) applyAll.set(kind, resolution.action)
+    return resolution.action
+  }
+
+  function chooseSuffix(name: string, relativeDirectory: string, existing: Map<string, FileItem>) {
+    const reserved = reservedByDirectory.get(relativeDirectory) ?? new Set()
+    const existingNames = new Set(Array.from(existing.keys(), value => value.toLowerCase()))
+    let candidate = `${name}.new`
+    while (existingNames.has(candidate.toLowerCase()) || reserved.has(candidate.toLowerCase())) {
+      candidate = `${candidate}.new`
+    }
+    reserved.add(candidate.toLowerCase())
+    reservedByDirectory.set(relativeDirectory, reserved)
+    return candidate
+  }
+
+  async function findExistingDirectory(root: FileItem, path: string[]) {
+    let directory = root
+    for (const name of path) {
+      const next = (await readDirectory(directory.path)).get(name)
+      if (next?.type !== 'directory') return null
+      directory = next
+    }
+    return directory
+  }
+
+  const cancelled = { entries: [], invalidCount, renamedCount, cancelled: true }
+  const topLevelItems = await readDirectory(options.targetPath)
   for (const [rootName, group] of groups) {
     const isFolderUpload = group.some(entry => entry.relativePath.includes('/'))
-    const existing = topLevelItems.get(rootName) ?? null
-    let action: UploadConflictAction = 'overwrite'
-
-    if (existing) {
-      const resolution: UploadConflictResolution = applyAllAction
-        ? { action: applyAllAction, applyAll: true }
-        : await options.promptConflict(rootName)
-      if (resolution.applyAll) applyAllAction = resolution.action
-      action = resolution.action
-    }
-
-    if (action === 'cancel') return { entries: [], invalidCount, renamedCount, cancelled: true }
+    const existing = topLevelItems.get(rootName)
+    const action = existing ? await chooseConflict(rootName, isFolderUpload ? 'directory' : 'file') : null
+    if (action === 'cancel') return cancelled
     if (action === 'skip') continue
-
-    let finalRootName = rootName
-    if (action === 'suffix') finalRootName = uniqueSuffixedName(rootName, topLevelItems)
+    const finalRoot = action === 'suffix' ? chooseSuffix(rootName, '', topLevelItems) : rootName
 
     for (const entry of group) {
-      const suffix = entry.relativePath === rootName ? '' : entry.relativePath.slice(rootName.length)
-      const relativePath = `${finalRootName}${suffix}`
-      resolved.push({ ...entry, relativePath, displayPath: relativePath, rootName: finalRootName })
+      const parts = entry.relativePath.split('/')
+      let relativePath = [finalRoot, ...parts.slice(1)].join('/')
+      let overwrite = !isFolderUpload && action === 'overwrite' && existing?.type === 'file'
+      // A folder-level "Overwrite" permits merging directories, not
+      // replacing files that weren't presented to the user as conflicts.
+      if (isFolderUpload && action === 'overwrite' && existing?.type === 'directory') {
+        const parent = await findExistingDirectory(existing, parts.slice(1, -1))
+        if (parent) {
+          const listing = await readDirectory(parent.path)
+          const name = parts[parts.length - 1]
+          const current = listing.get(name)
+          if (current) {
+            const fileAction = await chooseConflict(relativePath, 'file')
+            if (fileAction === 'cancel') return cancelled
+            if (fileAction === 'skip') continue
+            if (fileAction === 'suffix') {
+              const directory = parts.slice(0, -1).join('/')
+              relativePath = `${directory}/${chooseSuffix(name, directory, listing)}`
+            } else {
+              overwrite = current.type === 'file'
+            }
+          }
+        }
+      }
+      resolved.push({ ...entry, relativePath, displayPath: relativePath, rootName: finalRoot, overwrite })
     }
-
-    topLevelItems.set(finalRootName, {
-      name: finalRootName,
-      path: joinDisplayPath(options.targetPath, finalRootName),
-      type: isFolderUpload ? 'directory' : 'file',
-      size: null,
-      mtime: '',
-      extension: '',
-      preview_type: isFolderUpload ? 'directory' : 'file',
-      format: null
-    })
   }
 
   return { entries: resolved, invalidCount, renamedCount, cancelled: false }
@@ -120,6 +176,7 @@ export function normalizeUploadEntries(entries: UploadEntry[]) {
   let invalidCount = 0
   let renamedCount = 0
   const normalized: UploadEntry[] = []
+  const paths: { originalPath: string; relativePath: string }[] = []
 
   for (const entry of entries) {
     const originalPath = sanitizeRelativePath(entry.relativePath)
@@ -132,9 +189,10 @@ export function normalizeUploadEntries(entries: UploadEntry[]) {
     }
     if (relativePath !== originalPath || displayPath !== originalDisplayPath) renamedCount += 1
     normalized.push(createRepairedUploadFile(entry, relativePath))
+    paths.push({ originalPath, relativePath })
   }
 
-  return { entries: normalized, invalidCount, renamedCount }
+  return { entries: normalized, invalidCount, renamedCount, collisionPath: findUploadPathCollision(paths) }
 }
 
 export function createRepairedUploadFile(entry: UploadEntry, relativePath: string): UploadEntry {
@@ -153,9 +211,9 @@ export function createRepairedUploadFile(entry: UploadEntry, relativePath: strin
   }
 }
 
-export function uniqueSuffixedName(name: string, existing: Map<string, FileItem>) {
+export function uniqueSuffixedName(name: string, existing: Map<string, FileItem>, reserved?: ReadonlyMap<string, unknown>) {
   let candidate = `${name}.new`
-  while (existing.has(candidate)) candidate = `${candidate}.new`
+  while (existing.has(candidate) || reserved?.has(candidate)) candidate = `${candidate}.new`
   return candidate
 }
 
@@ -169,12 +227,13 @@ export function setUploadDropEffect(event: DragEvent) {
 
 export async function collectDropUploadEntries(event: DragEvent) {
   const items = Array.from(event.dataTransfer?.items ?? [])
+  const files = Array.from(event.dataTransfer?.files ?? [])
   if (items.length > 0) {
     const entries = await Promise.all(items.map(item => collectDataTransferItem(item)))
     const flattened = entries.flat().filter(entry => entry.file.name)
     if (flattened.length > 0) return flattened
   }
-  return filesToUploadEntries(Array.from(event.dataTransfer?.files ?? []).filter(file => file.name))
+  return filesToUploadEntries(files)
 }
 
 export async function collectDataTransferItem(item: DataTransferItem): Promise<UploadEntry[]> {
@@ -191,39 +250,35 @@ export async function collectDataTransferItem(item: DataTransferItem): Promise<U
 export async function collectFileSystemEntry(entry: FileSystemEntryLike, parentPath: string): Promise<UploadEntry[]> {
   const relativePath = sanitizeRelativePath(parentPath ? `${parentPath}/${entry.name}` : entry.name)
   if (entry.isFile) {
-    const file = await readFileSystemEntryFile(entry)
-    return file
-      ? [{
-          file,
-          relativePath,
-          displayPath: relativePath,
-          rootName: relativePath.split('/')[0] ?? file.name
-        }]
-      : []
+    const file = await readFileSystemEntryFile(entry, relativePath)
+    return [{
+      file,
+      relativePath,
+      displayPath: relativePath,
+      rootName: relativePath.split('/')[0] ?? file.name
+    }]
   }
-  if (!entry.isDirectory || !entry.createReader) return []
-  const children = await readAllDirectoryEntries(entry)
+  if (!entry.isDirectory) return []
+  const children = await readAllDirectoryEntries(entry, relativePath)
   const nested = await Promise.all(children.map(child => collectFileSystemEntry(child, relativePath)))
   return nested.flat()
 }
 
-export function readFileSystemEntryFile(entry: FileSystemEntryLike) {
-  return new Promise<File | null>(resolve => {
-    if (!entry.file) {
-      resolve(null)
-      return
-    }
-    entry.file(file => resolve(file), () => resolve(null))
+export function readFileSystemEntryFile(entry: FileSystemEntryLike, path = entry.name) {
+  return new Promise<File>((resolve, reject) => {
+    const fail = () => reject(new Error(path))
+    if (!entry.file) return fail()
+    entry.file(resolve, fail)
   })
 }
 
-export async function readAllDirectoryEntries(entry: FileSystemEntryLike) {
+export async function readAllDirectoryEntries(entry: FileSystemEntryLike, path = entry.name) {
   const reader = entry.createReader?.()
-  if (!reader) return []
+  if (!reader) throw new Error(path)
   const entries: FileSystemEntryLike[] = []
   while (true) {
-    const batch = await new Promise<FileSystemEntryLike[]>(resolve => {
-      reader.readEntries(resolve, () => resolve([]))
+    const batch = await new Promise<FileSystemEntryLike[]>((resolve, reject) => {
+      reader.readEntries(resolve, () => reject(new Error(path)))
     })
     if (batch.length === 0) break
     entries.push(...batch)

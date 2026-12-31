@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
@@ -13,6 +14,7 @@ use crate::security::{normalize_with_real_prefix, path_is_within};
 
 const MANIFEST_NAME: &str = "chemssh-plugin.json";
 const STATE_NAME: &str = ".chemssh-plugin-state.json";
+const STATE_LOCK_NAME: &str = ".chemssh-plugin-state.lock";
 
 static PLUGIN_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]*$").expect("valid regex"));
@@ -146,22 +148,18 @@ impl PluginService {
     pub fn activate(&self, plugin_id: &str) -> AppResult<Value> {
         self.reload();
         let plugin = self.get_plugin(plugin_id)?;
-        let mut state = self.read_state(&plugin.root);
-        if let Some(obj) = state.as_object_mut() {
-            obj.insert("active".into(), Value::Bool(true));
-        }
-        self.write_state(&plugin.root, &state)?;
+        self.update_state(&plugin.root, |state| {
+            state.insert("active".into(), Value::Bool(true));
+        })?;
         Ok(self.runtime_payload(&plugin, true))
     }
 
     pub fn deactivate(&self, plugin_id: &str) -> AppResult<Value> {
         self.reload();
         let plugin = self.get_plugin(plugin_id)?;
-        let mut state = self.read_state(&plugin.root);
-        if let Some(obj) = state.as_object_mut() {
-            obj.insert("active".into(), Value::Bool(false));
-        }
-        self.write_state(&plugin.root, &state)?;
+        self.update_state(&plugin.root, |state| {
+            state.insert("active".into(), Value::Bool(false));
+        })?;
         Ok(self.runtime_payload(&plugin, false))
     }
 
@@ -194,8 +192,14 @@ impl PluginService {
             .map(|name| json!({ "name": name, "version": Value::Null }))
             .collect();
         let satisfied = mode == "none";
+        let frontend_mode = plugin.manifest.pointer("/dependencies/frontend/mode")
+            .and_then(Value::as_str).unwrap_or("none");
         Ok(json!({
+            "id": plugin.id,
             "plugin_id": plugin.id,
+            "frontend_mode": frontend_mode,
+            "external_python": external_python,
+            "status": if backend_type == "python" { "frontend_only" } else { "ready" },
             "python": {
                 "mode": mode,
                 "manifest_mode": manifest_mode,
@@ -242,14 +246,21 @@ impl PluginService {
             ));
         }
         let expanded = expand_tilde(trimmed);
-        let resolved = normalize_with_real_prefix(&expanded);
-        if !resolved.exists() || !resolved.is_file() {
+        let invocation_path = if expanded.is_absolute() {
+            expanded
+        } else {
+            std::env::current_dir()?.join(expanded)
+        };
+        let resolved = normalize_with_real_prefix(&invocation_path);
+        if !resolved.is_file() {
             return Err(AppError::not_found(
                 "PLUGIN_EXTERNAL_PYTHON_NOT_FOUND",
                 format!("Python executable not found: {python}"),
             ));
         }
-        let probe = Command::new(&resolved)
+        // CPython finds pyvenv.cfg relative to its invocation path. Resolving
+        // this last symlink for execution would silently use system Python.
+        let probe = Command::new(&invocation_path)
             .args(["-c", "import sys; print(sys.executable)"])
             .current_dir(&plugin.root)
             .output()
@@ -275,18 +286,16 @@ impl PluginService {
             };
             return Err(AppError::bad_request("INVALID_PYTHON_PATH", msg));
         }
-        let mut state = self.read_state(&plugin.root);
-        if let Some(obj) = state.as_object_mut() {
-            obj.insert(
+        self.update_state(&plugin.root, |state| {
+            state.insert(
                 "python_dependencies".into(),
                 json!({
                     "mode": "external",
-                    "python": resolved.to_string_lossy(),
+                    "python": invocation_path.to_string_lossy(),
                 }),
             );
-            obj.remove("external_python");
-        }
-        self.write_state(&plugin.root, &state)?;
+            state.remove("external_python");
+        })?;
         self.dependency_status(plugin_id)
     }
 
@@ -452,13 +461,74 @@ impl PluginService {
             .unwrap_or_else(|| json!({}))
     }
 
-    fn write_state(&self, root: &Path, state: &Value) -> AppResult<()> {
-        let path = root.join(STATE_NAME);
-        let bytes = serde_json::to_vec_pretty(state)
+    fn update_state(
+        &self,
+        root: &Path,
+        change: impl FnOnce(&mut serde_json::Map<String, Value>),
+    ) -> AppResult<()> {
+        // Hold the stable lock for the entire read-modify-publish sequence.
+        // The lock lives in a separate inode; replacing the state file must
+        // never make another server lock a different inode.
+        let _guard = lock_state_file(root)
+            .map_err(|e| AppError::internal("PLUGIN_STATE_LOCK_FAILED", e.to_string()))?;
+        let mut state = self.read_state(root);
+        // read_state() normalizes non-object state to an empty object.
+        change(state.as_object_mut().expect("plugin state object"));
+        let bytes = serde_json::to_vec_pretty(&state)
             .map_err(|e| AppError::internal("PLUGIN_STATE_ERROR", e.to_string()))?;
-        fs::write(path, bytes)?;
+        let mut staged = tempfile::Builder::new().prefix(".plugin-state-").tempfile_in(root)?;
+        staged.write_all(&bytes)?;
+        staged.as_file().sync_all()?;
+        staged.persist(root.join(STATE_NAME)).map_err(|e| AppError::from(e.error))?;
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn lock_state_file(root: &Path) -> std::io::Result<nix::fcntl::Flock<fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    use nix::fcntl::{Flock, FlockArg};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join(STATE_LOCK_NAME))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid plugin lock file"));
+    }
+    Flock::lock(file, FlockArg::LockExclusive)
+        .map_err(|(_, err)| std::io::Error::from_raw_os_error(err as i32))
+}
+
+#[cfg(windows)]
+fn lock_state_file(root: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, LOCKFILE_EXCLUSIVE_LOCK, LockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root.join(STATE_LOCK_NAME))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid plugin lock file"));
+    }
+    // A synchronous handle blocks until the byte-range lock is obtained.
+    // Closing the owned file handle releases it.
+    let mut overlap: OVERLAPPED = unsafe { std::mem::zeroed() };
+    if unsafe { LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut overlap) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -474,6 +544,64 @@ fn expand_tilde(path: &str) -> PathBuf {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn plugin_updates_serialize_across_independent_service_handles() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let first = lock_state_file(&root).unwrap();
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let (done, done_rx) = std::sync::mpsc::channel();
+        let worker_root = root.clone();
+        let worker = std::thread::spawn(move || {
+            let other = PluginService {
+                enabled: true,
+                directories: Vec::new(),
+                plugins: Mutex::new(BTreeMap::new()),
+            };
+            started.send(()).unwrap();
+            other.update_state(&worker_root, |state| {
+                state.insert("python".into(), json!("/some/python"));
+            }).unwrap();
+            done.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+        fs::write(root.join(STATE_NAME), br#"{"active":true}"#).unwrap();
+        drop(first);
+        done_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        let state: Value = serde_json::from_slice(&fs::read(root.join(STATE_NAME)).unwrap()).unwrap();
+        assert_eq!(state, json!({"active": true, "python": "/some/python"}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuring_interpreter_preserves_venv_link_and_active_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("demo");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(MANIFEST_NAME), r#"{"id":"demo","entry":{"backend":{"type":"python"}},"dependencies":{"frontend":{"mode":"bundled"}}}"#).unwrap();
+        let executable = dir.path().join("base-python");
+        fs::write(&executable, "#!/bin/sh\nprintf '%s\n' \"$0\"\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let venv = dir.path().join("venv/bin");
+        fs::create_dir_all(&venv).unwrap();
+        let interpreter = venv.join("python");
+        std::os::unix::fs::symlink(&executable, &interpreter).unwrap();
+
+        let mut settings = Settings::default();
+        settings.plugins.enabled = true;
+        settings.plugins.directories = vec![dir.path().to_path_buf()];
+        let service = PluginService::new(&settings);
+        service.activate("demo").unwrap();
+        let status = service.configure_external_python("demo", interpreter.to_str().unwrap()).unwrap();
+        assert_eq!(status["status"], "frontend_only");
+        assert_eq!(status["frontend_mode"], "bundled");
+        assert_eq!(status["external_python"], interpreter.to_str().unwrap());
+        assert!(service.read_state(&root)["active"].as_bool().unwrap());
+    }
 
     #[test]
     fn configure_external_python_rejects_non_executable_file_without_saving() {

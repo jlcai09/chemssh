@@ -66,6 +66,11 @@ export function getClientId(): string {
   return clientId
 }
 
+export function getLauncherProfileId(): string {
+  if (typeof window === 'undefined') return ''
+  return new URLSearchParams(window.location.search).get('profile_id')?.trim() ?? ''
+}
+
 export function getClientIdSource(): 'launcher' | 'browser' {
   return clientIdSource
 }

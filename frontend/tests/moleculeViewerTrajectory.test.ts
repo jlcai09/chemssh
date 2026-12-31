@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
+import { withLauncherAuthScope } from '../src/api/apiBase.ts'
 import type { StructureBinaryStreamOptions } from '../src/api/structures.ts'
 import type { AseFrame, AseFrameChunk, AsePreviewResponse } from '../src/types/structure.ts'
 import {
@@ -36,7 +37,9 @@ function loadApi(http: Record<string, unknown> = {}, globals: Record<string, unk
   runInNewContext(transpile(apiSource), {
     exports, URLSearchParams, AbortController, DataView, TextDecoder, Uint8Array, Float32Array, Int32Array, Int16Array, performance,
     ...globals,
-    require: (name: string) => name === './http' ? { ApiError: MockApiError, API_BASE: '', ...http } : { elementFromNumber: () => 'H' }
+    require: (name: string) => name === './http'
+      ? { ApiError: MockApiError, API_BASE: '', ...http }
+      : name === './apiBase' ? { withLauncherAuthScope } : { elementFromNumber: () => 'H' }
   })
   return exports
 }

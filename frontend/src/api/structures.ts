@@ -1,3 +1,4 @@
+import { withLauncherAuthScope } from './apiBase'
 import { applyAuthQuery, authHeaders, fetchWithAuthRetry, request, requestBlob } from './http'
 import { API_BASE, ApiError } from './http'
 import type {
@@ -788,7 +789,7 @@ export function streamStructureFrames(
   applyAuthQuery(params)
 
   const url = `${API_BASE}${base}/frames.stream?${params.toString()}`
-  const es = new EventSource(url)
+  const es = new EventSource(withLauncherAuthScope(url))
 
   es.addEventListener('chunk', (event: MessageEvent) => {
     try {

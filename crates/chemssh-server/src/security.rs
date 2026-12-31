@@ -8,8 +8,12 @@ use crate::error::{AppError, AppResult};
 
 static SCRIPT_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]+$").expect("valid regex"));
-static JOB_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]+$").expect("valid regex"));
+// Numeric PBS identifiers (including array parent/subjob/range) and Slurm
+// job IDs (including indexed/grouped arrays). Reject option-like IDs and
+// bracket expressions outside either scheduler's documented syntax.
+static JOB_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[0-9]+(?:\[(?:[0-9]+(?:-[0-9]+(?::[0-9]+)?)?)?\])?(?:\.[A-Za-z0-9][A-Za-z0-9_.-]*)?|[0-9]+_(?:[0-9]+|\[[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*\])(?:\.[A-Za-z0-9][A-Za-z0-9_.-]*)?)$").expect("valid regex")
+});
 static WINDOWS_ABSOLUTE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])").expect("valid regex"));
 
@@ -48,7 +52,7 @@ impl WorkspaceSecurity {
         let Some(raw) = raw_path else {
             return Ok(self.root.clone());
         };
-        let raw_value = raw.trim();
+        let raw_value = raw;
         if raw_value.is_empty() {
             return Ok(self.root.clone());
         }
@@ -208,14 +212,14 @@ pub fn absolute_path_platform(value: &str) -> Option<&'static str> {
 }
 
 fn must_follow_final_component(raw_value: &str, candidate: &Path) -> bool {
-    let trimmed = raw_value.trim_end_matches(['/', '\\']);
+    let trimmed = raw_value.trim_end_matches(std::path::is_separator);
     if trimmed.is_empty()
         || trimmed == "."
         || trimmed == ".."
         || trimmed.ends_with("/.")
-        || trimmed.ends_with("\\.")
+        || (cfg!(windows) && trimmed.ends_with("\\."))
         || trimmed.ends_with("/..")
-        || trimmed.ends_with("\\..")
+        || (cfg!(windows) && trimmed.ends_with("\\.."))
     {
         return true;
     }

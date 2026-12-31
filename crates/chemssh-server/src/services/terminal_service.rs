@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::config::Settings;
 use crate::error::{AppError, AppResult};
+use crate::middleware::ActiveRequestGuard;
 use crate::security::WorkspaceSecurity;
 use crate::services::launcher_proxy::{PROXY_ENV_KEYS, load_launcher_proxy};
 
@@ -27,7 +28,19 @@ pub const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_JS_SAFE_INT: u64 = (1u64 << 53) - 1;
 const MAX_CONTROL_MARKER_BUFFER_BYTES: usize = 256 * 1024;
 const MAX_STARTUP_BUFFER_EVENTS: usize = 1024;
+// Reserve room for the entire bounded startup backlog plus its exit event.
+pub const TERMINAL_EVENT_CAPACITY: usize = MAX_STARTUP_BUFFER_EVENTS + 1;
 const MAX_STARTUP_BUFFER_BYTES: usize = 256 * 1024;
+const EXIT_REPLAY_WINDOW: Duration = Duration::from_secs(10);
+const FIRST_ATTACH_GRACE: Duration = Duration::from_secs(60);
+const REATTACH_GRACE: Duration = Duration::from_secs(5 * 60);
+const TERMINAL_REAP_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TerminalAttachError {
+    Unavailable,
+    Attached,
+}
 
 const ZMODEM_SIGNATURES: &[&str] = &[
     "rz waiting to receive",
@@ -448,7 +461,7 @@ fn create_transfer_shim_dir(
             for (cmd_name, direction) in [("rz.cmd", "upload"), ("sz.cmd", "download")] {
                 let script_path = dir.path().join(cmd_name);
                 let content = format!(
-                    "@echo off\r\nif defined CHEMSSH_TRANSFER_EXECUTABLE (\r\n    \"%CHEMSSH_TRANSFER_EXECUTABLE%\" --terminal-transfer-shim {direction} \"{dir_str}\" %*\r\n    exit /b %ERRORLEVEL%\r\n)\r\necho chemssh transfer shim executable not available 1>&2\r\nexit /b 1\r\n"
+                    "@echo off\r\nif not defined CHEMSSH_TRANSFER_EXECUTABLE goto :missing\r\n\"%CHEMSSH_TRANSFER_EXECUTABLE%\" --terminal-transfer-shim {direction} \"{dir_str}\" %*\r\nexit /b %ERRORLEVEL%\r\n:missing\r\necho chemssh transfer shim executable not available 1>&2\r\nexit /b 1\r\n"
                 );
                 let _ = fs::write(&script_path, content);
             }
@@ -456,6 +469,69 @@ fn create_transfer_shim_dir(
     }
 
     Some((dir, exe))
+}
+
+// A scoped PATH helper receives actual argv, never terminal keystrokes.
+#[cfg(unix)]
+fn install_tmux_startup_shim(
+    dir: &Path,
+    shell: &str,
+    startup: Option<&str>,
+    load_bash_profile: bool,
+) -> AppResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let startup = startup.unwrap_or_default();
+    let (pane, init) = if shell_is_fish(shell) {
+        (
+            r#"exec "$CHEMSSH_TMUX_SHELL" -l -i --init-command 'eval "$CHEMSSH_TMUX_STARTUP"; set -e CHEMSSH_TMUX_STARTUP'"#,
+            startup.to_string(),
+        )
+    } else if shell_is_bash(shell) {
+        let profile = if load_bash_profile {
+            r#"if [[ -r /etc/profile ]]; then source /etc/profile; fi
+for _profile in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+    if [[ -r "$_profile" ]]; then source "$_profile"; break; fi
+done
+if [[ ! -r "$HOME/.bash_profile" && ! -r "$HOME/.bash_login" && ! -r "$HOME/.profile" && -r "$HOME/.bashrc" ]]; then source "$HOME/.bashrc"; fi
+unset _profile"#
+        } else {
+            r#"[ ! -r "$HOME/.bashrc" ] || . "$HOME/.bashrc""#
+        };
+        (
+            r#"exec "$CHEMSSH_TMUX_SHELL" -c 'exec "$CHEMSSH_TMUX_SHELL" --rcfile <(printf "%s\n" "$CHEMSSH_TMUX_STARTUP" "unset CHEMSSH_TMUX_STARTUP") -i'"#,
+            format!("{profile}\n{startup}"),
+        )
+    } else if shell_basename_lower(shell) == "zsh" {
+        (include_str!("tmux_zsh_pane.sh"), startup.to_string())
+    } else if matches!(shell_basename_lower(shell).as_str(), "sh" | "dash" | "ksh") {
+        (
+            r#"tmp=$(mktemp "${TMPDIR:-/tmp}/chemssh-tmux-init.XXXXXXXX") || exit 1
+printf '%s\n' 'rm -f "$CHEMSSH_TMUX_RCFILE"; unset CHEMSSH_TMUX_RCFILE; if [ -n "$CHEMSSH_TMUX_PREVIOUS_ENV" ]; then ENV="$CHEMSSH_TMUX_PREVIOUS_ENV"; export ENV; [ ! -r "$ENV" ] || . "$ENV"; else unset ENV; fi' "$CHEMSSH_TMUX_STARTUP" 'unset CHEMSSH_TMUX_STARTUP CHEMSSH_TMUX_PREVIOUS_ENV' > "$tmp" || { rm -f "$tmp"; exit 1; }
+export CHEMSSH_TMUX_RCFILE="$tmp" CHEMSSH_TMUX_PREVIOUS_ENV="${ENV:-}" ENV="$tmp"
+exec "$CHEMSSH_TMUX_SHELL" -l -i"#,
+            startup.to_string(),
+        )
+    } else if startup.is_empty() {
+        (r#"exec "$CHEMSSH_TMUX_SHELL" -l -i"#, String::new())
+    } else {
+        ("", String::new())
+    };
+    let pane = if pane.is_empty() {
+        String::new()
+    } else {
+        format!("export SHELL=\"$CHEMSSH_TMUX_SHELL\"\n{pane}")
+    };
+    let content = format!(
+        "#!/bin/sh\nchemssh_shell={}\nchemssh_startup={}\nchemssh_pane={}\n{}",
+        shell_single_quote(shell),
+        shell_single_quote(&init),
+        shell_single_quote(&pane),
+        include_str!("tmux_startup.sh"),
+    );
+    let path = dir.join("tmux");
+    fs::write(&path, content)
+        .and_then(|_| fs::set_permissions(&path, fs::Permissions::from_mode(0o755)))
+        .map_err(|_| AppError::internal("PTY_INIT_FAILED", "Cannot write tmux startup helper"))
 }
 
 #[cfg(any(unix, test))]
@@ -607,11 +683,15 @@ struct SessionProtocolState {
     queued_cwd_id: Option<u64>,
     active_transfers: HashMap<String, TerminalTransferRequest>,
     utf8: Utf8StreamDecoder,
-    event_tx: Option<mpsc::UnboundedSender<TerminalEvent>>,
+    event_tx: Option<mpsc::Sender<TerminalEvent>>,
     startup_events: VecDeque<TerminalEvent>,
     startup_bytes: usize,
     exited: Option<Option<i32>>,
     clients: usize,
+    closing_after_detach: bool,
+    unattached_until: Option<Instant>,
+    active_guard: Option<ActiveRequestGuard>,
+    exited_at: Option<Instant>,
     last_active_at: String,
 }
 
@@ -633,6 +713,10 @@ impl SessionProtocolState {
             startup_bytes: 0,
             exited: None,
             clients: 0,
+            closing_after_detach: false,
+            unattached_until: Some(Instant::now() + FIRST_ATTACH_GRACE),
+            active_guard: None,
+            exited_at: None,
             last_active_at: created_at,
         }
     }
@@ -641,14 +725,88 @@ impl SessionProtocolState {
         self.last_active_at = chrono::Utc::now().to_rfc3339();
     }
 
-    fn emit(&mut self, ev: TerminalEvent) {
-        if let Some(tx) = &self.event_tx {
-            let _ = tx.send(ev);
+    fn try_attach(&mut self, tx: mpsc::Sender<TerminalEvent>) -> Result<(), TerminalAttachError> {
+        if self.closing_after_detach || self.unattached_expired(Instant::now()) {
+            return Err(TerminalAttachError::Unavailable);
+        }
+        let replay_events = self.startup_events.len() + usize::from(self.exited.is_some());
+        if self.clients > 0 || tx.capacity() < replay_events {
+            return Err(TerminalAttachError::Attached);
+        }
+        self.clients = 1;
+        self.unattached_until = None;
+        self.touch();
+        while let Some(ev) = self.startup_events.pop_front() {
+            if tx.try_send(ev).is_err() {
+                // Fail the connection rather than silently continuing with missing output.
+                self.startup_events.clear();
+                break;
+            }
+        }
+        self.startup_bytes = 0;
+        if let Some(code) = self.exited {
+            let _ = tx.try_send(TerminalEvent::Exit(code));
+        } else {
+            self.event_tx = Some(tx);
+        }
+        Ok(())
+    }
+
+    fn unattached_expired(&self, now: Instant) -> bool {
+        self.clients == 0
+            && (self.unattached_until.is_some_and(|deadline| now >= deadline)
+                || self.exited_at.is_some_and(|time| {
+                    now.saturating_duration_since(time) >= EXIT_REPLAY_WINDOW
+                }))
+    }
+
+    fn claim_for_reap(&mut self, now: Instant) -> bool {
+        // Read the current lease and seal it in the same critical section as
+        // attach/detach. A stale sweep cannot expire a newer attachment or lease.
+        if !self.closing_after_detach && !self.unattached_expired(now) {
+            return false;
+        }
+        self.closing_after_detach = true;
+        true
+    }
+
+    fn detach(&mut self) {
+        if self.clients == 0 {
             return;
         }
+        self.clients = 0;
+        self.event_tx = None;
+        self.unattached_until = Some(Instant::now() + REATTACH_GRACE);
+        self.touch();
+    }
+
+    fn seal(&mut self) {
+        self.closing_after_detach = true;
+        self.clients = 0;
+        self.event_tx = None;
+        self.unattached_until = None;
+        self.active_guard.take();
+    }
+
+    // A full channel is temporary backpressure, not loss of the attachment.
+    // Only the PTY reader publishes events; it can wait outside the state mutex.
+    fn prepare_event(
+        &mut self,
+        mut ev: TerminalEvent,
+    ) -> Option<(mpsc::Sender<TerminalEvent>, TerminalEvent)> {
+        if self.closing_after_detach {
+            return None;
+        }
+        if let Some(tx) = &self.event_tx {
+            match tx.try_send(ev) {
+                Ok(()) => return None,
+                Err(mpsc::error::TrySendError::Full(ev)) => return Some((tx.clone(), ev)),
+                Err(mpsc::error::TrySendError::Closed(unsent)) => ev = unsent,
+            }
+        }
+        // Exit is replayed from the stored exit status, not queued twice.
         if matches!(ev, TerminalEvent::Exit(_)) {
-            self.startup_events.push_back(ev);
-            return;
+            return None;
         }
         let approx_bytes = match &ev {
             TerminalEvent::Output(b) => b.len(),
@@ -669,6 +827,7 @@ impl SessionProtocolState {
         }
         self.startup_bytes += approx_bytes;
         self.startup_events.push_back(ev);
+        None
     }
 
     fn note_user_input(&mut self, data: &str) {
@@ -683,6 +842,12 @@ impl SessionProtocolState {
             }
         }
         if command_count > 0 {
+            if self.native_zmodem_intercepted {
+                // The recognized prompt has returned and a new command was entered.
+                // Do not re-intercept fragments of the prior transfer's signature.
+                self.native_zmodem_intercepted = false;
+                self.zmodem_signature_buffer.clear();
+            }
             self.entered_command_count += command_count;
             self.shell_prompt_ready = false;
         }
@@ -1159,6 +1324,20 @@ fn write_transfer_ack(
     Ok(())
 }
 
+// Run this only on the dedicated PTY reader thread. If the receiver goes
+// away while waiting, pass the unsent event through the current attachment
+// again or place it in the bounded, detached replay buffer.
+fn deliver_terminal_event(state: &Mutex<SessionProtocolState>, mut event: TerminalEvent) {
+    loop {
+        let pending = state.lock().unwrap_or_else(|e| e.into_inner()).prepare_event(event);
+        let Some((tx, pending)) = pending else { return };
+        match tx.blocking_send(pending) {
+            Ok(()) => return,
+            Err(mpsc::error::SendError(unsent)) => event = unsent,
+        }
+    }
+}
+
 // =============================================================================
 // Unix PTY backend (openpty + O_NONBLOCK + poll + TIOCSWINSZ + setsid/TIOCSCTTY)
 // =============================================================================
@@ -1167,7 +1346,7 @@ fn write_transfer_ack(
 mod platform {
     use super::*;
     use std::fs::File;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 
@@ -1401,31 +1580,27 @@ mod platform {
             ))
         }
 
-        pub fn try_attach(&self, tx: mpsc::UnboundedSender<TerminalEvent>) -> bool {
+        pub fn try_attach(&self, tx: mpsc::Sender<TerminalEvent>) -> Result<(), TerminalAttachError> {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.clients > 0 {
-                return false;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TerminalAttachError::Unavailable);
             }
-            st.clients = 1;
-            st.touch();
-            while let Some(ev) = st.startup_events.pop_front() {
-                let _ = tx.send(ev);
-            }
-            st.startup_bytes = 0;
-            if let Some(code) = st.exited {
-                let _ = tx.send(TerminalEvent::Exit(code));
-            } else {
-                st.event_tx = Some(tx);
-            }
-            true
+            st.try_attach(tx)
         }
 
-        pub fn detach(&self) -> usize {
+        pub fn detach(&self) {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).detach();
+        }
+
+        pub fn hold_until_exit(&self, guard: ActiveRequestGuard) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.clients = st.clients.saturating_sub(1);
-            st.event_tx = None;
-            st.touch();
-            st.clients
+            if st.exited.is_none() && !st.closing_after_detach {
+                st.active_guard = Some(guard);
+            }
+        }
+
+        pub(super) fn claim_for_reap(&self, now: Instant) -> bool {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).claim_for_reap(now)
         }
 
         pub fn is_alive(&self) -> bool {
@@ -1468,28 +1643,48 @@ mod platform {
                 return;
             }
             let shim_dir = self.shim_dir.as_ref().map(|d| d.path());
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .expire_transfers(shim_dir, true);
-            let _ = kill(self.pid, Signal::SIGHUP);
-            let _ = kill(self.pid, Signal::SIGTERM);
-            if let Ok(mut child) = self.child.lock() {
-                for _ in 0..10 {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.seal();
+                st.expire_transfers(shim_dir, true);
             }
+            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            terminate_child(&mut child, |pid, sig| {
+                let _ = kill(Pid::from_raw(pid as i32), sig);
+            });
         }
+    }
+
+    // The caller holds the child mutex across liveness check, signal, and
+    // eventual reap. If the OS exits the child after try_wait(None), the PID
+    // cannot be reused until the child is reaped under this same mutex.
+    fn terminate_child(child: &mut Child, mut signal: impl FnMut(u32, Signal)) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        signal(child.id(), Signal::SIGHUP);
+        signal(child.id(), Signal::SIGTERM);
+        for _ in 0..10 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn terminal_close_never_signals_reaped_child() {
+        let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        assert!(child.wait().unwrap().success());
+        terminate_child(&mut child, |_, _| panic!("signaled a reaped child"));
     }
 
     impl Drop for TerminalSession {
         fn drop(&mut self) {
-            let _ = kill(self.pid, Signal::SIGHUP);
+            self.close();
             if let Some(dir) = self.shim_dir.take() {
                 let _ = dir.close();
             }
@@ -1504,6 +1699,7 @@ mod platform {
         cwd: &Path,
         shell_override: Option<&str>,
         startup_command: Option<&str>,
+        apply_to_tmux: bool,
         rows: u16,
         cols: u16,
         vim_compatibility: bool,
@@ -1518,24 +1714,25 @@ mod platform {
         let pty = openpty(Some(&ws), None)
             .map_err(|e| AppError::internal("PTY_ERROR", format!("openpty failed: {e}")))?;
 
+        // openpty opens two descriptors; flag both originals and clone with
+        // CLOEXEC so spawned shells only inherit the three stdio descriptors.
+        for fd in [pty.master.as_raw_fd(), pty.slave.as_raw_fd()] {
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
         let master_fd = pty.master.as_raw_fd();
         let flags = unsafe { libc::fcntl(master_fd, libc::F_GETFL) };
         if flags >= 0 {
             let _ = unsafe { libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
         }
-        let master_dup_fd = unsafe { libc::dup(master_fd) };
-        if master_dup_fd < 0 {
-            return Err(AppError::internal("PTY_ERROR", "dup(master) failed"));
-        }
-        let master_read = unsafe { File::from_raw_fd(pty.master.as_raw_fd()) };
-        std::mem::forget(pty.master);
-        let master_write = unsafe { File::from_raw_fd(master_dup_fd) };
-
+        let master_write = File::from(pty.master.as_fd().try_clone_to_owned()?);
+        let master_read = File::from(pty.master);
         let slave_fd: OwnedFd = pty.slave;
         let slave_raw = slave_fd.as_raw_fd();
-        let slave_in = unsafe { Stdio::from_raw_fd(libc::dup(slave_raw)) };
-        let slave_out = unsafe { Stdio::from_raw_fd(libc::dup(slave_raw)) };
-        let slave_err = unsafe { Stdio::from_raw_fd(libc::dup(slave_raw)) };
+        let slave_in = Stdio::from(slave_fd.as_fd().try_clone_to_owned()?);
+        let slave_out = Stdio::from(slave_fd.as_fd().try_clone_to_owned()?);
+        let slave_err = Stdio::from(slave_fd.as_fd().try_clone_to_owned()?);
 
         let shell = default_shell(shell_override.or(settings.terminal.shell.as_deref()));
         let shim_bundle = create_transfer_shim_dir(vim_compatibility);
@@ -1543,6 +1740,18 @@ mod platform {
             Some((d, e)) => (Some(d), e),
             None => (None, None),
         };
+
+        if apply_to_tmux {
+            let dir = shim_dir.as_ref().ok_or_else(|| {
+                AppError::internal("PTY_INIT_FAILED", "Cannot prepare tmux startup helper")
+            })?;
+            install_tmux_startup_shim(
+                dir.path(),
+                &shell,
+                startup_command,
+                settings.terminal.load_bash_profile,
+            )?;
+        }
 
         let mut cmd = Command::new(&shell);
         cmd.current_dir(cwd)
@@ -1688,12 +1897,11 @@ mod platform {
                                             message: err.message,
                                         }
                                     };
-                                    s.state.lock().unwrap_or_else(|e| e.into_inner()).emit(ev);
+                                    deliver_terminal_event(&s.state, ev);
                                 }
                             }
-                            let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                             for ev in events {
-                                st.emit(ev);
+                                deliver_terminal_event(&s.state, ev);
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1707,20 +1915,26 @@ mod platform {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .flush_utf8_tail(&s.security);
-                    let exit_code = s
-                        .child
-                        .lock()
-                        .ok()
-                        .and_then(|mut c| c.wait().ok())
-                        .and_then(|st| st.code());
+                    let exit_code = loop {
+                        let status = s.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
+                        match status {
+                            Ok(Some(status)) => break status.code(),
+                            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                            Err(_) => break None,
+                        }
+                    };
                     let shim_dir = s.shim_dir.as_ref().map(|d| d.path());
-                    let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.expire_transfers(shim_dir, true);
                     for ev in tail_events {
-                        st.emit(ev);
+                        deliver_terminal_event(&s.state, ev);
                     }
-                    st.exited = Some(exit_code);
-                    st.emit(TerminalEvent::Exit(exit_code));
+                    {
+                        let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.expire_transfers(shim_dir, true);
+                        st.exited = Some(exit_code);
+                        st.exited_at = Some(Instant::now());
+                        st.active_guard.take();
+                    }
+                    deliver_terminal_event(&s.state, TerminalEvent::Exit(exit_code));
                 }
             })
             .map_err(|e| AppError::internal("PTY_THREAD_ERROR", e.to_string()))?;
@@ -1758,7 +1972,7 @@ mod platform {
 
     struct WriteWorkerState {
         tx: Option<std::sync::mpsc::SyncSender<WriteRequest>>,
-        in_flight: bool,
+        in_flight: Arc<AtomicBool>,
     }
 
     pub struct TerminalSession {
@@ -1792,8 +2006,8 @@ mod platform {
         fn write_bytes_with_timeout(&self, data: &[u8]) -> AppResult<()> {
             let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
             {
-                let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.in_flight {
+                let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.in_flight.load(Ordering::Acquire) {
                     return Err(AppError::new(
                         "TERMINAL_WRITE_TIMEOUT",
                         "Terminal input timed out; session remains active",
@@ -1806,6 +2020,7 @@ mod platform {
                         "Terminal session is closed",
                     ));
                 };
+                guard.in_flight.store(true, Ordering::Release);
                 if tx
                     .try_send(WriteRequest {
                         data: data.to_vec(),
@@ -1813,32 +2028,22 @@ mod platform {
                     })
                     .is_err()
                 {
+                    guard.in_flight.store(false, Ordering::Release);
                     return Err(AppError::new(
                         "TERMINAL_WRITE_TIMEOUT",
                         "Terminal input timed out; session remains active",
                         axum::http::StatusCode::REQUEST_TIMEOUT,
                     ));
                 }
-                guard.in_flight = true;
             }
             match reply_rx.recv_timeout(PTY_WRITE_TIMEOUT) {
-                Ok(res) => {
-                    self.writer
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .in_flight = false;
-                    res.map_err(AppError::from)
-                }
+                Ok(res) => res.map_err(AppError::from),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(AppError::new(
                     "TERMINAL_WRITE_TIMEOUT",
                     "Terminal input timed out; session remains active",
                     axum::http::StatusCode::REQUEST_TIMEOUT,
                 )),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    self.writer
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .in_flight = false;
                     Err(AppError::bad_request(
                         "TERMINAL_CLOSED",
                         "Terminal session is closed",
@@ -1923,31 +2128,27 @@ mod platform {
             ))
         }
 
-        pub fn try_attach(&self, tx: mpsc::UnboundedSender<TerminalEvent>) -> bool {
+        pub fn try_attach(&self, tx: mpsc::Sender<TerminalEvent>) -> Result<(), TerminalAttachError> {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.clients > 0 {
-                return false;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TerminalAttachError::Unavailable);
             }
-            st.clients = 1;
-            st.touch();
-            while let Some(ev) = st.startup_events.pop_front() {
-                let _ = tx.send(ev);
-            }
-            st.startup_bytes = 0;
-            if let Some(code) = st.exited {
-                let _ = tx.send(TerminalEvent::Exit(code));
-            } else {
-                st.event_tx = Some(tx);
-            }
-            true
+            st.try_attach(tx)
         }
 
-        pub fn detach(&self) -> usize {
+        pub fn detach(&self) {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).detach();
+        }
+
+        pub fn hold_until_exit(&self, guard: ActiveRequestGuard) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.clients = st.clients.saturating_sub(1);
-            st.event_tx = None;
-            st.touch();
-            st.clients
+            if st.exited.is_none() && !st.closing_after_detach {
+                st.active_guard = Some(guard);
+            }
+        }
+
+        pub(super) fn claim_for_reap(&self, now: Instant) -> bool {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).claim_for_reap(now)
         }
 
         pub fn is_alive(&self) -> bool {
@@ -1990,10 +2191,11 @@ mod platform {
                 return;
             }
             let shim_dir = self.shim_dir.as_ref().map(|d| d.path());
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .expire_transfers(shim_dir, true);
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.seal();
+                st.expire_transfers(shim_dir, true);
+            }
             {
                 let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = writer.tx.take();
@@ -2094,11 +2296,13 @@ mod platform {
         cwd: &Path,
         shell_override: Option<&str>,
         startup_command: Option<&str>,
+        apply_to_tmux: bool,
         rows: u16,
         cols: u16,
         vim_compatibility: bool,
         security: WorkspaceSecurity,
     ) -> AppResult<Arc<TerminalSession>> {
+        let _ = apply_to_tmux; // tmux integration is Unix-only.
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -2165,12 +2369,17 @@ mod platform {
             .map_err(|e| AppError::internal("PTY_ERROR", format!("ConPTY writer failed: {e}")))?;
 
         let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<WriteRequest>(1);
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let worker_busy = Arc::clone(&in_flight);
         let thread_label = &session_id[..session_id.len().min(12)];
         std::thread::Builder::new()
             .name(format!("chemssh-pty-w-{thread_label}"))
             .spawn(move || {
                 while let Ok(req) = write_rx.recv() {
                     let res = writer.write_all(&req.data).and_then(|_| writer.flush());
+                    // The waiting request may have timed out, but later input can
+                    // proceed as soon as the actual write finishes.
+                    worker_busy.store(false, Ordering::Release);
                     let _ = req.reply.send(res);
                 }
             })
@@ -2188,7 +2397,7 @@ mod platform {
             master: Mutex::new(Some(pair.master)),
             writer: Mutex::new(WriteWorkerState {
                 tx: Some(write_tx),
-                in_flight: false,
+                in_flight,
             }),
             child: Mutex::new(child),
             reader_done: reader_done.clone(),
@@ -2223,12 +2432,11 @@ mod platform {
                                         code: err.code,
                                         message: err.message,
                                     };
-                                    s.state.lock().unwrap_or_else(|e| e.into_inner()).emit(ev);
+                                    deliver_terminal_event(&s.state, ev);
                                 }
                             }
-                            let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                             for ev in events {
-                                st.emit(ev);
+                                deliver_terminal_event(&s.state, ev);
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -2257,13 +2465,17 @@ mod platform {
                         }
                     }
                     let shim_dir = s.shim_dir.as_ref().map(|d| d.path());
-                    let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.expire_transfers(shim_dir, true);
                     for ev in tail_events {
-                        st.emit(ev);
+                        deliver_terminal_event(&s.state, ev);
                     }
-                    st.exited = Some(exit_code);
-                    st.emit(TerminalEvent::Exit(exit_code));
+                    {
+                        let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.expire_transfers(shim_dir, true);
+                        st.exited = Some(exit_code);
+                        st.exited_at = Some(Instant::now());
+                        st.active_guard.take();
+                    }
+                    deliver_terminal_event(&s.state, TerminalEvent::Exit(exit_code));
                 }
             })
             .map_err(|e| AppError::internal("PTY_THREAD_ERROR", e.to_string()))?;
@@ -2277,33 +2489,92 @@ pub use platform::TerminalSession;
 #[derive(Debug)]
 pub struct TerminalManager {
     sessions: Mutex<HashMap<String, Arc<TerminalSession>>>,
+    pending_sessions: Mutex<HashMap<String, usize>>,
     max_sessions: usize,
     effective_port: u16,
+    reaper_started: AtomicBool,
+}
+
+struct PendingTerminalSession<'a> {
+    pending: &'a Mutex<HashMap<String, usize>>,
+    client_id: &'a str,
+}
+
+impl Drop for PendingTerminalSession<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = pending.get_mut(self.client_id) {
+            *count -= 1;
+            if *count == 0 {
+                pending.remove(self.client_id);
+            }
+        }
+    }
 }
 
 impl TerminalManager {
     pub fn new(max_sessions: usize, effective_port: u16) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            pending_sessions: Mutex::new(HashMap::new()),
             max_sessions: max_sessions.max(1),
             effective_port,
+            reaper_started: AtomicBool::new(false),
         }
     }
 
-    fn prune_dead_unattached(&self) {
-        let dead: Vec<Arc<TerminalSession>> = {
+    pub fn ensure_reaper(self: &Arc<Self>) {
+        if self.reaper_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let manager = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(TERMINAL_REAP_INTERVAL).await;
+                let Some(manager) = manager.upgrade() else {
+                    break;
+                };
+                // PTY teardown may block; do not hold the runtime or the
+                // manager map lock while waiting for the child process.
+                let _ = tokio::task::spawn_blocking(move || {
+                    manager.reap_unattached(Instant::now());
+                })
+                .await;
+            }
+        });
+    }
+
+    fn reserve_session<'a>(&'a self, client_id: &'a str) -> AppResult<PendingTerminalSession<'a>> {
+        // Always acquire the live-session lock before the reservation lock.
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let owned = sessions.values().filter(|s| s.client_id == client_id).count();
+        let reserved = pending.get(client_id).copied().unwrap_or_default();
+        if owned + reserved >= self.max_sessions {
+            return Err(AppError::new(
+                "TERMINAL_LIMIT_REACHED",
+                format!("Maximum terminal sessions ({}) reached for this client", self.max_sessions),
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+            ));
+        }
+        pending.insert(client_id.to_owned(), reserved + 1);
+        Ok(PendingTerminalSession { pending: &self.pending_sessions, client_id })
+    }
+
+    fn reap_unattached(&self, now: Instant) {
+        let expired: Vec<Arc<TerminalSession>> = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let dead_ids: Vec<String> = guard
+            let expired_ids: Vec<String> = guard
                 .iter()
-                .filter(|(_, s)| !s.is_alive() && s.clients() == 0)
+                .filter(|(_, s)| s.claim_for_reap(now))
                 .map(|(id, _)| id.clone())
                 .collect();
-            dead_ids
+            expired_ids
                 .into_iter()
                 .filter_map(|id| guard.remove(&id))
                 .collect()
         };
-        for s in dead {
+        for s in expired {
             s.close();
         }
     }
@@ -2316,6 +2587,7 @@ impl TerminalManager {
         cwd: &Path,
         shell_override: Option<&str>,
         startup_command: Option<&str>,
+        apply_to_tmux: bool,
         rows: u16,
         cols: u16,
         vim_compatibility: bool,
@@ -2334,21 +2606,8 @@ impl TerminalManager {
             ));
         }
         let startup_command = normalize_startup_command(startup_command)?;
-        self.prune_dead_unattached();
-        {
-            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let owned = guard.values().filter(|s| s.client_id == client_id).count();
-            if owned >= self.max_sessions {
-                return Err(AppError::new(
-                    "TERMINAL_LIMIT_REACHED",
-                    format!(
-                        "Maximum terminal sessions ({}) reached for this client",
-                        self.max_sessions
-                    ),
-                    axum::http::StatusCode::TOO_MANY_REQUESTS,
-                ));
-            }
-        }
+        self.reap_unattached(Instant::now());
+        let reservation = self.reserve_session(client_id)?;
 
         let session_id = format!("term_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let session = platform::spawn_platform_session(
@@ -2359,6 +2618,7 @@ impl TerminalManager {
             cwd,
             shell_override,
             startup_command.as_deref(),
+            apply_to_tmux,
             rows,
             cols,
             vim_compatibility,
@@ -2381,16 +2641,15 @@ impl TerminalManager {
             }
         }
 
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id, session.clone());
-
+        {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.insert(session_id, session.clone());
+            drop(reservation);
+        }
         Ok(session)
     }
 
     pub fn get_owned(&self, id: &str, client_id: &str) -> AppResult<Arc<TerminalSession>> {
-        self.prune_dead_unattached();
         let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         match guard.get(id) {
             Some(s) if s.client_id == client_id => Ok(s.clone()),
@@ -2402,7 +2661,6 @@ impl TerminalManager {
     }
 
     pub fn list_for_client(&self, client_id: &str) -> Vec<Value> {
-        self.prune_dead_unattached();
         let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut sessions: Vec<Arc<TerminalSession>> = guard
             .values()
@@ -2441,12 +2699,12 @@ impl TerminalManager {
     }
 
     pub fn remove(&self, id: &str) {
-        if let Some(session) = self
+        let session = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(id)
-        {
+            .remove(id);
+        if let Some(session) = session {
             session.close();
         }
     }
@@ -2663,6 +2921,107 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_terminal_reservations_enforce_per_client_limit() {
+        let manager = TerminalManager::new(1, 12345);
+        let reservation = manager.reserve_session("first").unwrap();
+        assert_eq!(
+            manager.reserve_session("first").err().unwrap().code,
+            "TERMINAL_LIMIT_REACHED"
+        );
+        assert!(manager.reserve_session("second").is_ok());
+        drop(reservation);
+        assert!(manager.reserve_session("first").is_ok());
+    }
+
+    #[test]
+    fn sweep_only_claims_the_current_expired_unattached_lease() {
+        let mut st = SessionProtocolState::new(PathBuf::from("."), String::new());
+        let initial_deadline = st.unattached_until.unwrap();
+        assert!(st.try_attach(mpsc::channel(1).0).is_ok());
+        assert!(!st.claim_for_reap(initial_deadline));
+
+        st.detach();
+        let reconnect_deadline = st.unattached_until.unwrap();
+        assert!(reconnect_deadline > initial_deadline);
+        assert!(!st.claim_for_reap(initial_deadline));
+        assert!(st.try_attach(mpsc::channel(1).0).is_ok());
+        assert!(!st.claim_for_reap(reconnect_deadline));
+
+        st.detach();
+        let new_deadline = st.unattached_until.unwrap();
+        assert!(st.claim_for_reap(new_deadline));
+        assert_eq!(
+            st.try_attach(mpsc::channel(1).0),
+            Err(TerminalAttachError::Unavailable)
+        );
+
+        let mut never_attached = SessionProtocolState::new(PathBuf::from("."), String::new());
+        never_attached.unattached_until = Some(Instant::now());
+        assert_eq!(
+            never_attached.try_attach(mpsc::channel(1).0),
+            Err(TerminalAttachError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn terminal_queue_backpressures_without_holding_state_or_dropping_output() {
+        let state = Arc::new(Mutex::new(SessionProtocolState::new(PathBuf::from("."), String::new())));
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(state.lock().unwrap().try_attach(tx).is_ok());
+        let (filled, wait_filled) = std::sync::mpsc::channel();
+        let producer = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                deliver_terminal_event(&state, TerminalEvent::Output(vec![1]));
+                filled.send(()).unwrap();
+                deliver_terminal_event(&state, TerminalEvent::Output(vec![2]));
+            })
+        };
+        wait_filled.recv().unwrap();
+        assert_eq!(state.lock().unwrap().clients, 1);
+        assert!(matches!(rx.blocking_recv().unwrap(), TerminalEvent::Output(bytes) if bytes == [1]));
+        assert!(matches!(rx.blocking_recv().unwrap(), TerminalEvent::Output(bytes) if bytes == [2]));
+        producer.join().unwrap();
+        let mut st = state.lock().unwrap();
+        st.detach();
+        assert!(st.try_attach(mpsc::channel(1).0).is_ok());
+        st.seal();
+        assert_eq!(st.try_attach(mpsc::channel(1).0), Err(TerminalAttachError::Unavailable));
+    }
+
+    #[test]
+    fn terminal_detach_during_backpressure_replays_unsent_output() {
+        let state = Arc::new(Mutex::new(SessionProtocolState::new(PathBuf::from("."), String::new())));
+        let (tx, rx) = mpsc::channel(1);
+        assert!(state.lock().unwrap().try_attach(tx).is_ok());
+        deliver_terminal_event(&state, TerminalEvent::Output(vec![1]));
+        let producer = {
+            let state = state.clone();
+            std::thread::spawn(move || deliver_terminal_event(&state, TerminalEvent::Output(vec![2])))
+        };
+        drop(rx);
+        state.lock().unwrap().detach();
+        producer.join().unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(state.lock().unwrap().try_attach(tx).is_ok());
+        assert!(matches!(rx.blocking_recv().unwrap(), TerminalEvent::Output(bytes) if bytes == [2]));
+    }
+
+    #[test]
+    fn exited_terminal_replays_startup_output_and_exit_once() {
+        let mut state = SessionProtocolState::new(PathBuf::from("."), String::new());
+        assert!(state.prepare_event(TerminalEvent::Output(b"startup error".to_vec())).is_none());
+        state.exited = Some(Some(1));
+        assert!(state.prepare_event(TerminalEvent::Exit(Some(1))).is_none());
+        assert!(!state.unattached_expired(Instant::now()));
+        let (tx, mut rx) = mpsc::channel(TERMINAL_EVENT_CAPACITY);
+        assert!(state.try_attach(tx).is_ok());
+        assert!(matches!(rx.try_recv().unwrap(), TerminalEvent::Output(bytes) if bytes == b"startup error"));
+        assert!(matches!(rx.try_recv().unwrap(), TerminalEvent::Exit(Some(1))));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+    }
+
+    #[test]
     fn bash_rcfile_loads_login_profile_before_prompt_and_proxy() {
         let mut env = HashMap::new();
         env.insert(
@@ -2846,6 +3205,104 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn terminal_transport_detach_preserves_live_pty_and_idle_guard() {
+        use crate::middleware::IdleShutdownManager;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let mut settings = Settings::default();
+        settings.terminal.enabled = true;
+        let manager = TerminalManager::new(1, 0);
+        let idle = Arc::new(IdleShutdownManager::new(1));
+        let session = manager.create_session(
+            &settings, "test", cwd, Some("sh"), None, false,
+            24, 80, false, WorkspaceSecurity::new(cwd, false),
+        ).unwrap();
+        session.hold_until_exit(idle.begin_request());
+        let (tx, rx) = mpsc::channel(TERMINAL_EVENT_CAPACITY);
+        assert!(session.try_attach(tx).is_ok());
+        session.detach();
+        drop(rx);
+        assert!(session.is_alive());
+        assert_eq!(idle.active_requests(), 1);
+
+        let (tx, _rx) = mpsc::channel(TERMINAL_EVENT_CAPACITY);
+        let attached = manager.get_owned(&session.id, "test").unwrap();
+        assert!(Arc::ptr_eq(&attached, &session));
+        assert!(attached.try_attach(tx).is_ok());
+        attached.write_input(b"echo alive > after-reattach\r").unwrap();
+        let marker = cwd.join("after-reattach");
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        manager.remove_owned(&session.id, "test").unwrap();
+        assert_eq!(fs::read_to_string(marker).unwrap(), "alive\n");
+        assert!(!session.is_alive());
+        assert_eq!(idle.active_requests(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_reuses_quota_and_lost_creates_expire_with_idle_guard() {
+        use crate::middleware::IdleShutdownManager;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let mut settings = Settings::default();
+        settings.terminal.enabled = true;
+        let manager = TerminalManager::new(1, 0);
+        let idle = Arc::new(IdleShutdownManager::new(1));
+        let create = || {
+            let session = manager
+                .create_session(
+                    &settings,
+                    "test",
+                    cwd,
+                    Some("sh"),
+                    None,
+                    false,
+                    24,
+                    80,
+                    false,
+                    WorkspaceSecurity::new(cwd, false),
+                )
+                .unwrap();
+            session.hold_until_exit(idle.begin_request());
+            session
+        };
+
+        let existing = create();
+        for _ in 0..6 {
+            let same = manager.get_owned(&existing.id, "test").unwrap();
+            let (tx, rx) = mpsc::channel(TERMINAL_EVENT_CAPACITY);
+            assert!(Arc::ptr_eq(&same, &existing));
+            assert!(same.try_attach(tx).is_ok());
+            assert_eq!(manager.session_count(), 1);
+            assert_eq!(idle.active_requests(), 1);
+            same.detach();
+            drop(rx);
+        }
+        manager.reap_unattached(Instant::now() + FIRST_ATTACH_GRACE);
+        assert!(existing.is_alive());
+        manager.reap_unattached(Instant::now() + REATTACH_GRACE);
+        assert_eq!(manager.session_count(), 0);
+        assert_eq!(idle.active_requests(), 0);
+        assert!(!existing.is_alive());
+
+        let never_attached = create();
+        manager.reap_unattached(Instant::now() + FIRST_ATTACH_GRACE);
+        assert_eq!(manager.session_count(), 0);
+        assert_eq!(idle.active_requests(), 0);
+        assert!(!never_attached.is_alive());
+        let replacement = create();
+        manager.remove_owned(&replacement.id, "test").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn startup_command_runs_in_interactive_shell_once() {
         for (shell, init) in [
             ("bash", "export CHEMSSH_TEST_VALUE=ready"),
@@ -2873,6 +3330,7 @@ mod tests {
                     cwd,
                     Some(shell),
                     Some(&startup),
+                    false,
                     24,
                     80,
                     true,
@@ -2902,6 +3360,189 @@ mod tests {
                 "{shell}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tmux_startup_is_session_local_and_survives_terminal_close() {
+        use std::process::Command;
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        for (shell, init) in [
+            ("fish", "set -gx CHEMSSH_TMUX_TEST ready"),
+            ("bash", "export CHEMSSH_TMUX_TEST=ready"),
+            ("sh", "export CHEMSSH_TMUX_TEST=ready"),
+            ("zsh", "export CHEMSSH_TMUX_TEST=ready"),
+        ] {
+            if Command::new(shell).args(["-c", "exit"]).output().is_err() {
+                continue;
+            }
+            exercise_tmux_startup(shell, init);
+        }
+    }
+
+    #[cfg(unix)]
+    fn exercise_tmux_startup(shell: &str, init: &str) {
+        use std::process::Command;
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let socket = cwd.join("tmux.sock");
+        let tmux = |args: &[&str]| {
+            Command::new("tmux")
+                .arg("-S")
+                .arg(&socket)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        // Use an isolated socket and clean it even if assertions fail.
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = Command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
+                    .output();
+            }
+        }
+        let _cleanup = Cleanup(socket.clone());
+        assert!(
+            tmux(&[
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                "existing",
+                "sleep",
+                "60"
+            ])
+            .status
+            .success()
+        );
+        let global = tmux(&["show-options", "-gv", "default-command"]).stdout;
+        let existing_default =
+            tmux(&["show-options", "-Av", "-t", "existing", "default-command"]).stdout;
+        let manager = TerminalManager::new(1, 0);
+        let mut settings = Settings::default();
+        settings.terminal.enabled = true;
+        let count = cwd.join("count");
+        let startup = format!(
+            "{init}; echo once >> {}",
+            shell_single_quote(&count.to_string_lossy())
+        );
+        let session = manager
+            .create_session(
+                &settings,
+                "tmux-test",
+                cwd,
+                Some(shell),
+                Some(&startup),
+                true,
+                24,
+                80,
+                false,
+                WorkspaceSecurity::new(cwd, false),
+            )
+            .unwrap();
+        let input = format!(
+            "tmux -S {} new-session -d -s scoped\r",
+            shell_single_quote(&socket.to_string_lossy())
+        );
+        session.write_input(input.as_bytes()).unwrap();
+        let wait_count = |expected| {
+            for _ in 0..150 {
+                if fs::read_to_string(&count).is_ok_and(|s| s.lines().count() == expected) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!(
+                "expected {expected} startup runs, got {:?}",
+                fs::read_to_string(&count)
+            );
+        };
+        wait_count(2); // Outer ChemSSH terminal and first pane.
+        assert_eq!(
+            tmux(&["show-options", "-gv", "default-command"]).stdout,
+            global
+        );
+        let shell_out = tmux(&["show-options", "-v", "-t", "scoped", "default-shell"]);
+        assert!(
+            String::from_utf8_lossy(&shell_out.stdout)
+                .trim()
+                .ends_with(&format!("/{shell}"))
+        );
+        let marker = cwd.join("pane-env");
+        let cmd = format!(
+            "echo $CHEMSSH_TMUX_TEST > {}",
+            shell_single_quote(&marker.to_string_lossy())
+        );
+        assert!(
+            tmux(&["send-keys", "-t", "scoped", &cmd, "Enter"])
+                .status
+                .success()
+        );
+        for _ in 0..150 {
+            if fs::read_to_string(&marker).is_ok_and(|s| s == "ready\n") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "ready\n");
+        let explicit_marker = cwd.join("explicit");
+        let explicit = format!(
+            "tmux -S {} new-session -d -s explicit /bin/sh -c {}\r",
+            shell_single_quote(&socket.to_string_lossy()),
+            shell_single_quote(&format!(
+                "touch {}; sleep 30",
+                shell_single_quote(&explicit_marker.to_string_lossy())
+            ))
+        );
+        session.write_input(explicit.as_bytes()).unwrap();
+        for _ in 0..150 {
+            if explicit_marker.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(explicit_marker.exists());
+        assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 2);
+        let attach = format!(
+            "tmux -S {} new-session -A -s scoped\r",
+            shell_single_quote(&socket.to_string_lossy())
+        );
+        session.write_input(attach.as_bytes()).unwrap();
+        let attached = || {
+            String::from_utf8_lossy(&tmux(&["list-clients", "-F", "#{session_name}"]).stdout)
+                .lines()
+                .any(|line| line == "scoped")
+        };
+        for _ in 0..150 {
+            if attached() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(attached());
+        assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 2);
+        assert!(tmux(&["detach-client", "-s", "scoped"]).status.success());
+        session.close();
+        assert!(
+            tmux(&["split-window", "-d", "-t", "scoped"])
+                .status
+                .success()
+        );
+        wait_count(3);
+        assert!(tmux(&["new-window", "-d", "-t", "scoped"]).status.success());
+        wait_count(4);
+        assert!(tmux(&["has-session", "-t", "existing"]).status.success());
+        assert_eq!(
+            tmux(&["show-options", "-Av", "-t", "existing", "default-command"]).stdout,
+            existing_default
+        );
     }
 
     #[test]
@@ -2950,7 +3591,7 @@ mod tests {
         let security = WorkspaceSecurity::new(&cwd, true);
         let session = manager
             .create_session(
-                &settings, "win-test", &cwd, None, None, 24, 80, true, security,
+                &settings, "win-test", &cwd, None, None, false, 24, 80, true, security,
             )
             .expect("spawn ConPTY session");
         let (done_tx, done_rx) = std::sync::mpsc::channel();
